@@ -118,8 +118,9 @@ Apply `patches/gecko-jmap.patch` to the parent Firefox tree at
 Gecko only loads a fixed list of mail URL schemes in
 the parent process, and the JMAP message scheme (`x-moz-jmap`) has to be on it
 or messages never display. Build with
-`ac_add_options --enable-project=comm/mail` and
-`ac_add_options --enable-update-channel=jmap`.
+`ac_add_options --enable-project=comm/mail`,
+`ac_add_options --enable-update-channel=jmap` and
+`ac_add_options --disable-crashreporter`. Without the last one, crash reports go to Mozilla.
 
 On Windows, run `./mach build` and `./mach package` from the Firefox tree in
 MozillaBuild. Stage the resulting ZIP from the JMAP patch repository:
