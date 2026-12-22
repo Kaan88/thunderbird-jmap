@@ -122,8 +122,7 @@ The server's rate limits and `maxConcurrentRequests` are respected.
 **Not there yet:**
 
 - shared mailboxes from other accounts, and JMAP over WebSocket;
-- accounts with more than 500 mail folders may fail to load;
-- in 162.0, the message list shows "Re:" once too often on replies and forwards.
+- accounts with more than 500 mail folders may fail to load.
 
 ## Building and contributing
 

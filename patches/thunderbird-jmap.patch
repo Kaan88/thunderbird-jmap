@@ -17525,10 +17525,10 @@ index 61637815..7d4e3946 100644
  
 diff --git a/mailnews/protocols/jmap/docs/architecture.md b/mailnews/protocols/jmap/docs/architecture.md
 new file mode 100644
-index 00000000..8c57eca8
+index 00000000..18e3a760
 --- /dev/null
 +++ b/mailnews/protocols/jmap/docs/architecture.md
-@@ -0,0 +1,522 @@
+@@ -0,0 +1,523 @@
 +# JMAP support in Thunderbird: architecture and implementation plan
 +
 +Status: draft, updated 2026-11-08.
@@ -17871,7 +17871,8 @@ index 00000000..8c57eca8
 +  and message databases. It indexes `jmapId` headers at the start of each sync
 +  and writes headers with `createNewHdr`/`attachHdr`. Flag changes go through
 +  `nsIMsgDatabase.mark*` so views and listeners are notified; additions and
-+  deletions go through `nsIMsgFolderNotificationService`.
++  deletions go through `nsIMsgFolderNotificationService`. Subjects are stored
++  without their reply prefixes, which the `HasRe` flag stands for.
 +- `modules/JmapMessage.sys.mjs` maps JMAP keywords, addresses, dates and
 +  the `messageId`/`references` headers. The JMAP thread id is stored as a
 +  string property; Threading uses the RFC 5322 `references` chain so the
@@ -19675,10 +19676,10 @@ index 00000000..21741929
 +}
 diff --git a/mailnews/protocols/jmap/modules/JmapFolderStore.sys.mjs b/mailnews/protocols/jmap/modules/JmapFolderStore.sys.mjs
 new file mode 100644
-index 00000000..5ba8c883
+index 00000000..8d7e84b1
 --- /dev/null
 +++ b/mailnews/protocols/jmap/modules/JmapFolderStore.sys.mjs
-@@ -0,0 +1,598 @@
+@@ -0,0 +1,671 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -19718,6 +19719,18 @@ index 00000000..5ba8c883
 + * its cached totals never went down for mail read in another client.
 + */
 +const THREAD_COUNTS_CHECKED_PROPERTY = "jmapThreadCountsChecked";
++
++/**
++ * Database property set once the subjects in a folder were checked. Older
++ * builds stored "Re: hello" together with the HasRe flag, which Thunderbird
++ * shows as "Re: Re: hello".
++ */
++const SUBJECTS_CHECKED_PROPERTY = "jmapSubjectsChecked";
++
++/**
++ * Subjects which older builds gave the HasRe flag.
++ */
++const OLD_REPLY_PREFIX = /^\s*(?:re|fwd?|aw|sv)\s*:/i;
 +
 +/**
 + * Batch size for `msgsClassified` notifications.
@@ -19848,6 +19861,7 @@ index 00000000..5ba8c883
 +    // attachHdr() counts it. Mail already read elsewhere is not new.
 +    header.flags =
 +      message.flags | (isNew && !message.isRead ? Ci.nsMsgMessageFlags.New : 0);
++    this.#applySubject(header, message.subject);
 +    const live = db.attachHdr(header, true);
 +
 +    this.#touched.add(folder);
@@ -19880,6 +19894,11 @@ index 00000000..5ba8c883
 +
 +    this.#applyFields(header, message);
 +    this.#applyFlags(db, header, message);
++    const oldFlags = header.flags;
++    this.#applySubject(header, message.subject);
++    if (header.flags != oldFlags) {
++      db.notifyHdrChangeAll(header, oldFlags, header.flags, null);
++    }
 +
 +    this.#touched.add(folder);
 +    MailServices.mfn.notifyMsgPropertyChanged(
@@ -20082,6 +20101,7 @@ index 00000000..5ba8c883
 +      }
 +
 +      const backfill = this.#wantsBackfill(folder);
++      const jmapHeaders = [];
 +      let total = 0;
 +      let unread = 0;
 +      try {
@@ -20093,6 +20113,7 @@ index 00000000..5ba8c883
 +          const emailId = header.getStringProperty(JMAP_ID_PROPERTY);
 +          if (emailId) {
 +            this.#indexHeader(folder, header, emailId);
++            jmapHeaders.push(header);
 +          }
 +          if (
 +            backfill &&
@@ -20109,6 +20130,44 @@ index 00000000..5ba8c883
 +        continue;
 +      }
 +      this.#repairCounts(folder, db, total, unread);
++      this.#repairSubjects(folder, db, jmapHeaders);
++    }
++  }
++
++  /**
++   * Correct the subjects stored by older builds. This runs once per folder:
++   * their "Fwd: hello" has the same fields as a correct "Re: Fwd: hello".
++   *
++   * @param {nsIMsgFolder} folder
++   * @param {nsIMsgDatabase} db
++   * @param {nsIMsgDBHdr[]} headers - The JMAP headers of the folder.
++   */
++  #repairSubjects(folder, db, headers) {
++    try {
++      const info = db.dBFolderInfo;
++      if (info.getBooleanProperty(SUBJECTS_CHECKED_PROPERTY, false)) {
++        return;
++      }
++
++      for (const header of headers) {
++        // Older builds stored the decoded subject as it is.
++        const subject = header.subject;
++        if (
++          OLD_REPLY_PREFIX.test(subject) ||
++          MailServices.subjects.stripReplyPrefixes(subject) != subject
++        ) {
++          const oldFlags = header.flags;
++          this.#applySubject(header, subject);
++          db.notifyHdrChangeAll(header, oldFlags, header.flags, null);
++        }
++      }
++
++      info.setBooleanProperty(SUBJECTS_CHECKED_PROPERTY, true);
++      db.commit(Ci.nsMsgDBCommitType.kLargeCommit);
++    } catch (error) {
++      this.#logger?.warn?.(
++        `JMAP sync: could not check the subjects of ${folder.URI}: ${error}`
++      );
 +    }
 +  }
 +
@@ -20213,9 +20272,31 @@ index 00000000..5ba8c883
 +  }
 +
 +  /**
-+   * Copy the normalized message into header fields, except for its flags: on a
-+   * header which is already in the database those must change through the
-+   * database (see #applyFlags).
++   * Store a subject the way Thunderbird expects it: without its reply
++   * prefixes, which the HasRe flag stands for.
++   *
++   * @param {nsIMsgDBHdr} header
++   * @param {string} subject - The full, decoded subject.
++   */
++  #applySubject(header, subject) {
++    const stripped = MailServices.subjects.stripReplyPrefixes(subject);
++    // Text that looks like an encoded word would be decoded when it is read.
++    header.subject =
++      stripped.includes("=?") &&
++      !Services.prefs.getBoolPref("mail.panorama.enabled", false)
++        ? MailServices.subjects.encodeForLegacyStorage(stripped)
++        : stripped;
++    if (stripped != subject) {
++      header.orFlags(Ci.nsMsgMessageFlags.HasRe);
++    } else {
++      header.andFlags(~Ci.nsMsgMessageFlags.HasRe);
++    }
++  }
++
++  /**
++   * Copy the normalized message into header fields, except for its subject
++   * (see #applySubject) and its flags: on a header which is already in the
++   * database those must change through the database (see #applyFlags).
 +   *
 +   * @param {nsIMsgDBHdr} header
 +   * @param {object} message
@@ -20225,7 +20306,6 @@ index 00000000..5ba8c883
 +    header.messageSize = message.size;
 +    header.messageId = message.messageId;
 +    header.author = message.author;
-+    header.subject = message.subject;
 +    header.recipients = message.recipients;
 +    header.ccList = message.ccList;
 +    header.bccList = message.bccList;
@@ -20269,12 +20349,6 @@ index 00000000..5ba8c883
 +    db.markReplied(key, message.isReplied, null);
 +    db.markForwarded(key, message.isForwarded, null);
 +    db.markHasAttachments(key, message.hasAttachment, null);
-+
-+    if (message.flags & Ci.nsMsgMessageFlags.HasRe) {
-+      header.orFlags(Ci.nsMsgMessageFlags.HasRe);
-+    } else {
-+      header.andFlags(~Ci.nsMsgMessageFlags.HasRe);
-+    }
 +  }
 +}
 diff --git a/mailnews/protocols/jmap/modules/JmapIdentities.sys.mjs b/mailnews/protocols/jmap/modules/JmapIdentities.sys.mjs
@@ -21509,10 +21583,10 @@ index 00000000..9a2ec38e
 +}
 diff --git a/mailnews/protocols/jmap/modules/JmapMessage.sys.mjs b/mailnews/protocols/jmap/modules/JmapMessage.sys.mjs
 new file mode 100644
-index 00000000..703c46ae
+index 00000000..9e500b3e
 --- /dev/null
 +++ b/mailnews/protocols/jmap/modules/JmapMessage.sys.mjs
-@@ -0,0 +1,304 @@
+@@ -0,0 +1,286 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -21534,11 +21608,6 @@ index 00000000..703c46ae
 +  ["$answered", Ci.nsMsgMessageFlags.Replied],
 +  ["$forwarded", Ci.nsMsgMessageFlags.Forwarded],
 +]);
-+
-+/**
-+ * Prefixes used for reply and forward subjects.
-+ */
-+const REPLY_PREFIX = /^\s*(?:re|fwd?|aw|sv)\s*:/i;
 +
 +/**
 + * Property name under which the JMAP email id is stored on a local header.
@@ -21725,16 +21794,6 @@ index 00000000..703c46ae
 +}
 +
 +/**
-+ * Whether a subject should get the `HasRe` flag.
-+ *
-+ * @param {?string} subject
-+ * @returns {boolean}
-+ */
-+export function subjectHasReplyPrefix(subject) {
-+  return REPLY_PREFIX.test(subject ?? "");
-+}
-+
-+/**
 + * Normalize a JMAP `Email` object into local header fields.
 + *
 + * @param {object} email - An `Email` from `Email/get`.
@@ -21753,9 +21812,6 @@ index 00000000..703c46ae
 +  let flags = keywordFlags(keywords);
 +  if (email?.hasAttachment) {
 +    flags |= Ci.nsMsgMessageFlags.Attachment;
-+  }
-+  if (subjectHasReplyPrefix(subject)) {
-+    flags |= Ci.nsMsgMessageFlags.HasRe;
 +  }
 +  if (isNew && !hasKeyword(keywords, "$seen")) {
 +    flags |= Ci.nsMsgMessageFlags.New;
@@ -33641,10 +33697,10 @@ index 00000000..5b73fb88
 +FINAL_LIBRARY = "mail"
 diff --git a/mailnews/protocols/jmap/test/live/head.js b/mailnews/protocols/jmap/test/live/head.js
 new file mode 100644
-index 00000000..c75790fe
+index 00000000..f30d2034
 --- /dev/null
 +++ b/mailnews/protocols/jmap/test/live/head.js
-@@ -0,0 +1,539 @@
+@@ -0,0 +1,545 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -33890,8 +33946,14 @@ index 00000000..c75790fe
 +  return [...folder.msgDatabase.enumerateMessages()];
 +}
 +
++/** The subject as the message list shows it. */
++function shownSubject(hdr) {
++  const prefix = hdr.flags & Ci.nsMsgMessageFlags.HasRe ? "Re: " : "";
++  return prefix + hdr.mime2DecodedSubject;
++}
++
 +function findHeader(folder, subject) {
-+  return headers(folder).find(h => h.mime2DecodedSubject == subject) ?? null;
++  return headers(folder).find(h => shownSubject(h) == subject) ?? null;
 +}
 +
 +/**
@@ -35892,10 +35954,10 @@ index 00000000..20180627
 +]
 diff --git a/mailnews/protocols/jmap/test/unit/head.js b/mailnews/protocols/jmap/test/unit/head.js
 new file mode 100644
-index 00000000..79e90a58
+index 00000000..1aa08b80
 --- /dev/null
 +++ b/mailnews/protocols/jmap/test/unit/head.js
-@@ -0,0 +1,287 @@
+@@ -0,0 +1,286 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -35954,7 +36016,6 @@ index 00000000..79e90a58
 +  normalizeEmail,
 +  parseMailboxIds,
 +  stripMessageId,
-+  subjectHasReplyPrefix,
 +  toPrTime,
 +} = ChromeUtils.importESModule(
 +  "resource:///modules/jmap/JmapMessage.sys.mjs"
@@ -36746,10 +36807,10 @@ index 00000000..60c136f1
 +});
 diff --git a/mailnews/protocols/jmap/test/unit/test_jmap_keywords_and_store.js b/mailnews/protocols/jmap/test/unit/test_jmap_keywords_and_store.js
 new file mode 100644
-index 00000000..7f152c42
+index 00000000..4896205c
 --- /dev/null
 +++ b/mailnews/protocols/jmap/test/unit/test_jmap_keywords_and_store.js
-@@ -0,0 +1,254 @@
+@@ -0,0 +1,359 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -36901,14 +36962,15 @@ index 00000000..7f152c42
 + * @param {string} id
 + * @param {string} mailbox
 + * @param {object} [keywords]
++ * @param {string} [subject]
 + * @returns {object} A normalized message.
 + */
-+function makeMessage(id, mailbox, keywords = {}) {
++function makeMessage(id, mailbox, keywords = {}, subject = `Subject ${id}`) {
 +  return normalizeEmail({
 +    ...EMAIL,
 +    id,
 +    messageId: [`<${id}@example.com>`],
-+    subject: `Subject ${id}`,
++    subject,
 +    mailboxIds: { [mailbox]: true },
 +    keywords,
 +  });
@@ -37003,6 +37065,110 @@ index 00000000..7f152c42
 +  Assert.equal(folder.getNumUnread(false), 1);
 +  Assert.equal(folder.getTotalMessages(false), 2);
 +  Assert.equal(threadUnreadCount(folder), 1);
++});
++
++/**
++ * The subject as the message list shows it.
++ *
++ * @param {nsIMsgFolder} folder
++ * @param {nsIMsgDBHdr} header
++ * @returns {string}
++ */
++function shownSubject(folder, header) {
++  const view = Cc["@mozilla.org/messenger/msgdbview;1?type=threaded"].createInstance(
++    Ci.nsIMsgDBView
++  );
++  view.open(
++    folder,
++    Ci.nsMsgViewSortType.byId,
++    Ci.nsMsgViewSortOrder.ascending,
++    Ci.nsMsgViewFlagsType.kNone
++  );
++  const row = view.findIndexOfMsgHdr(header, false);
++  const text = view.cellTextForColumn(row, "subjectCol");
++  view.close();
++  return text;
++}
++
++/**
++ * Subjects on the server, and how the message list must show them.
++ */
++const SHOWN_SUBJECTS = [
++  ["Dinner on Thursday", "Dinner on Thursday"],
++  ["Re: Dinner on Thursday", "Re: Dinner on Thursday"],
++  ["RE: re: Dinner", "Re: Dinner"],
++  ["Fwd: Dinner", "Fwd: Dinner"],
++  ["Re: Fwd: Dinner", "Re: Fwd: Dinner"],
++  ["AW: Abendessen", "AW: Abendessen"],
++  ["Re : Dinner", "Re : Dinner"],
++  ["Regarding dinner", "Regarding dinner"],
++  ["Re: Akşam yemeği 🍽", "Re: Akşam yemeği 🍽"],
++  ["Re: =?UTF-8?Q?literal?=", "Re: =?UTF-8?Q?literal?="],
++  ["", ""],
++];
++
++add_task(async function test_subjects_are_shown_as_sent() {
++  const folder = makeMailbox("subjects");
++  const store = makeStore(localAccountUtils.rootFolder);
++  await store.prepare([]);
++  for (const [i, [subject, shown]] of SHOWN_SUBJECTS.entries()) {
++    const message = makeMessage(`s${i}`, "subjects", {}, subject);
++    store.create(folder, message, { isNew: false });
++    const [{ header }] = store.headersForEmail(`s${i}`);
++    Assert.equal(shownSubject(folder, header), shown, "created");
++    store.update(folder, header, message);
++    Assert.equal(shownSubject(folder, header), shown, "updated");
++  }
++
++  // A draft whose subject changes on the server.
++  const [{ header }] = store.headersForEmail("s0");
++  for (const subject of ["Re: Lunch", "Lunch"]) {
++    store.update(folder, header, makeMessage("s0", "subjects", {}, subject));
++    Assert.equal(shownSubject(folder, header), subject);
++  }
++  await store.flush();
++
++  // The next sync must not take these for subjects from an older build.
++  await makeStore(localAccountUtils.rootFolder).prepare([]);
++  for (const [i, [, shown]] of SHOWN_SUBJECTS.entries()) {
++    if (i) {
++      const [entry] = store.headersForEmail(`s${i}`);
++      Assert.equal(shownSubject(folder, entry.header), shown, "next sync");
++    }
++  }
++});
++
++add_task(async function test_subjects_from_older_builds_are_repaired() {
++  const folder = makeMailbox("oldsubjects");
++  let store = makeStore(localAccountUtils.rootFolder);
++  await store.prepare([]);
++  // What older builds stored: the full subject and, for these, HasRe.
++  for (const [i, [subject]] of SHOWN_SUBJECTS.entries()) {
++    store.create(folder, makeMessage(`o${i}`, "oldsubjects"), { isNew: false });
++    const [{ header }] = store.headersForEmail(`o${i}`);
++    header.subject = subject;
++    if (/^\s*(?:re|fwd?|aw|sv)\s*:/i.test(subject)) {
++      header.orFlags(Ci.nsMsgMessageFlags.HasRe);
++    }
++  }
++  folder.msgDatabase.dBFolderInfo.setBooleanProperty(
++    "jmapSubjectsChecked",
++    false
++  );
++  const [{ header: reply }] = store.headersForEmail("o1");
++  Assert.equal(shownSubject(folder, reply), "Re: Re: Dinner on Thursday");
++  const unread = folder.getNumUnread(false);
++
++  // Repaired by the first sync, and left alone by the second.
++  for (let sync = 1; sync <= 2; sync++) {
++    store = makeStore(localAccountUtils.rootFolder);
++    await store.prepare([]);
++    for (const [i, [, shown]] of SHOWN_SUBJECTS.entries()) {
++      const [{ header }] = store.headersForEmail(`o${i}`);
++      Assert.equal(shownSubject(folder, header), shown, `sync ${sync}`);
++    }
++  }
++  Assert.equal(folder.getNumUnread(false), unread);
 +});
 diff --git a/mailnews/protocols/jmap/test/unit/test_jmap_mail_client.js b/mailnews/protocols/jmap/test/unit/test_jmap_mail_client.js
 new file mode 100644
@@ -37526,10 +37692,10 @@ index 00000000..6dd2a26d
 +});
 diff --git a/mailnews/protocols/jmap/test/unit/test_jmap_message.js b/mailnews/protocols/jmap/test/unit/test_jmap_message.js
 new file mode 100644
-index 00000000..927d22ea
+index 00000000..1ee37d3e
 --- /dev/null
 +++ b/mailnews/protocols/jmap/test/unit/test_jmap_message.js
-@@ -0,0 +1,197 @@
+@@ -0,0 +1,189 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -37629,13 +37795,6 @@ index 00000000..927d22ea
 +  Assert.equal(junkScore({}), null);
 +});
 +
-+add_task(function test_subject_has_reply_prefix() {
-+  Assert.ok(subjectHasReplyPrefix("Re: hello"));
-+  Assert.ok(subjectHasReplyPrefix("  re: hello"));
-+  Assert.ok(subjectHasReplyPrefix("FWD: hello"));
-+  Assert.ok(!subjectHasReplyPrefix("hello"));
-+  Assert.ok(!subjectHasReplyPrefix("Regarding hello"));
-+});
 +
 +add_task(function test_normalize_email() {
 +  const message = normalizeEmail(EMAIL);
@@ -37673,7 +37832,6 @@ index 00000000..927d22ea
 +  Assert.ok(message.flags & Ci.nsMsgMessageFlags.Marked);
 +  Assert.ok(message.flags & Ci.nsMsgMessageFlags.Replied);
 +  Assert.ok(message.flags & Ci.nsMsgMessageFlags.Forwarded);
-+  Assert.ok(message.flags & Ci.nsMsgMessageFlags.HasRe);
 +  Assert.ok(message.flags & Ci.nsMsgMessageFlags.Attachment);
 +  Assert.ok(
 +    !(message.flags & Ci.nsMsgMessageFlags.New),
