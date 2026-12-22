@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Find untested upstream releases and record the results in one GitHub issue.
+
+    upstream.py detect    decide what to test, write it to $GITHUB_OUTPUT
+    upstream.py report    record the result of this run
+
+Everything comes from environment variables, see .github/workflows/upstream.yml.
+The issue's description holds the results, so nothing is committed. Editing it
+notifies nobody. A comment, which does, is added for a new Thunderbird release
+and for every failure.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.request
+
+VERSIONS = "https://product-details.mozilla.org/1.0/thunderbird_versions.json"
+THUNDERBIRD = re.compile(r"\d+(\.\d+){1,2}(b\d+|esr)?")
+STALWART = re.compile(r"\d+(\.\d+){1,3}")
+LABEL = "upstream"
+TITLE = "Upstream compatibility"
+STATE = re.compile(r"<!-- state (\{.*?\}) -->", re.S)
+KEEP = 30
+
+
+def gh(*args, data=None):
+    out = subprocess.run(
+        ["gh", *args], check=True, stdout=subprocess.PIPE, text=True, encoding="utf-8",
+        input=None if data is None else json.dumps(data),
+    ).stdout
+    return json.loads(out) if out.strip() else None
+
+
+def find_issue(repo):
+    issues = gh("api", f"repos/{repo}/issues?labels={LABEL}&state=open&creator=github-actions[bot]")
+    return next((i for i in issues if i["title"] == TITLE), None)
+
+
+def read_state(issue):
+    match = STATE.search((issue or {}).get("body") or "")
+    return json.loads(match[1]) if match else {}
+
+
+def render(state):
+    rows = [
+        f"| {key.split('/')[0]} | {key.split('/')[1]} "
+        f"| {'passed' if r['ok'] else '**failed**: ' + r['why']} | [{r['date']}]({r['url']}) |"
+        for key, r in reversed(state.items())
+    ]
+    return "\n".join([
+        "The daily check builds each new stable Thunderbird with the JMAP patches and tests it "
+        "against the newest Stalwart. This table is updated automatically.",
+        "",
+        "| Thunderbird | Stalwart | Result | Run |",
+        "|---|---|---|---|",
+        *rows,
+        "",
+        f"<!-- state {json.dumps(state)} -->",
+    ])
+
+
+def detect(env):
+    with urllib.request.urlopen(VERSIONS, timeout=60) as response:
+        latest = json.load(response)["LATEST_THUNDERBIRD_VERSION"]
+    thunderbird = env.get("THUNDERBIRD") or latest
+    stalwart = env.get("STALWART") or gh(
+        "api", "repos/stalwartlabs/stalwart/releases/latest"
+    )["tag_name"].removeprefix("v")
+    if not THUNDERBIRD.fullmatch(thunderbird) or not STALWART.fullmatch(stalwart):
+        raise SystemExit(f"Unexpected versions: {thunderbird!r}, {stalwart!r}")
+
+    tested = f"{thunderbird}/{stalwart}" in read_state(find_issue(env["GITHUB_REPOSITORY"]))
+    # Starting it by hand always runs, for example after fixing the patches.
+    needed = env["GITHUB_EVENT_NAME"] != "schedule" or not tested
+    print(f"Thunderbird {thunderbird}, Stalwart {stalwart}: {'test' if needed else 'already tested'}")
+    with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+        f.write(f"thunderbird={thunderbird}\nstalwart={stalwart}\nneeded={str(needed).lower()}\n")
+
+
+def outcome(env):
+    """Return (ok, reason), or None if the run says nothing about the versions."""
+    if env["SERVER_RESULT"] == env["BUILD_RESULT"] == "success":
+        return True, ""
+    why = []
+    if env.get("SERVER_FAILED") == "check":
+        why.append("Stalwart changed something the JMAP code depends on")
+    stage = env.get("BUILD_FAILED")
+    if stage in ("patch", "build", "test"):
+        why.append({
+            "patch": "the patches no longer apply",
+            "build": "Thunderbird no longer builds with the patches",
+            "test": "tests fail",
+        }[stage])
+    # Anything else is a download, toolchain or runner problem: try again tomorrow.
+    return (False, " and ".join(why)) if why else None
+
+
+def report(env):
+    thunderbird, stalwart = env["THUNDERBIRD"], env["STALWART"]
+    result = outcome(env)
+    if result is None:
+        print("The run did not finish for another reason, so nothing is recorded.")
+        return
+    ok, why = result
+    repo = env["GITHUB_REPOSITORY"]
+    url = f"{env['GITHUB_SERVER_URL']}/{repo}/actions/runs/{env['GITHUB_RUN_ID']}"
+
+    issue = find_issue(repo)
+    state = read_state(issue)
+    new_thunderbird = not any(key.split("/")[0] == thunderbird for key in state)
+    key = f"{thunderbird}/{stalwart}"
+    state.pop(key, None)
+    state[key] = {"ok": ok, "why": why, "date": env["RUN_DATE"], "url": url}
+    state = dict(list(state.items())[-KEEP:])
+
+    if issue:
+        gh("api", "-X", "PATCH", f"repos/{repo}/issues/{issue['number']}", "--input", "-",
+           data={"body": render(state)})
+    else:
+        issue = gh("api", f"repos/{repo}/issues", "--input", "-",
+                   data={"title": TITLE, "body": render(state), "labels": [LABEL]})
+
+    versions = f"Thunderbird {thunderbird} with Stalwart {stalwart}"
+    if not ok:
+        text = f"**{versions}: {why}.** [See the run]({url})."
+    elif new_thunderbird:
+        text = f"**{versions}: builds and passes all tests.** [See the run]({url})."
+    else:
+        return
+    gh("api", f"repos/{repo}/issues/{issue['number']}/comments", "--input", "-",
+       data={"body": text})
+
+
+if __name__ == "__main__":
+    {"detect": detect, "report": report}[sys.argv[1]](os.environ)
