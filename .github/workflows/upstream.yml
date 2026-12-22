@@ -1,10 +1,17 @@
-# Builds and tests the JMAP patches against new Thunderbird and Stalwart releases.
+# Builds and tests the JMAP patches against new Thunderbird and Stalwart releases,
+# and against the current ones when the patches change.
 # Results are kept in the "Upstream compatibility" issue. See ci/upstream.py.
 name: Upstream releases
 
 on:
   schedule:
     - cron: "23 4 * * *"
+  push:
+    branches: [main]
+    paths:
+      - patches/**
+      - ci/**
+      - .github/workflows/upstream.yml
   workflow_dispatch:
     inputs:
       thunderbird:

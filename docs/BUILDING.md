@@ -44,9 +44,9 @@ unless a JSON file with test accounts exists; see `test/live/head.js`.
 
 ### New Thunderbird and Stalwart releases
 
-The `Upstream releases` workflow looks for new stable releases of both every day. It applies the
-patches to the official Thunderbird source, builds on Linux, and runs the JMAP, live and browser tests
-against the newest Stalwart. The results are kept in the
+The `Upstream releases` workflow looks for new stable releases of both every day, and also runs when the
+patches change on `main`. It applies the patches to the official Thunderbird source, builds on Linux, and
+runs the JMAP, live and browser tests against the newest Stalwart. The results are kept in the
 [Upstream compatibility](https://github.com/Kaan88/thunderbird-jmap/issues/2) issue. Start the workflow
 by hand to test a beta or to test again after a fix. It does not publish anything.
 

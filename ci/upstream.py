@@ -73,7 +73,7 @@ def detect(env):
         raise SystemExit(f"Unexpected versions: {thunderbird!r}, {stalwart!r}")
 
     tested = f"{thunderbird}/{stalwart}" in read_state(find_issue(env["GITHUB_REPOSITORY"]))
-    # Starting it by hand always runs, for example after fixing the patches.
+    # A push of new patches and a start by hand always run.
     needed = env["GITHUB_EVENT_NAME"] != "schedule" or not tested
     print(f"Thunderbird {thunderbird}, Stalwart {stalwart}: {'test' if needed else 'already tested'}")
     with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
