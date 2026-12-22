@@ -113,8 +113,9 @@ jobs:
           code=0
           timeout 270m ci/build-and-test.sh build "$THUNDERBIRD" "$RUNNER_TEMP/tb" || code=$?
           [ "$code" != 124 ] || echo timeout=true >>"$GITHUB_OUTPUT"
-          sccache --show-stats
-          df -h /
+          # Only information: the sccache server may be gone by now.
+          sccache --show-stats || true
+          df -h / || true
           exit "$code"
       - name: Save the compiler cache
         if: always() && steps.build.outcome != 'skipped'
