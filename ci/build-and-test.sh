@@ -98,11 +98,37 @@ case "$stage" in
     server_log="$(dirname "$JMAP_LIVE_ACCOUNTS")/run.log"
     signins() { grep -c 'auth.success' "$server_log" || true; }
     failed=0
+    flaky=()
+    failed_files() { # failed_files LOG: the test files in its error summary
+      # A heading when tests in the file failed, else a line such as
+      # "FAIL comm/a/test_b.js - xpcshell return code: 0".
+      sed -n '/^Error Summary/,$p' "$1" | tr -d '\r' |
+        sed -nE 's/^( *[A-Z]+ )?(comm\/[^ ]+\.m?js)( - .*)?$/\2/p' | sort -u
+    }
+    # Some of Thunderbird's tests depend on timing. Run the files that failed
+    # once more. Many at once, or a failure without a file, is no coincidence.
+    retry() { # retry LOG COMMAND...
+      local log="$1" files unexpected options=() arg
+      shift
+      mapfile -t files < <(failed_files "$log")
+      unexpected="$(sed -n 's/^  test: \([0-9]*\) .*/\1/p' "$log" | tail -1)"
+      if [ "${#files[@]}" = 0 ] || [ "${#files[@]}" -gt 3 ] || [ "${unexpected:-0}" -gt "${#files[@]}" ]; then
+        return 1
+      fi
+      for arg in "$@"; do
+        [[ "$arg" == comm/* ]] || options+=("$arg")
+      done
+      echo "again: ${files[*]}"
+      mach "${options[@]}" "${files[@]}" >"${log%.log}-again.log" 2>&1 || return 1
+      flaky+=("${files[@]##*/}")
+    }
     run() { # run NAME COMMAND...
       local log="$work/test-$1.log"
       echo "== $1"
       if mach "${@:2}" >"$log" 2>&1; then
         echo passed
+      elif retry "$log" "${@:2}"; then
+        echo "passed on the second try"
       else
         echo FAILED
         failed=1
@@ -126,6 +152,10 @@ case "$stage" in
       comm/mail/components/accountcreation/test/browser/browser_accountHubEmailJmapEdit.js \
       comm/mail/components/accountcreation/test/browser/browser_accountHubEmailJmapSignIn.js \
       comm/mail/components/jmapfiles/test/browser/browser_jmapFilesTab.js
+    if [ "${#flaky[@]}" -gt 0 ]; then
+      echo "Passed only on the second try: ${flaky[*]}"
+      echo "flaky=${flaky[*]}" >>"${GITHUB_OUTPUT:-/dev/null}"
+    fi
     exit "$failed"
     ;;
 

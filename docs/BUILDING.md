@@ -50,6 +50,9 @@ runs the JMAP, live and browser tests against the newest Stalwart. The results a
 [Upstream compatibility](https://github.com/Kaan88/thunderbird-jmap/issues/2) issue. Start the workflow
 by hand to test a beta or to test again after a fix. It does not publish anything.
 
+Some of Thunderbird's own tests depend on timing, so up to three test files that fail in a group are run
+once more. The results name the ones that only passed on the second try.
+
 ## Package for Windows
 
 Stage the ZIP from `mach package` in this repository:

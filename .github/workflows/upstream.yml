@@ -81,6 +81,7 @@ jobs:
       SCCACHE_SHA256: 4b3f16ecc0fb2062961848ec79443fe1a925be80b9d1f9a6985a4fbd839e357c
     outputs:
       failed: ${{ steps.failed.outputs.stage }}
+      flaky: ${{ steps.test.outputs.flaky }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -180,3 +181,4 @@ jobs:
           SERVER_FAILED: ${{ needs.stalwart.outputs.failed }}
           BUILD_RESULT: ${{ needs.thunderbird.result }}
           BUILD_FAILED: ${{ needs.thunderbird.outputs.failed }}
+          FLAKY: ${{ needs.thunderbird.outputs.flaky }}

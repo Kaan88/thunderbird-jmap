@@ -45,9 +45,13 @@ def read_state(issue):
 
 
 def render(state):
+    def result(r):
+        if not r["ok"]:
+            return f"**failed**: {r['why']}"
+        return f"passed ({r['why']})" if r["why"] else "passed"
+
     rows = [
-        f"| {key.split('/')[0]} | {key.split('/')[1]} "
-        f"| {'passed' if r['ok'] else '**failed**: ' + r['why']} | [{r['date']}]({r['url']}) |"
+        f"| {key.split('/')[0]} | {key.split('/')[1]} | {result(r)} | [{r['date']}]({r['url']}) |"
         for key, r in reversed(state.items())
     ]
     return "\n".join([
@@ -83,7 +87,8 @@ def detect(env):
 def outcome(env):
     """Return (ok, reason), or None if the run says nothing about the versions."""
     if env["SERVER_RESULT"] == env["BUILD_RESULT"] == "success":
-        return True, ""
+        flaky = env.get("FLAKY", "").split()
+        return True, f"on the second try: {', '.join(flaky)}" if flaky else ""
     why = []
     if env.get("SERVER_FAILED") == "check":
         why.append("Stalwart changed something the JMAP code depends on")
