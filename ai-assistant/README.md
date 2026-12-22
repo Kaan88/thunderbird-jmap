@@ -33,7 +33,7 @@ Ctrl+Shift+Y)
 - Ask your own questions about the message. Follow-up questions keep the
   conversation.
 - Highlight a passage in the message and ask about just that part, or use the
-  right-click menu *AI assistant â†’ Ask about this / Explain this / Translate
+  right-click menu *AI assistant → Ask about this / Explain this / Translate
   this*.
 - Drafted replies come as a card with *Open as reply*, *Reply all*, *New
   message* and *Copy*. Opening puts the text in the composer above the quote;
@@ -45,8 +45,8 @@ Ctrl+Shift+Y)
 
 The assistant can search your mail, read a message, list folders, search
 contacts and list calendar events and tasks when a question needs it
-(â€œWhat's on my calendar this week?â€, â€œFind the invoice from Acmeâ€, â€œMail
-waiting for an answerâ€). The panel shows each lookup it made.
+(“What's on my calendar this week?”, “Find the invoice from Acme”, “Mail
+waiting for an answer”). The panel shows each lookup it made.
 
 **Actions** (setting *Actions*)
 
@@ -73,7 +73,7 @@ message could try to talk the model into using it, and that would hand your
 whole computer to whoever wrote the message.
 
 **While writing** (button *AI* in the composer toolbar, or right-click in the
-message text â†’ *AI writing help*)
+message text → *AI writing help*)
 
 - Write a draft from a short description.
 - Rewrite: improve, fix spelling, shorter, longer.
@@ -88,7 +88,7 @@ it.
 
 ## Settings
 
-Open them from the gear in the panel, or *Add-ons and Themes â†’ AI Assistant â†’
+Open them from the gear in the panel, or *Add-ons and Themes → AI Assistant →
 Options*.
 
 | Setting | Notes |
@@ -107,7 +107,7 @@ Options*.
 | What the assistant may do | Only answer / Ask me first / Act on its own |
 | Saved prompts | One per line, `Name: prompt`; they appear in the panel's Actions menu |
 
-*Test connection* / *Test* sends one tiny request (â€œReply with the single word OK.â€).
+*Test connection* / *Test* sends one tiny request (“Reply with the single word OK.”).
 
 The panel's service menu lists every model of every service you set up, so
 you can switch model per conversation:
@@ -124,7 +124,7 @@ Next to it, the **effort** menu (Auto, Low, Medium, High, Max) sets how long
 Claude may think. It is sent as `output_config.effort` to the Anthropic API
 and as `--effort` to Claude Code, only for models that take it (the Claude 5
 family, Opus 4.6+ and Sonnet 4.6; not Haiku 4.5), and dropped again if a
-model or gateway rejects it. The default is set under *Assistant â†’ Effort*.
+model or gateway rejects it. The default is set under *Assistant → Effort*.
 
 ## Claude on this computer
 
@@ -199,7 +199,7 @@ otherwise *Open as reply* shows a message instead.
 ## Install
 
 1. Build or download `ai-assistant-<version>.xpi`.
-2. In Thunderbird: *Add-ons and Themes â†’ gear â†’ Install Add-on From Fileâ€¦*
+2. In Thunderbird: *Add-ons and Themes → gear → Install Add-on From File…*
    and pick the `.xpi`. Unsigned add-ons need
    `xpinstall.signatures.required = false` (Config Editor).
 3. The settings page opens on first install. Fill in at least one service.
