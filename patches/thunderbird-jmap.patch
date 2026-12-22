@@ -20353,10 +20353,10 @@ index 00000000..8d7e84b1
 +}
 diff --git a/mailnews/protocols/jmap/modules/JmapIdentities.sys.mjs b/mailnews/protocols/jmap/modules/JmapIdentities.sys.mjs
 new file mode 100644
-index 00000000..3bf8d46a
+index 00000000..67cbe90f
 --- /dev/null
 +++ b/mailnews/protocols/jmap/modules/JmapIdentities.sys.mjs
-@@ -0,0 +1,144 @@
+@@ -0,0 +1,147 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -20437,16 +20437,19 @@ index 00000000..3bf8d46a
 + *
 + * @param {nsIMsgIncomingServer} server
 + * @param {JmapClient} client
++ * @param {object} [options]
++ * @param {AbortSignal} [options.signal]
 + * @returns {Promise<number>} Number of identities updated.
 + */
-+export async function syncIdentities(server, client) {
++export async function syncIdentities(server, client, { signal } = {}) {
 +  if (!client.supports(JmapCapability.Submission)) {
 +    return 0;
 +  }
-+  const { args } = await client.call("Identity/get", {
-+    accountId: client.getAccountId(JmapCapability.Submission),
-+    ids: null,
-+  });
++  const { args } = await client.call(
++    "Identity/get",
++    { accountId: client.getAccountId(JmapCapability.Submission), ids: null },
++    { signal }
++  );
 +  const list = args.list ?? [];
 +  let updated = 0;
 +  for (const identity of lazy.MailServices.accounts.getIdentitiesForServer(
@@ -20503,10 +20506,10 @@ index 00000000..3bf8d46a
 +}
 diff --git a/mailnews/protocols/jmap/modules/JmapMailClient.sys.mjs b/mailnews/protocols/jmap/modules/JmapMailClient.sys.mjs
 new file mode 100644
-index 00000000..779f7121
+index 00000000..0bc72dbb
 --- /dev/null
 +++ b/mailnews/protocols/jmap/modules/JmapMailClient.sys.mjs
-@@ -0,0 +1,881 @@
+@@ -0,0 +1,884 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -20717,12 +20720,13 @@ index 00000000..779f7121
 +    ids = null,
 +    properties = MAILBOX_PROPERTIES,
 +    accountId,
++    signal,
 +  } = {}) {
 +    return this.#call("Mailbox/get", {
 +      accountId: this.mailAccountId(accountId),
 +      ids,
 +      properties,
-+    });
++    }, { signal });
 +  }
 +
 +  /**
@@ -20918,6 +20922,7 @@ index 00000000..779f7121
 +    fetchAllBodyValues,
 +    maxBodyValueBytes,
 +    accountId,
++    signal,
 +  } = {}) {
 +    const result = await this.#call("Email/get", defined({
 +      accountId: this.mailAccountId(accountId),
@@ -20928,7 +20933,7 @@ index 00000000..779f7121
 +      fetchHTMLBodyValues,
 +      fetchAllBodyValues,
 +      maxBodyValueBytes,
-+    }));
++    }), { signal });
 +    if (!accountId || accountId == this.mailAccountId()) {
 +      this.#rememberBlobIds(result?.list);
 +    }
@@ -20994,6 +20999,7 @@ index 00000000..779f7121
 +    calculateTotal = false,
 +    collapseThreads = false,
 +    accountId,
++    signal,
 +  } = {}) {
 +    return this.#call("Email/query", defined({
 +      accountId: this.mailAccountId(accountId),
@@ -21005,7 +21011,7 @@ index 00000000..779f7121
 +      anchorOffset,
 +      calculateTotal,
 +      collapseThreads,
-+    }));
++    }), { signal });
 +  }
 +
 +  /**
@@ -21015,12 +21021,12 @@ index 00000000..779f7121
 +   * @param {string} [options.accountId]
 +   * @returns {Promise<object>}
 +   */
-+  async getEmailChanges({ sinceState, maxChanges, accountId } = {}) {
++  async getEmailChanges({ sinceState, maxChanges, accountId, signal } = {}) {
 +    return this.#call("Email/changes", defined({
 +      accountId: this.mailAccountId(accountId),
 +      sinceState,
 +      maxChanges,
-+    }));
++    }), { signal });
 +  }
 +
 +  /**
@@ -25535,10 +25541,10 @@ index 00000000..130de9f0
 +};
 diff --git a/mailnews/protocols/jmap/modules/JmapSync.sys.mjs b/mailnews/protocols/jmap/modules/JmapSync.sys.mjs
 new file mode 100644
-index 00000000..c85e0101
+index 00000000..4b54e112
 --- /dev/null
 +++ b/mailnews/protocols/jmap/modules/JmapSync.sys.mjs
-@@ -0,0 +1,397 @@
+@@ -0,0 +1,411 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -25617,6 +25623,7 @@ index 00000000..c85e0101
 +  #store;
 +  #logger;
 +  #batchSize;
++  #signal;
 +
 +  /**
 +   * @param {object} options
@@ -25626,8 +25633,10 @@ index 00000000..c85e0101
 +   * @param {?object} [options.logger] - Object with `debug`/`warn` methods.
 +   * @param {number} [options.batchSize=100] - Maximum number of emails per
 +   *   `Email/get` request, capped by the server's `maxObjectsInGet`.
++   * @param {AbortSignal} [options.signal] - Stops the sync when aborted. The
++   *   state token is kept, so the next sync picks up the same changes.
 +   */
-+  constructor({ mail, store, logger = null, batchSize = 100 } = {}) {
++  constructor({ mail, store, logger = null, batchSize = 100, signal } = {}) {
 +    if (!mail) {
 +      throw new TypeError("JmapSyncEngine requires a mail client");
 +    }
@@ -25639,6 +25648,7 @@ index 00000000..c85e0101
 +    this.#store = store;
 +    this.#logger = logger;
 +    this.#batchSize = Math.max(1, Number(batchSize) || 100);
++    this.#signal = signal;
 +  }
 +
 +  /**
@@ -25648,7 +25658,9 @@ index 00000000..c85e0101
 +   *   updated: number, deleted: number}>}
 +   */
 +  async sync() {
-+    const { list = [] } = await this.#mail.getMailboxes();
++    const { list = [] } = await this.#mail.getMailboxes({
++      signal: this.#signal,
++    });
 +    const mailboxes = list.filter(mailbox => mailbox?.id);
 +
 +    await this.#store.prepare(mailboxes);
@@ -25707,7 +25719,10 @@ index 00000000..c85e0101
 +
 +    // Read the state before querying so changes made during the sync are
 +    // reported again by the next Email/changes; replaying them is harmless.
-+    const { state = "" } = await this.#mail.getEmails({ ids: [] });
++    const { state = "" } = await this.#mail.getEmails({
++      ids: [],
++      signal: this.#signal,
++    });
 +
 +    for (const mailbox of mailboxes) {
 +      const folders = this.#store.foldersForMailbox(mailbox.id);
@@ -25848,6 +25863,7 @@ index 00000000..c85e0101
 +      const page = await this.#mail.getEmailChanges({
 +        sinceState,
 +        maxChanges: this.#batchSizeForRequest(),
++        signal: this.#signal,
 +      });
 +      created.push(...(page.created ?? []));
 +      updated.push(...(page.updated ?? []));
@@ -25881,6 +25897,7 @@ index 00000000..c85e0101
 +        limit,
 +        calculateTotal: true,
 +        collapseThreads: false,
++        signal: this.#signal,
 +      });
 +
 +      const page = result.ids ?? [];
@@ -25916,7 +25933,10 @@ index 00000000..c85e0101
 +    const limit = this.#batchSizeForRequest();
 +    for (let index = 0; index < ids.length; index += limit) {
 +      const chunk = ids.slice(index, index + limit);
-+      const { list = [] } = await this.#mail.getEmails({ ids: chunk });
++      const { list = [] } = await this.#mail.getEmails({
++        ids: chunk,
++        signal: this.#signal,
++      });
 +      yield list;
 +    }
 +  }
@@ -26888,10 +26908,10 @@ index 00000000..66a25998
 +}
 diff --git a/mailnews/protocols/jmap/modules/JmapXPCOMClient.sys.mjs b/mailnews/protocols/jmap/modules/JmapXPCOMClient.sys.mjs
 new file mode 100644
-index 00000000..c552ea4b
+index 00000000..36618495
 --- /dev/null
 +++ b/mailnews/protocols/jmap/modules/JmapXPCOMClient.sys.mjs
-@@ -0,0 +1,773 @@
+@@ -0,0 +1,784 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -27113,6 +27133,8 @@ index 00000000..c552ea4b
 +   * @returns {Promise<nsresult>}
 +   */
 +  async #syncAccount() {
++    // Shutting down stops a running sync, but not changes made by the user.
++    const signal = this.#abortController?.signal;
 +    try {
 +      const mail = await this.#getMailClient();
 +      const server = this.#server.QueryInterface(Ci.IJmapIncomingServer);
@@ -27121,19 +27143,23 @@ index 00000000..c552ea4b
 +        rootFolder: this.#server.rootFolder,
 +        logger: log,
 +      });
-+      const engine = new JmapSyncEngine({ mail, store, logger: log });
++      const engine = new JmapSyncEngine({ mail, store, logger: log, signal });
 +      const stats = await engine.sync();
 +      log.debug(
 +        `JMAP sync (${stats.mode}): ${stats.created} created, ` +
 +          `${stats.updated} updated, ${stats.deleted} deleted`
 +      );
 +      try {
-+        await syncIdentities(this.#server, mail.client);
++        await syncIdentities(this.#server, mail.client, { signal });
 +      } catch (error) {
 +        log.warn("JMAP identity sync failed", error);
 +      }
 +    } catch (error) {
-+      log.error("JMAP message sync failed", error);
++      if (this.#shutdown) {
++        log.debug("JMAP message sync stopped by shutdown");
++      } else {
++        log.error("JMAP message sync failed", error);
++      }
 +      return toNsresult(error);
 +    }
 +    return Cr.NS_OK;
@@ -27431,6 +27457,11 @@ index 00000000..c552ea4b
 +      signal: this.#abortController?.signal,
 +    });
 +    const mail = new JmapMailClient(client);
++    if (this.#shutdown) {
++      // Shut down meanwhile: a change made by the user may still go out, but
++      // don't start push for an account that is gone.
++      return mail;
++    }
 +
 +    this.#client = client;
 +    this.#mail = mail;
@@ -41758,10 +41789,10 @@ index 00000000..278fae56
 +});
 diff --git a/mailnews/protocols/jmap/test/unit/test_jmap_xpcom_client.js b/mailnews/protocols/jmap/test/unit/test_jmap_xpcom_client.js
 new file mode 100644
-index 00000000..173fadda
+index 00000000..3dff9fae
 --- /dev/null
 +++ b/mailnews/protocols/jmap/test/unit/test_jmap_xpcom_client.js
-@@ -0,0 +1,172 @@
+@@ -0,0 +1,210 @@
 +/* Any copyright is dedicated to the Public Domain.
 + * http://creativecommons.org/publicdomain/zero/1.0/ */
 +
@@ -41871,6 +41902,44 @@ index 00000000..173fadda
 +  Assert.equal(await first, Cr.NS_OK);
 +  Assert.deepEqual(await later, [Cr.NS_OK, Cr.NS_OK]);
 +  Assert.equal(syncs, 2, "later requests share a sync of their own");
++});
++
++add_task(async function test_shutdown_stops_a_running_sync() {
++  const { promise: answered, resolve: release } = Promise.withResolvers();
++  const { xpcom, calls } = await makeXpcomClient({
++    "Mailbox/get": async () => {
++      await answered;
++      return { state: "m1", list: [] };
++    },
++  });
++  const first = urlStatus(l => xpcom.syncAccount(l));
++  await TestUtils.waitForCondition(() => calls.length == 1);
++  const waiting = urlStatus(l => xpcom.syncAccount(l));
++
++  xpcom.shutdown();
++  release();
++  Assert.ok(!Components.isSuccessCode(await first), "stopped");
++  Assert.ok(!Components.isSuccessCode(await waiting), "not started");
++  Assert.deepEqual(
++    calls.map(({ name }) => name),
++    ["Mailbox/get"],
++    "nothing is sent after shutdown"
++  );
++});
++
++add_task(async function test_shutdown_keeps_changes_of_the_user() {
++  const { promise: answered, resolve: release } = Promise.withResolvers();
++  const { xpcom, calls } = await makeXpcomClient({
++    "Email/set": async ({ update }) => {
++      await answered;
++      return { updated: update };
++    },
++  });
++  const status = urlStatus(l => xpcom.setMessagesRead(["e1"], true, l));
++  await TestUtils.waitForCondition(() => calls.length == 1);
++  xpcom.shutdown();
++  release();
++  Assert.equal(await status, Cr.NS_OK);
 +});
 +
 +add_task(async function test_refused_move_is_reported() {
