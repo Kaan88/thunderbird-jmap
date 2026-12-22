@@ -1,10 +1,9 @@
 #!/bin/bash
 # Build the Linux AppImage from the packaged tarball (./mach package output).
-# Usage: ./build-appimage.sh [path/to/thunderbird-*.linux-x86_64.tar.xz]
+# Usage: ./build-appimage.sh path/to/thunderbird-*.linux-x86_64.tar.xz
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
-TARBALL="${1:-/home/kaan/tb-obj-linux/dist/thunderbird-162.0a1.en-US.linux-x86_64.tar.xz}"
-OUT="work/Thunderbird-JMAP-162.0a1-x86_64.AppImage"
+TARBALL="${1:?pass the path to the packaged Thunderbird tarball}"
 APPDIR="work/AppDir"
 [ -f "$TARBALL" ] || { echo "tarball not found: $TARBALL" >&2; exit 1; }
 command -v appimagetool >/dev/null || { echo "appimagetool not installed" >&2; exit 1; }
@@ -13,6 +12,9 @@ rm -rf "$APPDIR"
 mkdir -p "$APPDIR/usr/lib" "$APPDIR/usr/share/applications"
 tar -xf "$TARBALL" -C "$APPDIR/usr/lib"
 mv "$APPDIR/usr/lib/thunderbird" "$APPDIR/usr/lib/thunderbird-jmap"
+VERSION="$(sed -n 's/^Version=//p' "$APPDIR/usr/lib/thunderbird-jmap/application.ini")"
+[[ "$VERSION" =~ ^[0-9][a-zA-Z0-9.]*$ ]] || { echo "Invalid Thunderbird version: $VERSION" >&2; exit 1; }
+OUT="work/Thunderbird-JMAP-$VERSION-x86_64.AppImage"
 # Bundle the AI assistant add-on: Thunderbird installs distribution/extensions/*.xpi into new profiles.
 XPI="$(ai-assistant/build.sh | tail -1)"
 mkdir -p "$APPDIR/usr/lib/thunderbird-jmap/distribution/extensions"

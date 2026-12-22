@@ -4,7 +4,7 @@
 [JMAP](https://jmap.io) client, made for [Stalwart Mail Server](https://stalw.art).
 Mail, contacts, calendars and Stalwart's file storage all sync over one JMAP
 connection, with no IMAP, SMTP, CalDAV or CardDAV setup. It is an experimental
-build of comm-central 162.0a1 "Daily".
+build based on Thunderbird 162.0.
 
 ## Stalwart compatibility
 
@@ -58,7 +58,7 @@ dynamic client registration when the server allows it.
   Stalwart through `/.well-known/jmap`, preferring JMAP when the server offers
   it. Vacation response, Sieve scripts and push settings live in Account Settings.
 
-It is developed and tested against Stalwart 1.0. Other JMAP servers (for
+It is developed and tested against Stalwart 1.3.2. Other JMAP servers (for
 example Fastmail or Cyrus) should work for mail, but are not tested.
 
 > This is an unofficial build, not a Mozilla product. It uses the unbranded
@@ -70,6 +70,17 @@ example Fastmail or Cyrus) should work for mail, but are not tested.
 2. Unzip it anywhere you can write to, for example `%LOCALAPPDATA%\thunderbird-jmap`.
 3. Run `thunderbird.exe -P` to create or pick a profile. Don't share a profile with a
    stock Thunderbird install.
+
+### Add a JMAP account
+
+Enter your full email address and click **Continue**. When the wizard finds
+JMAP, it selects it automatically. Use **Edit configuration** if you need to
+change the discovered session URL.
+
+If discovery doesn't find JMAP, go back to the email address screen and choose
+**Manual configuration**, then **JMAP**. Enter the **JMAP session URL** your
+server exposes, for example `https://mail.example.com/jmap/session`. This is
+the session endpoint, rather than the JMAP API URL returned by that endpoint.
 
 Updates: the build ships `distribution/policies.json`, which sets `AppUpdateURL` to this
 repository's latest `update.xml`. Thunderbird's normal updater then installs new
@@ -100,14 +111,26 @@ option also needs the helper in `ai-assistant/native/` (`install.sh` on Linux, `
 
 ## Source
 
-`patches/thunderbird-jmap.patch` applies on top of comm-central
-`5ca7b8c98d1cdbed7c17e475d7b57a14804bb2f7`, inside a Firefox tree at
-`b42441b06b` (mozilla-firefox/firefox). `patches/gecko-jmap.patch` applies to
-the Firefox tree itself: Gecko only loads a fixed list of mail URL schemes in
+Apply `patches/thunderbird-jmap.patch` to `comm/` at
+[`THUNDERBIRD_162_0_RELEASE`](https://github.com/thunderbird/thunderbird-desktop/tree/79386e4eb5f7e185cb58f6f158041a1fe05714d4).
+Apply `patches/gecko-jmap.patch` to the parent Firefox tree at
+[`FIREFOX_162_0_RELEASE`](https://github.com/mozilla-firefox/firefox/tree/e1faf9f52600559fe0ac1366c4f05c58cf746cd7).
+Gecko only loads a fixed list of mail URL schemes in
 the parent process, and the JMAP message scheme (`x-moz-jmap`) has to be on it
 or messages never display. Build with
 `ac_add_options --enable-project=comm/mail` and
 `ac_add_options --enable-update-channel=jmap`.
+
+On Windows, run `./mach build` and `./mach package` from the Firefox tree in
+MozillaBuild. Stage the resulting ZIP from the JMAP patch repository:
+
+```powershell
+.\packaging\stage-release-windows.ps1 -Package "<objdir>\dist\thunderbird-162.0.en-US.win64.zip" -OutputDirectory ".\release-162" -ZipOnly
+```
+
+For a signed release, replace `-ZipOnly` with `-MakeMar <path>` to a script that
+takes the staged application directory and signed MAR output path. The staging
+script also writes the release's `update.xml`. The output directory must be new.
 
 To build an updater that accepts this project's MARs, replace
 `toolkit/mozapps/update/updater/dep1.der` and `dep2.der` in the Firefox tree with
@@ -132,6 +155,16 @@ the cert baked into the updater must match, so losing the key forces a manual re
 
 Live tests (`mailnews/protocols/jmap/test/live`) run against a local Stalwart server.
 They are skipped unless a JSON file with test accounts exists; see `test/live/head.js`.
+`python ci/stalwart.py start 1.3.2 <new folder>` starts such a server and writes that file.
+Set `JMAP_LIVE_ACCOUNTS` to its path.
+
+### New Thunderbird and Stalwart releases
+
+The `Upstream releases` workflow looks for new stable releases of both every day. It applies the
+patches to the official Thunderbird source, builds on Linux, and runs the JMAP, live and
+browser tests against the newest Stalwart. The results are kept in the "Upstream
+compatibility" issue. Start the workflow by hand to test a beta or to test again after a fix.
+It does not publish anything.
 
 The JMAP code lives in:
 

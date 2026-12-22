@@ -1,49 +1,76 @@
-# Stage the release zip, add the update policy, build+sign the MAR, write update.xml.
-# Usage: powershell -File stage-release.ps1
+# Stage a mach package ZIP. Pass the maintainer's MAR script for release assets,
+# or use -ZipOnly for a local test ZIP without the GitHub update policy.
+[CmdletBinding(DefaultParameterSetName = 'Release')]
+param(
+    [Parameter(Mandatory)]
+    [string]$Package,
+
+    [Parameter(Mandatory)]
+    [string]$OutputDirectory,
+
+    [Parameter(Mandatory, ParameterSetName = 'Release')]
+    [string]$MakeMar,
+
+    [Parameter(Mandatory, ParameterSetName = 'Local')]
+    [switch]$ZipOnly
+)
+
 $ErrorActionPreference = 'Stop'
 $repo = 'Kaan88/thunderbird-jmap'
-$zip = 'E:\tb-obj-rel\dist\thunderbird-162.0a1.en-US.win64.zip'
-$st = 'E:\tb-build\stage'
-$out = 'E:\tb-build\release'
+$packagePath = (Resolve-Path -LiteralPath $Package).Path
+$outputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
+if (Test-Path -LiteralPath $outputPath) {
+    throw "Output directory already exists: $outputPath"
+}
+if (!$ZipOnly) {
+    $makeMarPath = (Resolve-Path -LiteralPath $MakeMar).Path
+    $bash = 'C:\mozilla-build\msys2\usr\bin\bash.exe'
+    $cygpath = 'C:\mozilla-build\msys2\usr\bin\cygpath.exe'
+}
 
-$ini = Get-Content 'E:\tb-obj-rel\dist\bin\application.ini'
-$buildId = (($ini | Select-String '^BuildID=').Line -split '=')[1].Trim()
-$version = (($ini | Select-String '^Version=').Line -split '=')[1].Trim()
-$tag = "v$version-$buildId"
-$base = "thunderbird-jmap-$version-$buildId-win64"
+New-Item -ItemType Directory -Path $outputPath | Out-Null
+$stage = Join-Path $outputPath '.stage'
+New-Item -ItemType Directory -Path $stage | Out-Null
+try {
+    Expand-Archive -LiteralPath $packagePath -DestinationPath $stage
+    $app = Join-Path $stage 'thunderbird'
+    $ini = Get-Content -LiteralPath (Join-Path $app 'application.ini')
+    $buildId = ($ini | Select-String '^BuildID=(\d{14})$').Matches.Groups[1].Value
+    $version = ($ini | Select-String '^Version=(\d[\da-zA-Z.]+)$').Matches.Groups[1].Value
+    if (!$version -or !$buildId) {
+        throw 'The packaged application.ini must contain a Thunderbird version and build ID.'
+    }
+    $tag = "v$version-$buildId"
+    $base = "thunderbird-jmap-$version-$buildId-win64"
+    $distribution = Join-Path $app 'distribution'
+    $utf8 = New-Object Text.UTF8Encoding $false
 
-if (Test-Path $st) { Remove-Item -Recurse -Force $st }
-if (Test-Path $out) { Remove-Item -Recurse -Force $out }
-New-Item -ItemType Directory $st, $out | Out-Null
-Expand-Archive $zip $st
-$app = Join-Path $st 'thunderbird'
+    # Thunderbird installs distribution\extensions into profiles on first run.
+    $xpi = & (Join-Path $PSScriptRoot '..\ai-assistant\build.ps1')
+    $extensions = Join-Path $distribution 'extensions'
+    New-Item -ItemType Directory -Force $extensions | Out-Null
+    Copy-Item -LiteralPath $xpi -Destination (Join-Path $extensions 'ai-assistant@thunderbird-jmap.xpi')
 
-# Point the updater at our GitHub releases instead of Mozilla's servers.
-New-Item -ItemType Directory -Force (Join-Path $app 'distribution') | Out-Null
-$policies = @{ policies = @{ AppUpdateURL = "https://github.com/$repo/releases/latest/download/update.xml" } } | ConvertTo-Json -Depth 4
-[IO.File]::WriteAllText((Join-Path $app 'distribution\policies.json'), $policies, (New-Object Text.UTF8Encoding $false))
+    if (!$ZipOnly) {
+        $policies = @{
+            policies = @{ AppUpdateURL = "https://github.com/$repo/releases/latest/download/update.xml" }
+        } | ConvertTo-Json -Depth 4
+        [IO.File]::WriteAllText((Join-Path $distribution 'policies.json'), $policies, $utf8)
+    }
 
-# Bundle the AI assistant add-on: Thunderbird installs distribution\extensions\*.xpi into profiles on first run.
-$aiDir = 'E:\tb-build\thunderbird-ai-assistant'
-$xpi = & powershell -NoProfile -File (Join-Path $aiDir 'build.ps1') | Select-Object -Last 1
-New-Item -ItemType Directory -Force (Join-Path $app 'distribution\extensions') | Out-Null
-Copy-Item $xpi (Join-Path $app 'distribution\extensions\ai-assistant@thunderbird-jmap.xpi') -Force
+    Compress-Archive -LiteralPath $app -DestinationPath (Join-Path $outputPath "$base.zip")
+    if (!$ZipOnly) {
+        $mar = Join-Path $outputPath "$base.complete.mar"
+        $env:MOZILLABUILD = 'C:\mozilla-build\'
+        & $bash -l (& $cygpath -u $makeMarPath) (& $cygpath -u $app) (& $cygpath -u $mar)
+        if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $mar)) {
+            throw 'The MAR script failed to produce the signed update.'
+        }
 
-# Zip for fresh installs.
-Compress-Archive -Path $app -DestinationPath (Join-Path $out "$base.zip")
-
-# Signed complete MAR.
-$env:MOZILLABUILD = 'C:\mozilla-build\'
-$ErrorActionPreference = 'Continue'
-& C:\mozilla-build\msys2\usr\bin\bash.exe -l /e/tb-build/make-mar.sh /e/tb-build/stage/thunderbird "/e/tb-build/release/$base.complete.mar" 2>$null
-$ErrorActionPreference = 'Stop'
-$mar = Join-Path $out "$base.complete.mar"
-if (-not (Test-Path $mar)) { throw 'MAR not produced' }
-
-$hash = (Get-FileHash -Algorithm SHA512 $mar).Hash.ToLower()
-$size = (Get-Item $mar).Length
-$url = "https://github.com/$repo/releases/download/$tag/$base.complete.mar"
-$xml = @"
+        $hash = (Get-FileHash -Algorithm SHA512 -LiteralPath $mar).Hash.ToLowerInvariant()
+        $size = (Get-Item -LiteralPath $mar).Length
+        $url = "https://github.com/$repo/releases/download/$tag/$base.complete.mar"
+        $xml = @"
 <?xml version="1.0" encoding="UTF-8"?>
 <updates>
   <update type="minor" displayVersion="$version" appVersion="$version" platformVersion="$version" buildID="$buildId" detailsURL="https://github.com/$repo/releases/tag/$tag">
@@ -51,6 +78,11 @@ $xml = @"
   </update>
 </updates>
 "@
-[IO.File]::WriteAllText((Join-Path $out 'update.xml'), $xml, (New-Object Text.UTF8Encoding $false))
-"tag=$tag"
-Get-ChildItem $out | Select-Object Name, Length | Format-Table -AutoSize | Out-String
+        [IO.File]::WriteAllText((Join-Path $outputPath 'update.xml'), $xml, $utf8)
+    }
+
+    "tag=$tag"
+    Get-ChildItem -LiteralPath $outputPath -File | Select-Object Name, Length
+} finally {
+    Remove-Item -LiteralPath $stage -Recurse -Force
+}
