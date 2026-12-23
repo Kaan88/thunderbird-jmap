@@ -1,5 +1,5 @@
 diff --git a/docshell/base/BaseHistory.cpp b/docshell/base/BaseHistory.cpp
-index 5bd3ba7..a57bb1d 100644
+index 5bd3ba74e7..a57bb1dd01 100644
 --- a/docshell/base/BaseHistory.cpp
 +++ b/docshell/base/BaseHistory.cpp
 @@ -25,7 +25,8 @@ static constexpr nsLiteralCString kDisallowedSchemes[] = {
@@ -13,7 +13,7 @@ index 5bd3ba7..a57bb1d 100644
  // about:smartpage renders a page the user asked Firefox to generate, so unlike
  // the rest of about: it belongs in history alongside the pages they browsed to.
 diff --git a/docshell/base/nsDocShell.cpp b/docshell/base/nsDocShell.cpp
-index 403f0ca..f04917b 100644
+index 403f0cab03..f04917b6d2 100644
 --- a/docshell/base/nsDocShell.cpp
 +++ b/docshell/base/nsDocShell.cpp
 @@ -9404,7 +9404,7 @@ bool nsDocShell::CanLoadInParentProcess(nsIURI* aURI) {
@@ -26,7 +26,7 @@ index 403f0ca..f04917b 100644
    }
  #endif
 diff --git a/dom/base/nsFrameLoader.cpp b/dom/base/nsFrameLoader.cpp
-index 8db0fc8..44d91ba 100644
+index 8db0fc89b5..44d91ba8ae 100644
 --- a/dom/base/nsFrameLoader.cpp
 +++ b/dom/base/nsFrameLoader.cpp
 @@ -2608,6 +2608,8 @@ bool nsFrameLoader::TryRemoteBrowserInternal() {
@@ -47,7 +47,7 @@ index 8db0fc8..44d91ba 100644
              "chrome://browser/content/webext-panels.xhtml"_ns,
              "chrome://devtools/content/netmonitor/index.html"_ns,
 diff --git a/dom/ipc/ProcessIsolation.cpp b/dom/ipc/ProcessIsolation.cpp
-index b5ba80f..72a8f08 100644
+index b5ba80ff4a..72a8f08f32 100644
 --- a/dom/ipc/ProcessIsolation.cpp
 +++ b/dom/ipc/ProcessIsolation.cpp
 @@ -362,7 +362,7 @@ static IsolationBehavior IsolationBehaviorForURI(nsIURI* aURI,
@@ -58,4 +58,47 @@ index b5ba80f..72a8f08 100644
 +      scheme == "x-moz-graph"_ns || scheme == "x-moz-jmap"_ns) {
      return IsolationBehavior::Parent;
    }
+ 
+diff --git a/toolkit/mozapps/extensions/internal/XPIProvider.sys.mjs b/toolkit/mozapps/extensions/internal/XPIProvider.sys.mjs
+index f448b25915..11b37af344 100644
+--- a/toolkit/mozapps/extensions/internal/XPIProvider.sys.mjs
++++ b/toolkit/mozapps/extensions/internal/XPIProvider.sys.mjs
+@@ -75,6 +75,7 @@ const PREF_XPI_SIGNATURES_REQUIRED = "xpinstall.signatures.required";
+ const PREF_LANGPACK_SIGNATURES = "extensions.langpacks.signatures.required";
+ const PREF_INSTALL_DISTRO_ADDONS = "extensions.installDistroAddons";
+ const PREF_BRANCH_INSTALLED_ADDON = "extensions.installedDistroAddon.";
++const PREF_DISTRO_ADDONS_BUILD = "extensions.installedDistroAddons.buildID";
+ const PREF_SYSTEM_ADDON_SET = "extensions.systemAddonSet";
+ 
+ const PREF_EM_LAST_APP_BUILD_ID = "extensions.lastAppBuildId";
+@@ -3226,6 +3227,12 @@ export var XPIProvider = {
+       distroDirs.push(langPackDir);
+     }
+ 
++    // Builds with JMAP support are updated without a new version of the app, and
++    // can then bring a newer add-on.
++    const { appBuildID } = Services.appinfo;
++    const isNewBuild =
++      Services.prefs.getStringPref(PREF_DISTRO_ADDONS_BUILD, "") != appBuildID;
++
+     let changed = false;
+     for (let distroDir of distroDirs) {
+       logger.warn(`Checking ${distroDir.path} for addons`);
+@@ -3250,6 +3257,7 @@ export var XPIProvider = {
+          * just continue */
+         if (
+           !aAppChanged &&
++          !isNewBuild &&
+           Services.prefs.prefHasUserValue(PREF_BRANCH_INSTALLED_ADDON + id)
+         ) {
+           continue;
+@@ -3277,6 +3285,9 @@ export var XPIProvider = {
+       }
+     }
+ 
++    if (isNewBuild) {
++      Services.prefs.setStringPref(PREF_DISTRO_ADDONS_BUILD, appBuildID);
++    }
+     return changed;
+   },
  

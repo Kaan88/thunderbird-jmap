@@ -11,7 +11,8 @@
 - `mail/components/jmapfiles/`: files
 
 `patches/gecko-jmap.patch` is small. Gecko only loads a fixed list of mail URL schemes in the parent
-process, and the JMAP message scheme (`x-moz-jmap`) has to be on it or messages never display.
+process, and the JMAP message scheme (`x-moz-jmap`) has to be on it or messages never display. It also
+lets a new build of the same Thunderbird version update the bundled AI assistant.
 
 ## Build
 
@@ -50,6 +51,9 @@ runs the JMAP, live and browser tests against the newest Stalwart. The results a
 [Upstream compatibility](https://github.com/Kaan88/thunderbird-jmap/issues/2) issue. Start the workflow
 by hand to test a beta or to test again after a fix. It does not publish anything.
 
+It also comments there with links to the notes of new [Bulwark](https://github.com/bulwarkmail/webmail) releases,
+another JMAP client for Stalwart, as a source of ideas. Nothing of Bulwark is tested.
+
 Some of Thunderbird's own tests depend on timing, so up to three test files that fail in a group are run
 once more. The results name the ones that only passed on the second try.
 
@@ -64,6 +68,10 @@ Stage the ZIP from `mach package` in this repository:
 The output directory must be new.
 
 ## Release (maintainer)
+
+Make release builds with a full `./mach build`. After `./mach build faster`, `application.ini` has a new build
+ID but the program still has the old one, and every copy would install the same update again and again.
+Raise the version in `ai-assistant/manifest.json` when the add-on changed, or existing profiles keep the old one.
 
 For a signed release, replace `-ZipOnly` with `-MakeMar <path>` to a script that takes the staged
 application directory and the path for the signed MAR. The staging script then also writes the

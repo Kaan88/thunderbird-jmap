@@ -28,7 +28,18 @@
               }
             }
           },
-          { "name": "using", "type": "array", "items": { "type": "string" }, "optional": true }
+          { "name": "using", "type": "array", "items": { "type": "string" }, "optional": true },
+          { "name": "expect", "type": "string", "optional": true, "description": "The identity from resolveAccount. The request fails when the account is another one by now." }
+        ]
+      },
+      {
+        "name": "resolveAccount",
+        "type": "function",
+        "async": true,
+        "description": "Which JMAP account a name means: its server key, name, signed-in user and an identity to pass back as `expect`.",
+        "parameters": [
+          { "name": "account", "type": "string", "description": "Server key, account id, name or email; empty for the first JMAP account." },
+          { "name": "accountId", "type": "string", "optional": true, "description": "For an upload: the JMAP account id it goes to, empty for the default one. The answer then has jmapAccountId and jmapAccountName." }
         ]
       },
       {
@@ -59,7 +70,8 @@
           { "name": "account", "type": "string" },
           { "name": "text", "type": "string" },
           { "name": "type", "type": "string", "optional": true },
-          { "name": "accountId", "type": "string", "optional": true }
+          { "name": "accountId", "type": "string", "optional": true },
+          { "name": "expect", "type": "string", "optional": true }
         ]
       }
     ]

@@ -71,6 +71,18 @@
     return sel.getRangeAt(0).cloneRange();
   }
 
+  // What plain text can't keep, in the part that would be replaced.
+  function richParts(range) {
+    const frag = range.cloneContents();
+    const has = s => !!frag.querySelector(s);
+    const parts = [];
+    if (has("img, video, audio")) parts.push("images");
+    if (has("a[href]")) parts.push("links");
+    if (has("table")) parts.push("tables");
+    if (has("b, strong, i, em, u, s, font, ul, ol, h1, h2, h3, h4, h5, h6, pre, code, span[style]")) parts.push("formatting");
+    return parts;
+  }
+
   function state() {
     const sel = selectionRange();
     savedRange = sel || (window.getSelection()?.rangeCount ? window.getSelection().getRangeAt(0).cloneRange() : null);
@@ -87,6 +99,7 @@
     return {
       selection: sel ? toText(sel.cloneContents()) : "",
       own: toText(ownRange().cloneContents()),
+      loses: richParts(sel || ownRange()),
       quote,
     };
   }

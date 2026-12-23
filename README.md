@@ -19,8 +19,8 @@ all there. There is no IMAP, SMTP, CalDAV or CardDAV to set up.
 
 ## What you get
 
-- **Mail:** folders, tags, search on the server, undo, and an offline queue for changes you make
-  without a connection.
+- **Mail:** folders, tags, search on the server and undo. Read, star, tag and junk changes you make
+  without a connection are sent later; moving and deleting need one.
 - **Changes show up right away:** the server tells Thunderbird about new mail, events, contacts and
   files, so it doesn't have to keep asking.
 - **Calendars:** events, reminders, invitations and free/busy times.
@@ -121,8 +121,7 @@ The server's rate limits and `maxConcurrentRequests` are respected.
 
 **Not there yet:**
 
-- shared mailboxes from other accounts, and JMAP over WebSocket;
-- accounts with more than 500 mail folders may fail to load.
+- shared mailboxes from other accounts, and JMAP over WebSocket.
 
 ## Building and contributing
 

@@ -29,6 +29,8 @@ const state = {
   convSettings: null,
   sentContext: new Set(),
   lastMessageId: null,
+  turnMessageId: null, // the message a draft in the current answer replies to
+  turnReadId: null, // another message the assistant read for this answer
   busy: false,
   abort: null,
   pendingApprovals: new Set(),
@@ -553,9 +555,13 @@ function onFence(lang, code) {
   text.className = "text";
   text.textContent = code;
   box.appendChild(text);
-  const buttons = document.createElement("div");
-  buttons.className = "buttons";
-  const add = (label, fn, primary) => {
+  const row = () => {
+    const div = document.createElement("div");
+    div.className = "buttons";
+    box.appendChild(div);
+    return div;
+  };
+  const add = (buttons, label, fn, primary) => {
     const b = document.createElement("button");
     b.textContent = label;
     if (primary) {
@@ -573,14 +579,26 @@ function onFence(lang, code) {
     });
     buttons.appendChild(b);
   };
-  const replyTo = state.lastMessageId;
-  if (replyTo) {
-    add("Open as reply", () => openReply(replyTo, code, false), true);
-    add("Reply all", () => openReply(replyTo, code, true));
+  // The message that was open, and one the assistant read for this answer.
+  // Which of them the draft answers is not known then: both are offered, and
+  // neither as the first choice.
+  const targets = [...new Set([state.turnMessageId, state.turnReadId].filter(Boolean))];
+  for (const replyTo of targets) {
+    // Say which message it answers; it need not be the one shown now.
+    const target = document.createElement("div");
+    target.className = "muted";
+    box.appendChild(target);
+    messenger.messages.get(replyTo).then(
+      h => (target.textContent = `Reply to: ${h.subject || "(no subject)"} — ${h.author}`),
+      () => {}
+    );
+    const buttons = row();
+    add(buttons, "Open as reply", () => openReply(replyTo, code, false), targets.length == 1);
+    add(buttons, "Reply all", () => openReply(replyTo, code, true));
   }
-  add("New message", () => openNewMessage({}, code), !replyTo);
-  add("Copy", () => navigator.clipboard.writeText(code));
-  box.appendChild(buttons);
+  const buttons = row();
+  add(buttons, "New message", () => openNewMessage({}, code), !targets.length);
+  add(buttons, "Copy", () => navigator.clipboard.writeText(code));
   return box;
 }
 
@@ -652,7 +670,8 @@ function stepView(call, result) {
   return d;
 }
 
-function approvalView(view, description, { always, details, confirmLabel, danger }) {
+/** Shows what an action does, and asks first if `always`. */
+function approvalView(view, description, { always, details, confirmLabel, danger }, onCard) {
   const card = document.createElement("div");
   card.className = "approval";
   if (danger) {
@@ -670,8 +689,9 @@ function approvalView(view, description, { always, details, confirmLabel, danger
   }
   if (!always) {
     card.classList.add("done");
-    what.textContent = `Did: ${description}`;
+    what.textContent = `Doing: ${description}`;
     view.append(card);
+    onCard(text => (what.textContent = `${text}: ${description}`));
     return Promise.resolve(true);
   }
   const buttons = document.createElement("div");
@@ -684,7 +704,7 @@ function approvalView(view, description, { always, details, confirmLabel, danger
   buttons.append(yes, no);
   card.appendChild(buttons);
   view.append(card);
-  yes.focus();
+  // Don't focus a button: a key meant for the text box would press it.
   return new Promise(resolve => {
     const done = ok => {
       state.pendingApprovals.delete(entry);
@@ -750,6 +770,8 @@ async function send(text, { label } = {}) {
   }
 
   setBusy(true);
+  state.turnMessageId = state.message?.id ?? state.lastMessageId;
+  state.turnReadId = null;
   addUserBubble(text, label);
   const view = new AnswerView();
   scrollDown();
@@ -778,20 +800,34 @@ async function send(text, { label } = {}) {
         }
       },
       runTool: async call => {
-        if (call.name == "read_message" || call.name == "search_mail") {
-          state.lastMessageId = call.name == "read_message" ? Number(call.args.id) : state.lastMessageId;
+        if (call.name == "read_message") {
+          // It may only have been looked up, so it does not take the place of
+          // the message the user had open.
+          const id = Number(call.args.id);
+          if (!state.turnMessageId) {
+            state.turnMessageId = id;
+          } else if (id != state.turnMessageId) {
+            state.turnReadId = id;
+          }
         }
         if (call.args?.replyTo) {
-          state.lastMessageId = Number(call.args.replyTo);
+          state.turnMessageId = Number(call.args.replyTo);
+          state.turnReadId = null;
         }
         let result;
+        let report = () => {};
         try {
           result = await runTool(call, {
-            settings: state.convSettings,
-            approve: (description, opts) => approvalView(view, description, opts),
+            // Always the current ones: "Off" must also stop this conversation.
+            get settings() {
+              return state.settings;
+            },
+            approve: (description, opts) => approvalView(view, description, opts, f => (report = f)),
             signal: abort.signal,
           });
+          report(result.isError ? "Not confirmed" : "Did");
         } catch (e) {
+          report(e?.name == "AbortError" ? "Stopped, may be done" : "Failed");
           if (e?.name != "AbortError") {
             view.error(`${call.name} failed: ${e?.message || e}`);
           }

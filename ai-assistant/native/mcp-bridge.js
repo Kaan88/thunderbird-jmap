@@ -2,7 +2,8 @@
 // stdio MCP server launched by Claude Code; relays tool calls to host.js over TCP.
 "use strict";
 const net = require("net");
-const [port, token] = process.argv.slice(2);
+const [port] = process.argv.slice(2);
+const token = process.env.AI_ASSISTANT_TOKEN || "";
 const err = (...a) => process.stderr.write("[mcp-bridge] " + a.join(" ") + "\n");
 
 let tools = null;

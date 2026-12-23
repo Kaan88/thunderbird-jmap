@@ -5,15 +5,17 @@
 //             in "Act on its own" mode
 //   confirm - sends mail or destroys data; the user is ALWAYS asked, whatever
 //             the setting, and sees exactly what will happen
-// `risk` may be a function of the arguments (raw JMAP calls).
+// `risk` may be a function of the arguments (raw JMAP calls). `mustAsk` turns
+// a "change" into "confirm" once it is known what it would do.
 
 import {
   allFolders,
-  attachmentsOf,
+  asData,
   buildVCard,
   clearFolderCache,
   describeHeader,
   findFolder,
+  folderLabel,
   messageForModel,
   parseVCard,
 } from "./mail.js";
@@ -75,15 +77,51 @@ async function folderOrThrow(spec) {
   return f;
 }
 
-async function collect(page, limit) {
-  let messages = page.messages || [];
+/** All messages of a paged list, newest first; `partial` if it took too long. */
+async function collectAll(page, { max = 50000, ms = 30000, enough = () => false } = {}) {
+  const stopAt = Date.now() + ms;
+  const messages = [...(page.messages || [])];
+  let partial = false;
+  while (page.id && !enough(messages)) {
+    if (messages.length >= max || Date.now() > stopAt) {
+      partial = true;
+      break;
+    }
+    page = await messenger.messages.continueList(page.id);
+    messages.push(...(page.messages || []));
+  }
   if (page.id) {
     try {
       await messenger.messages.abortList(page.id);
     } catch (e) {}
   }
   messages.sort((x, y) => new Date(y.date) - new Date(x.date));
-  return messages.slice(0, limit);
+  return { messages, partial };
+}
+
+/** Lower-case words of a search text; "quoted words" stay together. */
+function searchWords(text) {
+  return [...String(text || "").toLowerCase().matchAll(/"([^"]+)"|(\S+)/g)].map(m => (m[1] || m[2]).trim()).filter(Boolean);
+}
+const hasAll = (value, words) => {
+  const v = String(value || "").toLowerCase();
+  return words.every(w => v.includes(w));
+};
+
+async function bodyText(id) {
+  try {
+    const parts = await messenger.messages.listInlineTextParts(id);
+    return parts.map(p => (p.contentType == "text/html" ? new DOMParser().parseFromString(p.content, "text/html").body?.textContent : p.content)).join("\n").replace(/\s+/g, " ");
+  } catch (e) {
+    return "";
+  }
+}
+
+/** Local date as YYYY-MM-DD, `days` days later. */
+function localDay(date, days = 0) {
+  const d = new Date(date.getFullYear(), date.getMonth(), date.getDate() + days);
+  const pad = n => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
 async function tagKeys(names) {
@@ -124,7 +162,7 @@ const TEXTISH = /^(text\/|application\/(json|xml|.*\+xml|.*\+json|x-sh|javascrip
 
 // vCard: replace whole properties, keep everything else as it was.
 function patchVCard(vcard, changes) {
-  const esc = v => String(v).replace(/\\/g, "\\\\").replace(/\n/g, "\\n").replace(/,/g, "\\,").replace(/;/g, "\\;");
+  const esc = v => String(v).replace(/\\/g, "\\\\").replace(/\r\n?|\n/g, "\\n").replace(/,/g, "\\,").replace(/;/g, "\\;");
   const lines = String(vcard).replace(/\r?\n[ \t]/g, "").split(/\r?\n/).filter(Boolean);
   const set = (key, values) => {
     const keep = lines.filter(l => l.split(":")[0].split(";")[0].split(".").pop().toUpperCase() != key);
@@ -154,9 +192,33 @@ function patchVCard(vcard, changes) {
   return lines.join("\r\n");
 }
 
+/** The one with this id, or else the only one with this name. */
+function pickOne(list, spec, what) {
+  const byId = list.find(x => x.id == spec);
+  if (byId) {
+    return byId;
+  }
+  const found = list.filter(x => x.name?.toLowerCase() == String(spec).toLowerCase());
+  if (!found.length) {
+    throw new Error(`No ${what} called "${spec}".`);
+  }
+  if (found.length > 1) {
+    throw new Error(`Several ${what}s are called "${spec}". Give the id of one: ${found.map(x => x.id).join(", ")}.`);
+  }
+  return found[0];
+}
+
 async function writableBook(name) {
-  const books = (await messenger.addressBooks.list(false)).filter(b => !b.readOnly);
-  const book = (name && books.find(b => b.name.toLowerCase() == String(name).toLowerCase() || b.id == name)) || books.find(b => !b.remote) || books[0];
+  const books = await messenger.addressBooks.list(false);
+  if (name) {
+    const book = pickOne(books, name, "address book");
+    if (book.readOnly) {
+      throw new Error(`The address book "${book.name}" can't be changed.`);
+    }
+    return book;
+  }
+  const writable = books.filter(b => !b.readOnly);
+  const book = writable.find(b => !b.remote) || writable[0];
   if (!book) {
     throw new Error("No address book can take changes.");
   }
@@ -164,14 +226,99 @@ async function writableBook(name) {
 }
 
 async function findList(spec) {
+  const lists = [];
   for (const book of await messenger.addressBooks.list(false)) {
-    for (const l of await messenger.mailingLists.list(book.id)) {
-      if (l.id == spec || l.name.toLowerCase() == String(spec).toLowerCase()) {
-        return l;
-      }
+    lists.push(...(await messenger.addressBooks.mailingLists.list(book.id)));
+  }
+  return pickOne(lists, spec, "mailing list");
+}
+
+/** The calendar for a new "event" or "task". */
+async function calendarFor(spec, kind) {
+  const calendars = await messenger.aiCalendar.listCalendars();
+  const fits = c => !c.disabled && c.writable && (kind == "task" ? c.supportsTasks : c.supportsEvents);
+  if (spec) {
+    const calendar = pickOne(calendars, spec, "calendar");
+    if (!fits(calendar)) {
+      throw new Error(`The calendar "${calendar.name}" can't take a new ${kind}.`);
+    }
+    return calendar;
+  }
+  const usable = calendars.filter(fits);
+  if (!usable.length) {
+    throw new Error(`There is no calendar that can take a new ${kind}. Turn on or add a calendar in the Calendar tab first.`);
+  }
+  // Prefer a non-local calendar (e.g. the JMAP/CalDAV one) over "Home".
+  return usable.find(c => c.type != "storage") || usable[0];
+}
+
+/**
+ * Whether a folder is a Trash folder or inside one, as of now: which folder
+ * is the Trash can change in the settings at any time.
+ */
+async function isInTrash(folder) {
+  clearFolderCache();
+  return (await allFolders()).some(
+    f =>
+      f.specialUse?.includes("trash") &&
+      f.accountId == folder.accountId &&
+      (folder.path == f.path || folder.path.startsWith(`${f.path}/`))
+  );
+}
+
+/**
+ * Whether deleting these messages is final: mail that is in the Trash
+ * already, and accounts without a Trash folder.
+ */
+async function deletesForGood(ids) {
+  clearFolderCache();
+  const trash = (await allFolders()).filter(f => f.specialUse?.includes("trash"));
+  for (const id of ids) {
+    const folder = (await messenger.messages.get(id)).folder;
+    const own = trash.filter(f => f.accountId == folder?.accountId);
+    if (!own.length || own.some(f => folder.path == f.path || folder.path.startsWith(`${f.path}/`))) {
+      return true;
     }
   }
-  throw new Error(`No mailing list called "${spec}".`);
+  return false;
+}
+
+const NOW_TRASH = "NOT done: that folder has become the Trash since this was prepared. Ask again if the user wants it.";
+
+/**
+ * The contact with this id and its address book. The same id can be in
+ * several books (one vCard in two accounts), and Thunderbird then picks one.
+ */
+async function contactIn(id, bookSpec) {
+  const holders = [];
+  for (const book of await messenger.addressBooks.list(false)) {
+    const node = (await messenger.addressBooks.contacts.list(book.id)).find(n => n.id == id);
+    if (node) {
+      holders.push({ book, node });
+    }
+  }
+  if (!holders.length) {
+    throw new Error(`No contact with the id ${id}. Use search_contacts.`);
+  }
+  if (holders.length > 1) {
+    throw new Error(
+      `The contact id ${id} is in several address books (${holders.map(h => h.book.name).join(", ")}). It can't be changed from here without risking the wrong one; tell the user to do it in the address book.`
+    );
+  }
+  const [found] = holders;
+  if (bookSpec && found.book.id != bookSpec && found.book.name?.toLowerCase() != String(bookSpec).toLowerCase()) {
+    throw new Error(`That contact is in the address book "${found.book.name}", not in "${bookSpec}".`);
+  }
+  return { book: found.book, name: parseVCard(found.node.vCard).name || id };
+}
+
+/** The contact as it is now, if it still is in the book the user saw. */
+async function contactStillIn(a) {
+  const node = await messenger.addressBooks.contacts.get(a.id);
+  if (node.parentId != a.$contact.book.id) {
+    throw new Error(`Nothing was changed: the contact is no longer in "${a.$contact.book.name}".`);
+  }
+  return node;
 }
 
 // ---------------------------------------------------------------- composing
@@ -259,10 +406,98 @@ async function composeFor(a) {
   return openNewMessage(details, a.body);
 }
 
-function describeMail(a, verb) {
+/** The text of a page, with its line breaks. */
+function readableText(body) {
+  const copy = body.cloneNode(true);
+  for (const el of copy.querySelectorAll("style, script")) {
+    el.remove();
+  }
+  for (const br of copy.querySelectorAll("br")) {
+    br.replaceWith("\n");
+  }
+  for (const el of copy.querySelectorAll("p, div, li, tr, blockquote, pre, h1, h2, h3, h4, h5, h6")) {
+    el.append("\n");
+  }
+  return copy.textContent.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+/** A fingerprint of an attachment's content; empty if it can't be read. */
+async function digestOf(attachmentId) {
+  try {
+    const file = await messenger.compose.getAttachmentFile(attachmentId);
+    if (file.size > 25e6) {
+      return "";
+    }
+    const hash = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
+    return [...new Uint8Array(hash)].map(b => b.toString(16).padStart(2, "0")).join("");
+  } catch (e) {
+    return "";
+  }
+}
+
+/**
+ * The message in a compose window as it would be sent. `key` changes with
+ * everything the recipients would get. `links` says where each link and
+ * remote picture really goes.
+ */
+async function composedMail(tabId) {
+  const details = await messenger.compose.getComposeDetails(tabId);
+  const attachments = [];
+  for (const { id, name, size } of await messenger.compose.listAttachments(tabId)) {
+    // A file swapped for another of the same name and size is another file.
+    attachments.push({ id, name, size, digest: await digestOf(id) });
+  }
+  let text = details.plainTextBody || "";
+  let html = "";
+  const links = [];
+  if (!details.isPlainText) {
+    const doc = new DOMParser().parseFromString(details.body || "", "text/html");
+    text = readableText(doc.body);
+    html = doc.body.innerHTML;
+    for (const el of doc.querySelectorAll("[href], [src]")) {
+      const target = el.getAttribute("href") || el.getAttribute("src") || "";
+      if (/^(data|cid|mailbox|imap|jmap|blob):/i.test(target)) {
+        continue;
+      }
+      const shown = el.textContent.replace(/\s+/g, " ").trim();
+      const line = el.hasAttribute("href") ? (shown && shown != target ? `“${shown}” → ${target}` : target) : `(picture) ${target}`;
+      if (!links.includes(line)) {
+        links.push(line);
+      }
+    }
+  }
+  const { from, to, cc, bcc, replyTo, followupTo, newsgroups, subject } = details;
+  return {
+    ...details,
+    text,
+    links,
+    attachments,
+    // Attachments whose content can't be compared: too large or unreadable.
+    unchecked: attachments.filter(x => !x.digest).map(x => x.name),
+    // attachVCard: Thunderbird adds the user's own contact details while sending.
+    key: JSON.stringify([from, to, cc, bcc, replyTo, followupTo, newsgroups, subject, text, html, attachments, !!details.attachVCard]),
+  };
+}
+
+/** “subject” from sender, of the message that is answered or forwarded. */
+async function originalOf(a) {
+  const id = Number(a.replyTo || a.forward);
+  if (!id) {
+    return "";
+  }
+  try {
+    const h = await messenger.messages.get(id);
+    return `“${h.subject || "(no subject)"}” from ${h.author}`;
+  } catch (e) {
+    return `message ${id}`;
+  }
+}
+
+async function describeMail(a, verb) {
+  const original = await originalOf(a);
   const kind = a.replyTo ? (a.replyAll ? "reply to all" : "reply") : a.forward ? "forward" : "new message";
   const to = [...(a.to || []), ...(a.cc || []).map(x => `cc ${x}`), ...(a.bcc || []).map(x => `bcc ${x}`)];
-  return `${verb} ${kind}${a.subject ? ` “${a.subject}”` : ""}${to.length ? ` to ${to.join(", ")}` : ""}${a.from ? ` from ${a.from}` : ""}`;
+  return `${verb} ${kind}${original ? ` (${original})` : ""}${a.subject ? ` “${a.subject}”` : ""}${to.length ? ` to ${to.join(", ")}` : ""}${a.from ? ` from ${a.from}` : ""}`;
 }
 
 const composeParams = {
@@ -279,7 +514,27 @@ const composeParams = {
 
 // ---------------------------------------------------------------- JMAP
 
-const JMAP_READ = /\/(get|query|changes|queryChanges|parse|lookup|validate|getAvailability|echo)$/;
+const JMAP_READ = /^\w+\/(get|query|changes|queryChanges|parse|lookup|validate|getAvailability|echo)$/;
+
+// Changes that may run without asking in "Act on its own" mode: marks on
+// messages, new messages and folders, a folder's name. Everything else
+// (sending, filters, vacation replies, identities, unknown methods) asks.
+// So does CalendarEvent/set: the server can tell the guests of a meeting, and
+// the call doesn't say whether the event has any. And so do raw changes of
+// files, contacts, address books and calendars: an update can replace a file
+// or empty a contact, which is as good as deleting it.
+const JMAP_SILENT = /^(Email|Mailbox)\/set$/;
+// Arguments that delete, share or send. They can also come from an earlier
+// result ("#destroy").
+const JMAP_DANGEROUS_ARG = /^#?(destroy|onDestroy.*|onSuccessDestroy.*|onSuccess.*Destroy.*|sendSchedulingMessages)$/i;
+
+/** Whether a JMAP call can move messages or mailboxes, also to the Trash. */
+function movesMail(name, args) {
+  if (!/^(Email|Mailbox)\/set$/.test(name)) {
+    return false;
+  }
+  return !!args["#update"] || /"(\/?mailboxIds|parentId|role)\b/.test(JSON.stringify(args.update || {}));
+}
 
 function jmapRisk(a) {
   const calls = Array.isArray(a.calls) ? a.calls : [];
@@ -290,8 +545,13 @@ function jmapRisk(a) {
       continue;
     }
     const args = c?.args || {};
-    const destroys = Array.isArray(args.destroy) ? args.destroy.length : args.destroy ? 1 : 0;
-    if (name == "EmailSubmission/set" || destroys || args.onDestroyRemoveEmails || name == "Email/import") {
+    const dangerous = Object.entries(args).some(
+      ([key, value]) => JMAP_DANGEROUS_ARG.test(key) && value && !(Array.isArray(value) && !value.length)
+    );
+    // "#..." takes what is changed from an earlier result, so the call does
+    // not say what it is.
+    const indirect = Object.keys(args).some(key => key.startsWith("#"));
+    if (!JMAP_SILENT.test(name) || dangerous || indirect || movesMail(name, args) || /shareWith/i.test(JSON.stringify(args))) {
       return "confirm";
     }
     risk = "change";
@@ -302,13 +562,40 @@ function jmapRisk(a) {
 function describeJmap(a) {
   const calls = (a.calls || []).map(c => {
     const args = c.args || {};
-    const n = k => (Array.isArray(args[k]) ? args[k].length : args[k] ? Object.keys(args[k]).length : 0);
+    const n = k => {
+      if (args[`#${k}`]) return "everything an earlier call finds";
+      return Array.isArray(args[k]) ? args[k].length : args[k] ? Object.keys(args[k]).length : 0;
+    };
     const counts = c.name?.endsWith("/set")
       ? ` (create ${n("create")}, update ${n("update")}, destroy ${n("destroy")})`
       : "";
     return `${c.name}${counts}`;
   });
-  return `JMAP${a.account ? ` on ${a.account}` : ""}: ${calls.join(", ")}${(a.calls || []).some(c => c.name == "EmailSubmission/set") ? " — this SENDS mail" : ""}`;
+  const on = a.$account ? `${a.$account.name}${a.$account.username ? ` (${a.$account.username})` : ""}` : a.account;
+  return `JMAP${on ? ` on ${on}` : ""}: ${calls.join(", ")}${(a.calls || []).some(c => c.name == "EmailSubmission/set") ? " — this SENDS mail" : ""}`;
+}
+
+/**
+ * Settles which JMAP account a change is for, before the user is asked. A
+ * change without an account must not land in just the first one, and what
+ * runs later must be the account that was shown, also if the accounts changed
+ * while the question was open.
+ */
+async function nameJmapAccount(a, upload = false) {
+  if (!a.account) {
+    const accounts = (await messenger.accounts.list(false)).filter(x => x.type == "jmap");
+    if (accounts.length > 1) {
+      throw new Error(`There are several JMAP accounts: ${accounts.map(x => x.name).join(", ")}. Say which one in "account".`);
+    }
+  }
+  // For an upload also the JMAP account id it goes to: one login can reach
+  // shared accounts too, and the default one can change.
+  a.$account = upload
+    ? await messenger.aiJmap.resolveAccount(a.account || "", a.accountId || "")
+    : await messenger.aiJmap.resolveAccount(a.account || "");
+  if (upload && !a.$account.jmapAccountId) {
+    throw new Error("Nothing was uploaded: Thunderbird did not say which JMAP account the upload goes to.");
+  }
 }
 
 // ---------------------------------------------------------------- registry
@@ -339,13 +626,8 @@ export const TOOLS = [
     }),
     async run(a) {
       const limit = Math.max(1, Math.min(100, a.limit || 20));
-      const q = { messagesPerPage: 250, autoPaginationTimeout: 0 };
-      if (a.text) q.fullText = a.text;
-      if (a.body) q.body = a.body;
-      if (a.from) q.author = a.from;
-      if (a.to) q.recipients = a.to;
-      if (a.subject) q.subject = a.subject;
-      if (a.unread !== undefined) q.unread = a.unread;
+      const q = { messagesPerPage: 500, autoPaginationTimeout: 0 };
+      if (a.unread !== undefined) q.read = !a.unread;
       if (a.flagged !== undefined) q.flagged = a.flagged;
       if (a.hasAttachment !== undefined) q.attachment = a.hasAttachment;
       if (a.tag) q.tags = { mode: "any", tags: Object.fromEntries((await tagKeys([a.tag])).map(k => [k, true])) };
@@ -361,11 +643,57 @@ export const TOOLS = [
         if (!acc) throw new Error(`No account called "${a.account}".`);
         q.accountId = acc.id;
       }
-      if (Object.keys(q).length == 2) {
+      const text = searchWords(a.text);
+      const body = searchWords(a.body);
+      const from = searchWords(a.from);
+      const to = searchWords(a.to);
+      const subject = searchWords(a.subject);
+      const hasText = [text, body, from, to, subject].some(w => w.length);
+      if (Object.keys(q).length == 2 && !hasText) {
         q.fromDate = daysAgo(30);
       }
-      const messages = await collect(await messenger.messages.query(q), limit);
-      return { content: messages.length ? json(messages.map(describeHeader)) : "No messages found.", found: messages };
+      // Thunderbird's own text conditions are case-sensitive and take several
+      // words as one phrase, so the words are compared here.
+      const { messages, partial } = await collectAll(await messenger.messages.query(q));
+      const candidates = messages.filter(
+        h =>
+          hasAll(h.subject, subject) &&
+          hasAll(h.author, from) &&
+          hasAll([...(h.recipients || []), ...(h.ccList || []), ...(h.bccList || [])].join(" "), to)
+      );
+      let found = [];
+      let checked = candidates.length;
+      if (text.length || body.length) {
+        const stopAt = Date.now() + 40000;
+        const inHeader = h => hasAll(`${h.subject} ${h.author}`, text);
+        checked = 0;
+        // Newest first, a few at a time; bodies may have to be downloaded.
+        while (checked < candidates.length && found.length < limit && Date.now() < stopAt) {
+          const part = candidates.slice(checked, checked + 8);
+          const hits = await Promise.all(
+            part.map(async h => {
+              if (!body.length && inHeader(h)) return true;
+              const content = await bodyText(h.id);
+              return hasAll(content, body) && hasAll(`${h.subject} ${h.author} ${content}`, text);
+            })
+          );
+          found.push(...part.filter((h, i) => hits[i]));
+          checked += part.length;
+        }
+        if (!body.length && found.length < limit) {
+          found.push(...candidates.slice(checked).filter(inHeader));
+        }
+      } else {
+        found = candidates;
+      }
+      found = found.slice(0, limit);
+      let note = "";
+      if (found.length < limit && checked < candidates.length) {
+        note = `\nOnly the newest ${checked} of ${candidates.length} messages were searched in full; the rest by subject and sender. Narrow it down by date, folder or sender to search further.`;
+      } else if (partial) {
+        note = "\nThere is more mail than could be searched. Narrow it down by date, folder or account.";
+      }
+      return { content: (found.length ? json(found.map(describeHeader)) : "No messages found.") + note, found };
     },
   },
   {
@@ -376,14 +704,11 @@ export const TOOLS = [
     async run(a) {
       const f = await folderOrThrow(a.folder);
       const limit = Math.max(1, Math.min(100, a.limit || 25));
-      let messages = [];
-      for (const days of [14, 90, 730, null]) {
-        const q = { folderId: f.id, messagesPerPage: 500, autoPaginationTimeout: 0 };
-        if (days) q.fromDate = daysAgo(days);
-        if (a.unreadOnly) q.unread = true;
-        messages = await collect(await messenger.messages.query(q), limit);
-        if (messages.length >= limit) break;
-      }
+      // The list comes newest first, so it can stop once there are enough.
+      const wanted = list => (a.unreadOnly ? list.filter(h => !h.read) : list);
+      const page = await messenger.messages.list(f.id, { sortType: "date", sortOrder: "descending" });
+      const all = await collectAll(page, { enough: list => wanted(list).length >= limit });
+      const messages = wanted(all.messages).slice(0, limit);
       return { content: messages.length ? json(messages.map(describeHeader)) : `No messages in ${f.path}.` };
     },
   },
@@ -402,7 +727,7 @@ export const TOOLS = [
       if (a.headers) {
         const full = await messenger.messages.getFull(id);
         const h = Object.entries(full.headers || {}).map(([k, v]) => `${k}: ${[].concat(v).join(" | ")}`).join("\n");
-        text = `${text}\n\n<all-headers>\n${cap(h, 20000)}\n</all-headers>`;
+        text = `${text}\n\n<all-headers>\n${asData(cap(h, 20000))}\n</all-headers>`;
       }
       return { content: text };
     },
@@ -422,7 +747,7 @@ export const TOOLS = [
         return { content: `${att.name}: ${att.contentType}, ${att.size} bytes. Not a text file, so it can't be read here.` };
       }
       const file = await messenger.messages.getAttachmentFile(Number(a.id), att.partName);
-      return { content: `<attachment name="${att.name}" type="${att.contentType}">\n${cap(await file.text())}\n</attachment>` };
+      return { content: `<attachment name="${asData(att.name)}" type="${att.contentType}">\n${asData(cap(await file.text()))}\n</attachment>` };
     },
   },
   {
@@ -498,9 +823,17 @@ export const TOOLS = [
     risk: "change",
     description: "Move messages to another folder (name or path from list_folders).",
     parameters: obj({ ids: idsSchema, folder: str() }, ["ids", "folder"]),
-    describe: async a => `Move ${await subjects(checkIds(a.ids))} to ${a.folder}`,
+    async prepare(a) {
+      a.$trash = await isInTrash(a.$folder);
+    },
+    mustAsk: a => a.$trash,
+    describe: async a => `Move ${await subjects(checkIds(a.ids))} to ${folderLabel(a.$folder)}`,
+    confirmLabel: a => (a.$trash ? "Move to Trash" : undefined),
     async run(a) {
-      const f = await folderOrThrow(a.folder);
+      const f = a.$folder;
+      if (!a.$trash && (await isInTrash(f))) {
+        return { content: NOW_TRASH, isError: true };
+      }
       await messenger.messages.move(checkIds(a.ids), f.id, { isUserAction: true });
       return { content: `Moved to ${f.path}.` };
     },
@@ -510,9 +843,9 @@ export const TOOLS = [
     risk: "change",
     description: "Copy messages to another folder.",
     parameters: obj({ ids: idsSchema, folder: str() }, ["ids", "folder"]),
-    describe: async a => `Copy ${await subjects(checkIds(a.ids))} to ${a.folder}`,
+    describe: async a => `Copy ${await subjects(checkIds(a.ids))} to ${folderLabel(a.$folder)}`,
     async run(a) {
-      const f = await folderOrThrow(a.folder);
+      const f = a.$folder;
       await messenger.messages.copy(checkIds(a.ids), f.id);
       return { content: `Copied to ${f.path}.` };
     },
@@ -561,11 +894,21 @@ export const TOOLS = [
     risk: "confirm",
     description: "Delete messages: to the Trash, or permanently with permanent=true. The user is always asked first. Only when the user asked to delete.",
     parameters: obj({ ids: idsSchema, permanent: bool("Skip the Trash. Cannot be undone.") }, ["ids"]),
-    describe: async a => `${a.permanent ? "PERMANENTLY delete (cannot be undone)" : "Move to the Trash:"} ${await subjects(checkIds(a.ids))}`,
-    confirmLabel: a => (a.permanent ? "Delete permanently" : "Move to Trash"),
+    async prepare(a) {
+      a.$final = !!a.permanent || (await deletesForGood(checkIds(a.ids)));
+    },
+    describe: async a => `${a.$final ? "PERMANENTLY delete (cannot be undone):" : "Move to the Trash:"} ${await subjects(checkIds(a.ids))}`,
+    confirmLabel: a => (a.$final ? "Delete permanently" : "Move to Trash"),
     async run(a) {
+      // The user agreed to a move to the Trash, not to more.
+      if (!a.$final && (await deletesForGood(checkIds(a.ids)))) {
+        return {
+          content: "NOT deleted: the Trash settings changed since this was prepared, and deleting would now be permanent. Ask again if the user wants that.",
+          isError: true,
+        };
+      }
       await messenger.messages.delete(checkIds(a.ids), { deletePermanently: !!a.permanent, isUserAction: true });
-      return { content: a.permanent ? "Deleted permanently." : "Moved to the Trash." };
+      return { content: a.$final ? "Deleted permanently." : "Moved to the Trash." };
     },
   },
   {
@@ -588,15 +931,19 @@ export const TOOLS = [
     risk: "change",
     description: "Create a mail folder under a parent folder (or at the top of an account: give the account name as parent).",
     parameters: obj({ parent: str("Parent folder path/name, or an account name."), name: str() }, ["parent", "name"]),
-    describe: a => `Create folder “${a.name}” in ${a.parent}`,
-    async run(a) {
-      let parent = (await findFolder(a.parent))?.id;
-      if (!parent) {
-        const acc = (await messenger.accounts.list(false)).find(x => x.id == a.parent || x.name.toLowerCase() == String(a.parent).toLowerCase());
-        if (!acc) throw new Error(`No folder or account called "${a.parent}".`);
-        parent = acc.rootFolder?.id ?? acc.id;
+    async prepare(a) {
+      const acc = (await messenger.accounts.list(false)).find(x => x.id == a.parent || x.name.toLowerCase() == String(a.parent).toLowerCase());
+      if (acc) {
+        a.$parent = { id: acc.rootFolder?.id ?? acc.id, label: acc.name };
+        return;
       }
-      const f = await messenger.folders.create(parent, a.name);
+      const f = await findFolder(a.parent);
+      if (!f) throw new Error(`No folder or account called "${a.parent}".`);
+      a.$parent = { id: f.id, label: folderLabel(f) };
+    },
+    describe: a => `Create folder “${a.name}” in ${a.$parent.label}`,
+    async run(a) {
+      const f = await messenger.folders.create(a.$parent.id, a.name);
       clearFolderCache();
       return { content: `Created ${f.path}.` };
     },
@@ -606,9 +953,9 @@ export const TOOLS = [
     risk: "change",
     description: "Rename a mail folder.",
     parameters: obj({ folder: str(), name: str("New name.") }, ["folder", "name"]),
-    describe: a => `Rename folder ${a.folder} to “${a.name}”`,
+    describe: a => `Rename folder ${folderLabel(a.$folder)} to “${a.name}”`,
     async run(a) {
-      const f = await messenger.folders.rename((await folderOrThrow(a.folder)).id, a.name);
+      const f = await messenger.folders.rename(a.$folder.id, a.name);
       clearFolderCache();
       return { content: `Renamed to ${f.path}.` };
     },
@@ -618,9 +965,17 @@ export const TOOLS = [
     risk: "change",
     description: "Move a mail folder into another folder.",
     parameters: obj({ folder: str(), destination: str() }, ["folder", "destination"]),
-    describe: a => `Move folder ${a.folder} into ${a.destination}`,
+    async prepare(a) {
+      a.$trash = await isInTrash(a.$destination);
+    },
+    mustAsk: a => a.$trash,
+    describe: a => `Move folder ${folderLabel(a.$folder)} into ${folderLabel(a.$destination)}`,
+    confirmLabel: a => (a.$trash ? "Move to Trash" : undefined),
     async run(a) {
-      const f = await messenger.folders.move((await folderOrThrow(a.folder)).id, (await folderOrThrow(a.destination)).id);
+      if (!a.$trash && (await isInTrash(a.$destination))) {
+        return { content: NOW_TRASH, isError: true };
+      }
+      const f = await messenger.folders.move(a.$folder.id, a.$destination.id);
       clearFolderCache();
       return { content: `Moved to ${f.path}.` };
     },
@@ -630,10 +985,10 @@ export const TOOLS = [
     risk: "confirm",
     description: "Delete a mail folder and everything in it. The user is always asked first.",
     parameters: obj({ folder: str() }, ["folder"]),
-    describe: a => `Delete the folder ${a.folder} with all its messages`,
+    describe: a => `Delete the folder ${folderLabel(a.$folder)} with all its messages`,
     confirmLabel: () => "Delete folder",
     async run(a) {
-      await messenger.folders.delete((await folderOrThrow(a.folder)).id);
+      await messenger.folders.delete(a.$folder.id);
       clearFolderCache();
       return { content: "Folder deleted." };
     },
@@ -643,9 +998,9 @@ export const TOOLS = [
     risk: "change",
     description: "Mark every message in a folder as read.",
     parameters: obj({ folder: str() }, ["folder"]),
-    describe: a => `Mark everything in ${a.folder} as read`,
+    describe: a => `Mark everything in ${folderLabel(a.$folder)} as read`,
     async run(a) {
-      await messenger.folders.markAsRead((await folderOrThrow(a.folder)).id);
+      await messenger.folders.markAsRead(a.$folder.id);
       return { content: "Done." };
     },
   },
@@ -657,7 +1012,7 @@ export const TOOLS = [
     description:
       "Open a new message, reply or forward in the composer with your text. It is NOT sent; the user reviews it. Prefer this over send_message unless the user clearly asked you to send.",
     parameters: obj(composeParams),
-    describe: a => describeMail(a, "Open a") + " in the composer (not sent)",
+    describe: async a => `${await describeMail(a, "Open a")} in the composer (not sent)`,
     async run(a) {
       await composeFor(a);
       return { content: "Open in the composer. The user will review and send it." };
@@ -669,7 +1024,7 @@ export const TOOLS = [
     risk: "change",
     description: "Write a message, reply or forward and save it to Drafts without sending.",
     parameters: obj(composeParams),
-    describe: a => describeMail(a, "Save a draft") ,
+    describe: a => describeMail(a, "Save a draft"),
     async run(a) {
       const tab = await composeFor(a);
       await messenger.compose.saveMessage(tab.id, { mode: "draft" });
@@ -686,16 +1041,75 @@ export const TOOLS = [
     description:
       "Send an email (new, reply or forward) right away. The user always sees the full message and must click Send first. Only when the user asked you to send.",
     parameters: obj(composeParams, ["body"]),
-    describe: a => describeMail(a, "Send"),
-    details: a => `${a.subject ? `Subject: ${a.subject}\n` : ""}${a.to?.length ? `To: ${a.to.join(", ")}\n` : ""}${a.cc?.length ? `Cc: ${a.cc.join(", ")}\n` : ""}${a.bcc?.length ? `Bcc: ${a.bcc.join(", ")}\n` : ""}\n${a.body || ""}`,
+    async prepare(a) {
+      // Open it first: only the composer knows who a reply really goes to.
+      a.$tab = await composeFor(a);
+      a.$mail = await composedMail(a.$tab.id);
+      if (a.$mail.unchecked.length) {
+        // What can't be compared can't be approved: it could be swapped.
+        throw new Error(
+          `NOT sent: the attachment ${a.$mail.unchecked.join(", ")} can't be checked (unreadable, or larger than 25 MB), so the assistant can't send this message. It is open in the composer. Tell the user to send it from there.`
+        );
+      }
+      a.$original = await originalOf(a);
+    },
+    describe: a => `Send ${a.replyTo ? "reply" : a.forward ? "forward" : "new message"} “${a.$mail.subject || "(no subject)"}”`,
+    details(a) {
+      const m = a.$mail;
+      const people = list => [].concat(list || []).map(x => (typeof x == "string" ? x : `${x.type} ${x.id}`)).join(", ");
+      const lines = [
+        m.from && `From: ${people(m.from)}`,
+        `To: ${people(m.to) || "(nobody)"}`,
+        people(m.cc) && `Cc: ${people(m.cc)}`,
+        people(m.bcc) && `Bcc: ${people(m.bcc)}`,
+        people(m.replyTo) && `Replies go to: ${people(m.replyTo)}`,
+        people(m.newsgroups) && `Newsgroups: ${people(m.newsgroups)}`,
+        people(m.followupTo) && `Follow-ups go to: ${people(m.followupTo)}`,
+        `Subject: ${m.subject || ""}`,
+        m.attachments.length && `Attachments: ${m.attachments.map(x => x.name).join(", ")}`,
+        m.attachVCard && "Also attached: your own contact details (vCard)",
+        a.$original && `${a.forward ? "Forwards" : "Answers"}: ${a.$original}`,
+        m.links.length && `Links and pictures go to:\n${m.links.map(x => `  ${x}`).join("\n")}`,
+      ];
+      return `${lines.filter(Boolean).join("\n")}\n\n${m.text}`;
+    },
     confirmLabel: () => "Send",
+    skipped: "The user didn't want to send this. It is still open in the composer. Don't send it unless asked.",
     async run(a) {
-      const tab = await composeFor(a);
+      const tab = a.$tab;
+      const isApproved = m => !!m && m.key === a.$mail.key && !m.unchecked.length;
+      const changed = {
+        content: "NOT sent: the message in the composer is no longer the one the user approved. It is still open there. Tell the user to check it and send it from the composer.",
+        isError: true,
+      };
+      const now = await composedMail(tab.id).catch(() => null);
+      if (!isApproved(now)) {
+        return now ? changed : { content: "NOT sent: the composer was closed.", isError: true };
+      }
+      // Reading the attachments takes time, and the user can edit meanwhile.
+      // So it is compared once more when Thunderbird has locked the composer
+      // for sending: what is read then is what goes out.
+      let stop;
+      const stopped = new Promise(resolve => (stop = resolve));
+      const lastCheck = async composeTab => {
+        if (composeTab?.id != tab.id || isApproved(await composedMail(tab.id).catch(() => null))) {
+          return {};
+        }
+        stop(changed);
+        return { cancel: true };
+      };
+      const beforeSend = messenger.compose.onBeforeSend;
+      beforeSend?.addListener(lastCheck);
       let result;
       try {
-        result = await messenger.compose.sendMessage(tab.id, { mode: "sendNow" });
+        result = await Promise.race([messenger.compose.sendMessage(tab.id, { mode: "sendNow" }), stopped]);
       } catch (e) {
         throw new Error(`Sending failed; the message is still open in the composer. ${e.message}`);
+      } finally {
+        beforeSend?.removeListener(lastCheck);
+      }
+      if (result === changed) {
+        return changed;
       }
       // Some failures (e.g. the server refusing) only show Thunderbird's own
       // error dialog; the composer then stays open.
@@ -731,7 +1145,7 @@ export const TOOLS = [
       const nodes = await messenger.addressBooks.contacts.query({ searchString: a.query });
       const books = await messenger.addressBooks.list(false);
       const names = Object.fromEntries(books.map(b => [b.id, b.name]));
-      const out = nodes.slice(0, 50).map(n => ({ id: n.id, ...parseVCard(n.vCard), addressBook: names[n.parentId] }));
+      const out = nodes.slice(0, 50).map(n => ({ id: n.id, ...parseVCard(n.vCard), addressBook: names[n.parentId], addressBookId: n.parentId }));
       return { content: out.length ? json(out) : "No contacts found." };
     },
   },
@@ -758,9 +1172,12 @@ export const TOOLS = [
       note: str(),
       addressBook: str("Address book name, optional."),
     }, ["name"]),
-    describe: a => `Add contact ${a.name}${a.email ? ` <${a.email}>` : ""}`,
+    async prepare(a) {
+      a.$book = await writableBook(a.addressBook);
+    },
+    describe: a => `Add contact ${a.name}${a.email ? ` <${a.email}>` : ""} to ${a.$book.name}`,
     async run(a) {
-      const book = await writableBook(a.addressBook);
+      const book = a.$book;
       let vcard = buildVCard(a);
       if (a.title || a.note) vcard = patchVCard(vcard, { title: a.title, note: a.note });
       await messenger.addressBooks.contacts.create(book.id, vcard);
@@ -779,17 +1196,17 @@ export const TOOLS = [
       organization: str(),
       title: str(),
       note: str(),
+      addressBook: str("addressBookId from search_contacts, so that the right book is changed."),
     }, ["id"]),
-    async describe(a) {
-      let who = a.id;
-      try {
-        who = parseVCard((await messenger.addressBooks.contacts.get(a.id)).vCard).name || who;
-      } catch (e) {}
-      const fields = Object.keys(a).filter(k => k != "id");
-      return `Update contact ${who}: ${fields.join(", ")}`;
+    async prepare(a) {
+      a.$contact = await contactIn(a.id, a.addressBook);
+    },
+    describe(a) {
+      const fields = Object.entries(a).filter(([k]) => !["id", "addressBook"].includes(k) && !k.startsWith("$"));
+      return `Update contact ${a.$contact.name} in ${a.$contact.book.name}: ${fields.map(([k, v]) => `${k} → ${[].concat(v).join(", ") || "(empty)"}`).join("; ")}`;
     },
     async run(a) {
-      const n = await messenger.addressBooks.contacts.get(a.id);
+      const n = await contactStillIn(a);
       await messenger.addressBooks.contacts.update(a.id, patchVCard(n.vCard, a));
       return { content: "Contact updated." };
     },
@@ -798,16 +1215,14 @@ export const TOOLS = [
     name: "delete_contact",
     risk: "confirm",
     description: "Delete a contact. The user is always asked first.",
-    parameters: obj({ id: str() }, ["id"]),
-    async describe(a) {
-      let who = a.id;
-      try {
-        who = parseVCard((await messenger.addressBooks.contacts.get(a.id)).vCard).name || who;
-      } catch (e) {}
-      return `Delete contact ${who}`;
+    parameters: obj({ id: str(), addressBook: str("addressBookId from search_contacts.") }, ["id"]),
+    async prepare(a) {
+      a.$contact = await contactIn(a.id, a.addressBook);
     },
+    describe: a => `Delete contact ${a.$contact.name} from ${a.$contact.book.name}`,
     confirmLabel: () => "Delete contact",
     async run(a) {
+      await contactStillIn(a);
       await messenger.addressBooks.contacts.delete(a.id);
       return { content: "Contact deleted." };
     },
@@ -820,8 +1235,8 @@ export const TOOLS = [
     async run() {
       const out = [];
       for (const book of await messenger.addressBooks.list(false)) {
-        for (const l of await messenger.mailingLists.list(book.id)) {
-          const members = await messenger.mailingLists.listMembers(l.id);
+        for (const l of await messenger.addressBooks.mailingLists.list(book.id)) {
+          const members = await messenger.addressBooks.mailingLists.listMembers(l.id);
           out.push({
             id: l.id,
             name: l.name,
@@ -844,17 +1259,34 @@ export const TOOLS = [
       add: strList("Contact ids to add."),
       remove: strList("Contact ids to remove."),
     }),
-    describe: a => (a.list ? `Change mailing list ${a.list}: add ${a.add?.length || 0}, remove ${a.remove?.length || 0}` : `Create mailing list “${a.name}”`),
-    async run(a) {
-      let id;
+    async prepare(a) {
       if (a.list) {
-        id = (await findList(a.list)).id;
+        a.$list = await findList(a.list);
       } else {
         if (!a.name) throw new Error("Give a name for the new list.");
-        id = await messenger.mailingLists.create((await writableBook(a.addressBook)).id, { name: a.name });
+        a.$book = await writableBook(a.addressBook);
       }
-      for (const c of a.add || []) await messenger.mailingLists.addMember(id, c);
-      for (const c of a.remove || []) await messenger.mailingLists.removeMember(id, c);
+    },
+    async describe(a) {
+      const names = async ids =>
+        (await Promise.all((ids || []).map(async id => {
+          try {
+            const c = parseVCard((await messenger.addressBooks.contacts.get(id)).vCard);
+            return c.name || c.emails[0] || id;
+          } catch (e) {
+            return id;
+          }
+        }))).join(", ");
+      const what = [];
+      if (a.add?.length) what.push(`add ${await names(a.add)}`);
+      if (a.remove?.length) what.push(`remove ${await names(a.remove)}`);
+      const head = a.$list ? `Change mailing list ${a.$list.name}` : `Create mailing list “${a.name}” in ${a.$book.name}`;
+      return what.length ? `${head}: ${what.join("; ")}` : head;
+    },
+    async run(a) {
+      const id = a.$list?.id ?? (await messenger.addressBooks.mailingLists.create(a.$book.id, { name: a.name }));
+      for (const c of a.add || []) await messenger.addressBooks.mailingLists.addMember(id, c);
+      for (const c of a.remove || []) await messenger.addressBooks.mailingLists.removeMember(id, c);
       return { content: "Done." };
     },
   },
@@ -870,15 +1302,16 @@ export const TOOLS = [
   {
     name: "list_events",
     risk: "read",
-    description: "List calendar events between two times (ISO 8601, e.g. 2026-11-09 or 2026-11-09T14:00). Defaults to the next 7 days. Returns ids for update/delete.",
+    description: "List calendar events between two times (ISO 8601, e.g. 2026-11-09 or 2026-11-09T14:00; a last day without a time is included). Defaults to the next 7 days. Returns ids for update/delete, and occurrence for one date of a recurring event.",
     parameters: obj({ from: str(), to: str(), calendar: str("Calendar name, optional."), text: str("Only events whose title, place or notes contain this.") }),
     async run(a) {
-      const from = a.from || new Date().toISOString().slice(0, 10);
-      let to = a.to;
-      if (!to) {
-        const d = new Date(from);
-        d.setDate(d.getDate() + 7);
-        to = d.toISOString().slice(0, 10);
+      const day = /^(\d{4})-(\d{2})-(\d{2})$/;
+      const parse = s => (day.test(s) ? new Date(`${s}T00:00`) : new Date(s));
+      const from = a.from || localDay(new Date());
+      let to = a.to || localDay(parse(from), 7);
+      // A last day without a time includes that day.
+      if (a.to && day.test(a.to)) {
+        to = localDay(parse(a.to), 1);
       }
       let items = await messenger.aiCalendar.queryItems({ type: "event", rangeStart: from, rangeEnd: to, calendarId: a.calendar || undefined, limit: 300 });
       if (a.text) {
@@ -903,7 +1336,10 @@ export const TOOLS = [
     risk: "change",
     description: "Add an event. Times in ISO 8601 local time (2026-11-09T14:00); for all-day events give a date (2026-11-09) and allDay true.",
     parameters: obj({ title: str(), start: str(), end: str(), allDay: bool(), location: str(), description: str(), calendar: str() }, ["title", "start"]),
-    describe: a => `Add event “${a.title}” on ${a.start}${a.end ? ` – ${a.end}` : ""}${a.location ? ` at ${a.location}` : ""}`,
+    async prepare(a) {
+      a.$calendar = await calendarFor(a.calendar, "event");
+    },
+    describe: a => `Add event “${a.title}” on ${a.start}${a.end ? ` – ${a.end}` : ""}${a.location ? ` at ${a.location}` : ""} to ${a.$calendar.name}`,
     async run(a) {
       const r = await messenger.aiCalendar.createEvent({
         title: a.title,
@@ -912,7 +1348,7 @@ export const TOOLS = [
         allDay: !!a.allDay,
         location: a.location || undefined,
         description: a.description || undefined,
-        calendarId: a.calendar || undefined,
+        calendarId: a.$calendar.id,
       });
       return { content: `Added to ${r.calendarName} (id ${r.id}).${r.confirmed === false ? UNCONFIRMED : ""}` };
     },
@@ -922,19 +1358,23 @@ export const TOOLS = [
     risk: "change",
     description: "Add a task (to-do), optionally with a due date/time in ISO 8601.",
     parameters: obj({ title: str(), due: str(), description: str(), calendar: str() }, ["title"]),
-    describe: a => `Add task “${a.title}”${a.due ? `, due ${a.due}` : ""}`,
+    async prepare(a) {
+      a.$calendar = await calendarFor(a.calendar, "task");
+    },
+    describe: a => `Add task “${a.title}”${a.due ? `, due ${a.due}` : ""} to ${a.$calendar.name}`,
     async run(a) {
-      const r = await messenger.aiCalendar.createTask({ title: a.title, due: a.due || undefined, description: a.description || undefined, calendarId: a.calendar || undefined });
+      const r = await messenger.aiCalendar.createTask({ title: a.title, due: a.due || undefined, description: a.description || undefined, calendarId: a.$calendar.id });
       return { content: `Added to ${r.calendarName} (id ${r.id}).${r.confirmed === false ? UNCONFIRMED : ""}` };
     },
   },
   {
     name: "update_calendar_item",
     risk: "change",
-    description: "Change an event or task by id (from list_events/list_tasks): title, times, place, notes, or completed for tasks. Changing a recurring event changes the whole series.",
+    description: "Change an event or task by id (from list_events/list_tasks): title, times, place, notes, or completed for tasks. For a recurring event, give occurrence (from list_events) to change only that date; without it the whole series changes: give the new start (and end) of any one of its dates, such as the one from list_events, and all other dates move along by the same amount.",
     parameters: obj({
       id: str(),
       calendar: str(),
+      occurrence: str("The occurrence value from list_events, for one date of a recurring event."),
       title: str(),
       start: str(),
       end: str(),
@@ -944,36 +1384,38 @@ export const TOOLS = [
       description: str(),
       completed: bool(),
     }, ["id"]),
-    async describe(a) {
-      let title = a.id;
-      try {
-        title = `“${(await messenger.aiCalendar.getItem(a.id, a.calendar || undefined)).title}”`;
-      } catch (e) {}
-      const fields = Object.entries(a).filter(([k]) => !["id", "calendar"].includes(k)).map(([k, v]) => `${k} → ${v}`);
+    async prepare(a) {
+      a.$item = await messenger.aiCalendar.getItem(a.id, a.calendar || undefined, a.occurrence || undefined);
+    },
+    // The server or Thunderbird can tell the guests about it.
+    mustAsk: a => a.$item.guests > 0,
+    describe(a) {
+      const i = a.$item;
+      const title = `“${i.title}” in ${i.calendarName}${a.occurrence ? ` on ${i.start} (only this date)` : i.recurring ? " (the whole series)" : ""}${i.guests ? `, a meeting with ${i.guests} guest(s) who may be notified` : ""}`;
+      const fields = Object.entries(a).filter(([k]) => !["id", "calendar", "occurrence"].includes(k) && !k.startsWith("$")).map(([k, v]) => `${k} → ${v}`);
       return `Change ${title}: ${fields.join(", ")}`;
     },
     async run(a) {
-      const { calendar, ...rest } = a;
-      const r = await messenger.aiCalendar.updateItem({ ...rest, calendarId: calendar || undefined });
+      const { calendar, ...rest } = Object.fromEntries(Object.entries(a).filter(([k]) => !k.startsWith("$")));
+      const r = await messenger.aiCalendar.updateItem({ ...rest, calendarId: a.$item.calendarId });
       return { content: `Updated: ${json(r)}${r.confirmed === false ? UNCONFIRMED : ""}` };
     },
   },
   {
     name: "delete_calendar_item",
     risk: "confirm",
-    description: "Delete an event or task by id. The user is always asked first. Deleting a recurring event deletes the whole series.",
-    parameters: obj({ id: str(), calendar: str() }, ["id"]),
-    async describe(a) {
-      try {
-        const i = await messenger.aiCalendar.getItem(a.id, a.calendar || undefined);
-        return `Delete ${i.kind} “${i.title}”${i.start ? ` on ${i.start}` : ""}${i.recurring ? " (the whole series)" : ""}`;
-      } catch (e) {
-        return `Delete calendar item ${a.id}`;
-      }
+    description: "Delete an event or task by id. The user is always asked first. For a recurring event, give occurrence (from list_events) to delete only that date; without it the whole series is deleted.",
+    parameters: obj({ id: str(), calendar: str(), occurrence: str() }, ["id"]),
+    async prepare(a) {
+      a.$item = await messenger.aiCalendar.getItem(a.id, a.calendar || undefined, a.occurrence || undefined);
+    },
+    describe(a) {
+      const i = a.$item;
+      return `Delete ${i.kind} “${i.title}” from ${i.calendarName}${i.start ? ` on ${i.start}` : ""}${a.occurrence ? " (only this date)" : i.recurring ? " (the whole series)" : ""}${i.guests ? `, a meeting with ${i.guests} guest(s) who may be notified` : ""}`;
     },
     confirmLabel: () => "Delete",
     async run(a) {
-      const r = await messenger.aiCalendar.deleteItem(a.id, a.calendar || undefined);
+      const r = await messenger.aiCalendar.deleteItem(a.id, a.$item.calendarId, a.occurrence || undefined);
       return { content: `Deleted “${r.title}” from ${r.calendarName}.${r.confirmed === false ? UNCONFIRMED : ""}` };
     },
   },
@@ -1030,7 +1472,7 @@ export const TOOLS = [
     timeout: 90000,
     risk: jmapRisk,
     description:
-      "Call JMAP methods directly on a JMAP account (RFC 8620/8621 and extensions), for anything the other tools can't do: vacation/out-of-office (VacationResponse/get|set), Sieve filter scripts (SieveScript/*), quotas (Quota/get), identities (Identity/*), masked or shared mailboxes, files (FileNode/*), principals and free/busy, JMAP contacts and calendars, thread and email details. Calls run in order in one request; refer to earlier results with ResultReference ('#ids' + resultOf). Reads run directly; changes follow the user's action setting; EmailSubmission/set (sending) and any destroy always need the user's click.",
+      "Call JMAP methods directly on a JMAP account (RFC 8620/8621 and extensions), for anything the other tools can't do: vacation/out-of-office (VacationResponse/get|set), Sieve filter scripts (SieveScript/*), quotas (Quota/get), identities (Identity/*), masked or shared mailboxes, files (FileNode/*), principals and free/busy, JMAP contacts and calendars, thread and email details. Calls run in order in one request; refer to earlier results with ResultReference ('#ids' + resultOf). Reads run directly; marks on messages and new or renamed mail folders follow the user's action setting; everything else always needs the user's click: sending, moving mail, filters, vacation replies, sharing, any destroy, and every change of files, contacts, address books, calendars and events.",
     parameters: obj({
       account: str("JMAP account name, email or server key from jmap_accounts; first JMAP account if omitted."),
       calls: {
@@ -1040,11 +1482,13 @@ export const TOOLS = [
       },
       using: strList("Extra capability URNs (usually added automatically)."),
     }, ["calls"]),
+    prepare: a => (jmapRisk(a) == "read" ? undefined : nameJmapAccount(a)),
     describe: a => describeJmap(a),
-    details: a => cap(json(a.calls), 4000),
+    details: a => json(a.calls),
     confirmLabel: a => ((a.calls || []).some(c => c.name == "EmailSubmission/set") ? "Send" : "Do it"),
     async run(a) {
-      const r = await messenger.aiJmap.request(a.account || "", a.calls, a.using || undefined);
+      // After a question the request goes to the account that was shown, or nowhere.
+      const r = await messenger.aiJmap.request(a.$account?.server ?? a.account ?? "", a.calls, a.using || [], a.$account?.identity ?? "");
       return { content: cap(json(r)) };
     },
   },
@@ -1064,10 +1508,13 @@ export const TOOLS = [
     risk: "change",
     description: "Upload text as a JMAP blob (e.g. a new Sieve script or file) and get its blobId for a following jmap_request.",
     parameters: obj({ account: str(), text: str(), type: str("MIME type, e.g. application/sieve."), accountId: str() }, ["text"]),
-    describe: a => `Upload ${a.text.length} characters (${a.type || "text/plain"}) to the JMAP server`,
-    details: a => cap(a.text, 4000),
+    prepare: a => nameJmapAccount(a, true),
+    describe: a =>
+      `Upload ${a.text.length} characters (${a.type || "text/plain"}) to the JMAP account ${a.$account.name}${a.$account.username ? ` (${a.$account.username})` : ""}, into ${a.$account.jmapAccountName ? `“${a.$account.jmapAccountName}” ` : ""}(id ${a.$account.jmapAccountId})`,
+    details: a => a.text,
     async run(a) {
-      return { content: json(await messenger.aiJmap.uploadText(a.account || "", a.text, a.type || undefined, a.accountId || undefined)) };
+      // The account id that was shown, also when none was given.
+      return { content: json(await messenger.aiJmap.uploadText(a.$account.server, a.text, a.type || "", a.$account.jmapAccountId, a.$account.identity)) };
     },
   },
 ];
@@ -1096,30 +1543,60 @@ export function isAction(name, args) {
  * confirmLabel })` resolves to true when the user (or "Act on its own") allows it.
  */
 export async function runTool(call, ctx) {
-  const a = call.args || {};
-  const { settings } = ctx;
   const tool = BY_NAME.get(call.name);
   if (!tool) {
     return { content: `Unknown tool ${call.name}.`, isError: true };
   }
-  const risk = riskOf(tool, a);
+  const throwIfStopped = () => {
+    if (ctx.signal?.aborted) {
+      throw new DOMException("Stopped", "AbortError");
+    }
+  };
+  throwIfStopped();
+  // A copy: names starting with $ are ours, worked out before asking, so that
+  // what runs is what the user saw.
+  const a = Object.fromEntries(Object.entries(call.args || {}).filter(([k]) => !k.startsWith("$")));
+  let risk = riskOf(tool, a);
+  const off = () => !ctx.settings.actions || ctx.settings.actions == "off";
+  const refused = { content: "Actions are switched off in the settings; tell the user what you would do instead.", isError: true };
 
   if (risk == "change" || risk == "confirm") {
-    if (!settings.actions || settings.actions == "off") {
-      return { content: "Actions are switched off in the settings; tell the user what you would do instead.", isError: true };
+    if (off()) {
+      return refused;
     }
-    const description = tool.describe ? await tool.describe(a) : `${call.name} ${json(a).slice(0, 300)}`;
+    const prepared = (async () => {
+      for (const key of ["folder", "destination"]) {
+        if (a[key] !== undefined && tool.parameters.properties[key]) {
+          a[`$${key}`] = await folderOrThrow(a[key]);
+        }
+      }
+      await tool.prepare?.(a);
+      return { content: "" };
+    })();
+    const problem = await runWithLimit({ name: tool.name, timeout: 30000 }, "read", prepared, ctx.signal);
+    if (problem.isError) {
+      return problem;
+    }
+    if (tool.mustAsk?.(a)) {
+      risk = "confirm";
+    }
+    const description = tool.describe ? await tool.describe(a) : `${call.name} ${json(call.args).slice(0, 300)}`;
+    throwIfStopped();
     const ok = await ctx.approve(description, {
-      always: risk == "confirm" || settings.actions != "auto",
+      always: risk == "confirm" || ctx.settings.actions != "auto",
       name: call.name,
       details: tool.details ? tool.details(a) : undefined,
       confirmLabel: tool.confirmLabel ? tool.confirmLabel(a) : undefined,
       danger: risk == "confirm",
     });
+    throwIfStopped();
     if (!ok) {
-      return { content: "The user skipped this action. Don't do it again unless asked." };
+      return { content: tool.skipped || "The user skipped this action. Don't do it again unless asked." };
     }
-  } else if (settings.lookups === false && risk == "read") {
+    if (off()) {
+      return refused;
+    }
+  } else if (ctx.settings.lookups === false && risk == "read") {
     return { content: "Looking things up is switched off in the settings.", isError: true };
   }
 

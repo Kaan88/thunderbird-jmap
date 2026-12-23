@@ -71,7 +71,8 @@
         "async": true,
         "parameters": [
           { "name": "id", "type": "string" },
-          { "name": "calendarId", "type": "string", "optional": true }
+          { "name": "calendarId", "type": "string", "optional": true },
+          { "name": "occurrence", "type": "string", "optional": true }
         ]
       },
       {
@@ -85,6 +86,7 @@
             "properties": {
               "id": { "type": "string" },
               "calendarId": { "type": "string", "optional": true },
+              "occurrence": { "type": "string", "optional": true },
               "title": { "type": "string", "optional": true },
               "start": { "type": "string", "optional": true },
               "end": { "type": "string", "optional": true },
@@ -103,7 +105,8 @@
         "async": true,
         "parameters": [
           { "name": "id", "type": "string" },
-          { "name": "calendarId", "type": "string", "optional": true }
+          { "name": "calendarId", "type": "string", "optional": true },
+          { "name": "occurrence", "type": "string", "optional": true }
         ]
       }
     ]

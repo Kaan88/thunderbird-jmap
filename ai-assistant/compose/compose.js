@@ -90,6 +90,14 @@ function describeTarget() {
       ? `Working on your draft (${words(own)} words). Select text to work on a part.`
       : "The draft is empty. Write a draft, or select text to rewrite.";
   $("apply").textContent = selection ? "Replace selection" : own ? "Replace draft" : "Insert";
+  const loses = state.doc.loses || [];
+  if (loses.length && !state.details.isPlainText) {
+    const list = loses.length > 1 ? `${loses.slice(0, -1).join(", ")} and ${loses.at(-1)}` : loses[0];
+    const warning = `Replacing it removes its ${list}. Ctrl+Z brings them back.`;
+    $("target").textContent += ` ${warning}`;
+    $("apply").title = warning;
+    $("apply").textContent += ` (removes ${list})`;
+  }
 }
 
 function wire() {

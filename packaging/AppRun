@@ -18,11 +18,16 @@ done
 if [ -n "$APPIMAGE" ] && [ "${THUNDERBIRD_JMAP_NO_INTEGRATION:-0}" != 1 ]; then
   APPS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
   DESK="$APPS/thunderbird-jmap.desktop"
-  if ! grep -qsFx "Exec=\"$APPIMAGE\" %u" "$DESK"; then
+  # In a quoted Exec argument \ ` $ and " need a backslash, and % is doubled. The
+  # file format then needs every backslash twice.
+  EXEC="$(printf %s "$APPIMAGE" | sed -e 's/[\\`$"]/\\&/g' -e 's/%/%%/g' -e 's/\\/\\\\/g')"
+  if ! grep -qsFx "Exec=\"$EXEC\" %u" "$DESK"; then
     ICONDIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/128x128/apps"
     mkdir -p "$APPS" "$ICONDIR"
     cp -f "$HERE/thunderbird-jmap.png" "$ICONDIR/thunderbird-jmap.png"
-    sed -e "s|^Exec=.*|Exec=\"$APPIMAGE\" %u|" -e '/^TryExec=/d' "$HERE/thunderbird-jmap.desktop" > "$DESK"
+    # The path may contain characters that mean something to sed.
+    SAFE="$(printf %s "$EXEC" | sed 's/[\\&|]/\\&/g')"
+    sed -e "s|^Exec=.*|Exec=\"$SAFE\" %u|" -e '/^TryExec=/d' "$HERE/thunderbird-jmap.desktop" > "$DESK"
     command -v update-desktop-database >/dev/null && update-desktop-database "$APPS" 2>/dev/null
   fi
 fi
@@ -30,8 +35,13 @@ fi
 # Register the Claude helper for the AI assistant add-on when Node.js is available (never touches ~/.thunderbird).
 NATIVE="$HERE/usr/share/ai-assistant-native"
 HOSTDIR="${XDG_DATA_HOME:-$HOME/.local/share}/thunderbird-ai-assistant/native"
-if [ -d "$NATIVE" ] && command -v node >/dev/null 2>&1 && ! cmp -s "$NATIVE/host.js" "$HOSTDIR/host.js"; then
-  "$NATIVE/install.sh" >/dev/null 2>&1
+# Again when a part of it changed or Node.js moved.
+if [ -d "$NATIVE" ] && NODE="$(command -v node 2>/dev/null)"; then
+  if ! cmp -s "$NATIVE/host.js" "$HOSTDIR/host.js" ||
+     ! cmp -s "$NATIVE/mcp-bridge.js" "$HOSTDIR/mcp-bridge.js" ||
+     ! grep -qsF "\"$NODE\"" "$HOSTDIR/host.sh"; then
+    "$NATIVE/install.sh" >/dev/null 2>&1
+  fi
 fi
 PROFILE="${THUNDERBIRD_JMAP_PROFILE:-${XDG_CONFIG_HOME:-$HOME/.config}/thunderbird-jmap/profile}"
 mkdir -p "$PROFILE" && chmod 700 "$PROFILE"

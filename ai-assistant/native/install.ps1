@@ -7,9 +7,9 @@ Copy-Item (Join-Path $PSScriptRoot 'host.js') $dest -Force
 Copy-Item (Join-Path $PSScriptRoot 'mcp-bridge.js') $dest -Force
 
 $node = (Get-Command node -ErrorAction Stop).Source
-$hostJs = Join-Path $dest 'host.js'
 $bat = Join-Path $dest 'host.bat'
-Set-Content -Path $bat -Encoding ASCII -Value "@echo off`r`n`"$node`" `"$hostJs`" %*"
+# UTF-8 without BOM plus chcp: folder names can hold any letters.
+[IO.File]::WriteAllText($bat, "@echo off`r`nchcp 65001 >nul`r`n`"$node`" `"%~dp0host.js`" %*`r`n", (New-Object Text.UTF8Encoding $false))
 
 $manifestPath = Join-Path $dest "$name.json"
 $manifest = [ordered]@{

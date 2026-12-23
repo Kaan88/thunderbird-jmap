@@ -54,6 +54,26 @@ export async function htmlToText(html) {
   }
 }
 
+/**
+ * Mail text for the model. The tags that mark it as data can't be closed or
+ * faked from inside.
+ */
+export function asData(text) {
+  return String(text ?? "").replace(/<(\/?)(email|passage|attachment|all-headers|user|assistant|tool_result)\b/gi, "‹$1$2");
+}
+
+// Text the reader never sees must not reach the model unnoticed either.
+function withoutHidden(html) {
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  const hidden = /display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(\.0+)?\s*(;|!|$)|font-size\s*:\s*0(\.0+)?\s*(px|pt|em|rem|%)?\s*(;|!|$)/i;
+  for (const n of [...doc.querySelectorAll("script,style,template,[hidden],[style]")]) {
+    if (n.hasAttribute("hidden") || !n.hasAttribute("style") || hidden.test(n.getAttribute("style"))) {
+      n.remove();
+    }
+  }
+  return doc.documentElement.outerHTML;
+}
+
 /** The readable text of a message, truncated. */
 export async function messageBody(id, max = MAX_BODY) {
   let parts = [];
@@ -63,16 +83,15 @@ export async function messageBody(id, max = MAX_BODY) {
     console.warn("listInlineTextParts failed", e);
   }
   let text = "";
-  const plain = parts.filter(p => p.contentType == "text/plain");
-  if (plain.length) {
-    text = plain.map(p => p.content).join("\n\n");
-  } else {
-    const html = parts.filter(p => p.contentType == "text/html");
-    for (const p of html) {
-      text += (await htmlToText(p.content)) + "\n\n";
-    }
+  // Thunderbird shows the HTML part when there is one; the plain text part
+  // can say something else.
+  for (const p of parts.filter(x => x.contentType == "text/html")) {
+    text += (await htmlToText(withoutHidden(p.content))) + "\n\n";
   }
   text = tidy(text);
+  if (!text) {
+    text = tidy(parts.filter(p => p.contentType == "text/plain").map(p => p.content).join("\n\n"));
+  }
   if (text.length > max) {
     text = text.slice(0, max) + `\n[… ${text.length - max} more characters cut]`;
   }
@@ -95,20 +114,20 @@ export async function messageForModel(id, { max = MAX_BODY } = {}) {
   const att = await attachmentsOf(id);
   const lines = [
     `<email id="${h.id}">`,
-    `From: ${h.author}`,
-    `To: ${(h.recipients || []).join(", ")}`,
+    asData(`From: ${h.author}`),
+    asData(`To: ${(h.recipients || []).join(", ")}`),
   ];
   if (h.ccList?.length) {
-    lines.push(`Cc: ${h.ccList.join(", ")}`);
+    lines.push(asData(`Cc: ${h.ccList.join(", ")}`));
   }
-  lines.push(`Date: ${shortDate(h.date)}`, `Subject: ${h.subject}`);
+  lines.push(`Date: ${shortDate(h.date)}`, asData(`Subject: ${h.subject}`));
   if (h.folder) {
     lines.push(`Folder: ${h.folder.path}`);
   }
   if (att.length) {
-    lines.push(`Attachments: ${att.join("; ")}`);
+    lines.push(asData(`Attachments: ${att.join("; ")}`));
   }
-  lines.push("", body || "(no text)", "</email>");
+  lines.push("", asData(body) || "(no text)", "</email>");
   return { header: h, text: lines.join("\n") };
 }
 
@@ -119,7 +138,7 @@ function unescapeV(v) {
 }
 
 export function escapeV(v) {
-  return String(v).replace(/\\/g, "\\\\").replace(/\n/g, "\\n").replace(/([,;])/g, "\\$1");
+  return String(v).replace(/\\/g, "\\\\").replace(/\r\n?|\n/g, "\\n").replace(/([,;])/g, "\\$1");
 }
 
 export function parseVCard(vcard) {
@@ -202,7 +221,14 @@ export function clearFolderCache() {
   folderCache = null;
 }
 
-/** Finds a folder by id, path, "Account/path" or (case-insensitive) name. */
+/** How a folder is shown to the user and the model: account and path. */
+export const folderLabel = f => `${f.account}${f.path.startsWith("/") ? "" : "/"}${f.path}`;
+
+/**
+ * Finds a folder by id, "Account/path", path or (case-insensitive) name.
+ * Throws when several folders match equally well: guessing could change mail
+ * in the wrong account.
+ */
 export async function findFolder(spec) {
   const list = await allFolders();
   const s = String(spec || "").trim();
@@ -210,12 +236,22 @@ export async function findFolder(spec) {
     return null;
   }
   const lower = s.toLowerCase();
-  return (
-    list.find(f => f.id == s) ||
-    list.find(f => f.path == s || f.path == "/" + s) ||
-    list.find(f => f.name.toLowerCase() == lower) ||
-    list.find(f => `${f.account}${f.path}`.toLowerCase() == lower || `${f.account}/${f.path.replace(/^\//, "")}`.toLowerCase() == lower) ||
-    list.find(f => f.path.toLowerCase().endsWith("/" + lower)) ||
-    null
-  );
+  const slashed = lower.startsWith("/") ? lower : `/${lower}`;
+  const tests = [
+    f => f.id == s,
+    f => folderLabel(f).toLowerCase() == lower || `${f.accountId}${f.path}`.toLowerCase() == lower,
+    f => f.path.toLowerCase() == slashed,
+    f => f.name.toLowerCase() == lower,
+    f => f.path.toLowerCase().endsWith(slashed),
+  ];
+  for (const test of tests) {
+    const found = list.filter(test);
+    if (found.length == 1) {
+      return found[0];
+    }
+    if (found.length > 1) {
+      throw new Error(`Several folders match "${s}": ${found.slice(0, 10).map(folderLabel).join("; ")}. Give the account and path, like "${folderLabel(found[0])}".`);
+    }
+  }
+  return null;
 }

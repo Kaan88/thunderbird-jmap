@@ -8,7 +8,8 @@ const net = require("net");
 const crypto = require("crypto");
 const { spawn, execFile, execFileSync } = require("child_process");
 
-const LOG = path.join(os.tmpdir(), "ai-assistant-host.log");
+// In the helper's own folder: the temp folder can be shared with other users.
+const LOG = path.join(__dirname, "host.log");
 try { if (fs.statSync(LOG).size > 512 * 1024) fs.truncateSync(LOG, 0); } catch {}
 function log(...a) {
   try { fs.appendFileSync(LOG, `[${new Date().toISOString()}] ${a.map(x => typeof x === "string" ? x : JSON.stringify(x)).join(" ")}\n`); } catch {}
@@ -22,7 +23,8 @@ function send(msg) {
   process.stdout.write(Buffer.concat([hdr, body]));
 }
 let inBuf = Buffer.alloc(0);
-process.stdin.on("data", chunk => {
+// Not when a test loads this file for its functions.
+if (require.main === module) process.stdin.on("data", chunk => {
   inBuf = Buffer.concat([inBuf, chunk]);
   while (inBuf.length >= 4) {
     const len = inBuf.readUInt32LE(0);
@@ -34,8 +36,10 @@ process.stdin.on("data", chunk => {
     try { handle(msg); } catch (e) { log("handler error", e.stack); if (msg && msg.id) failRun(msg.id, String(e.message || e)); }
   }
 });
-process.stdin.on("end", shutdown);
-process.stdin.on("close", shutdown);
+if (require.main === module) {
+  process.stdin.on("end", shutdown);
+  process.stdin.on("close", shutdown);
+}
 let shuttingDown = false;
 function shutdown() {
   if (shuttingDown) return;
@@ -52,11 +56,40 @@ function resolveClaude(p) {
   try {
     const out = execFileSync(win ? "where" : "which", ["claude"], { encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
     const lines = out.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-    const exe = (win && lines.find(l => /\.exe$/i.test(l))) || lines[0];
+    // An npm install on Windows has "claude" (a shell script), "claude.cmd" and
+    // "claude.ps1". The .cmd leads to the program, see claudeCommand.
+    const exe = (win && (lines.find(l => /\.exe$/i.test(l)) || lines.find(l => /\.(cmd|bat)$/i.test(l)))) || lines[0];
     if (exe) return exe;
   } catch {}
   if (win) return path.join(process.env.USERPROFILE || os.homedir(), ".local", "bin", "claude.exe");
   return path.join(os.homedir(), ".local", "bin", "claude");
+}
+
+/**
+ * How to start claude with these arguments. Never through cmd.exe or another
+ * shell: the model name is free text, and a shell would run what is in it and
+ * drop the empty arguments that switch Claude Code's own tools off.
+ *
+ * A .cmd file, which is what npm installs on Windows, only starts the program
+ * of the package beside it. That program is started directly instead.
+ */
+function claudeCommand(claudePath, args) {
+  if (process.platform !== "win32" || !/\.(cmd|bat)$/i.test(claudePath)) return { file: claudePath, args };
+  const dir = path.dirname(claudePath);
+  // A global install has the package below the .cmd file, a local one
+  // (node_modules\.bin) beside its folder.
+  for (const pkg of [path.join(dir, "node_modules", "@anthropic-ai", "claude-code"), path.join(dir, "..", "@anthropic-ai", "claude-code")]) {
+    let bin;
+    try { bin = JSON.parse(fs.readFileSync(path.join(pkg, "package.json"), "utf8")).bin; } catch { continue; }
+    if (bin && typeof bin === "object") bin = bin.claude ?? Object.values(bin)[0];
+    if (typeof bin !== "string" || !bin) continue;
+    const program = path.resolve(pkg, bin);
+    // Only a file of that package.
+    if (path.relative(pkg, program).startsWith("..") || path.isAbsolute(path.relative(pkg, program)) || !fs.existsSync(program)) continue;
+    if (/\.exe$/i.test(program)) return { file: program, args };
+    if (/\.[cm]?js$/i.test(program)) return { file: process.execPath, args: [program, ...args] };
+  }
+  throw new Error(`Claude Code was found as ${claudePath}, which can't be started from here. Enter the path to claude.exe in the settings of the AI Assistant.`);
 }
 
 // ---- runs ----
@@ -85,7 +118,9 @@ function handle(msg) {
 
 function ping(msg) {
   const claudePath = resolveClaude(msg.claudePath);
-  execFile(claudePath, ["--version"], { windowsHide: true, timeout: 30000 }, (err, stdout, stderr) => {
+  let cmd;
+  try { cmd = claudeCommand(claudePath, ["--version"]); } catch (e) { return send({ type: "pong", id: msg.id, ok: false, message: e.message, claudePath }); }
+  execFile(cmd.file, cmd.args, { windowsHide: true, timeout: 30000 }, (err, stdout, stderr) => {
     if (err) send({ type: "pong", id: msg.id, ok: false, message: `${err.message}\n${(stderr || "").slice(-1000)}`, claudePath });
     else send({ type: "pong", id: msg.id, ok: true, version: stdout.trim(), claudePath, node: process.version });
   });
@@ -186,7 +221,9 @@ async function startRun(msg) {
     if (run.finished) return;
     const port = run.server.address().port;
     const mcpFile = path.join(run.tmp, "mcp.json");
-    fs.writeFileSync(mcpFile, JSON.stringify({ mcpServers: { thunderbird: { type: "stdio", command: process.execPath, args: [path.join(__dirname, "mcp-bridge.js"), String(port), run.token] } } }), "utf8");
+    fs.writeFileSync(mcpFile, JSON.stringify({ mcpServers: { thunderbird: { type: "stdio", command: process.execPath, args: [path.join(__dirname, "mcp-bridge.js"), String(port)],
+      // Not an argument: other users of this computer can read those.
+      env: { AI_ASSISTANT_TOKEN: run.token } } } }), { encoding: "utf8", mode: 0o600 });
     args.push("--mcp-config", mcpFile, "--allowedTools", "mcp__thunderbird");
   }
 
@@ -195,7 +232,8 @@ async function startRun(msg) {
   const env = { ...process.env, MCP_TOOL_TIMEOUT: "3600000", MCP_TIMEOUT: "60000" };
   let proc;
   try {
-    proc = spawn(claudePath, args, { cwd, env, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+    const cmd = claudeCommand(claudePath, args);
+    proc = spawn(cmd.file, cmd.args, { cwd, env, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
   } catch (e) { return finishRun(run, { type: "error", id, message: `spawn failed: ${e.message}` }); }
   run.proc = proc;
   proc.on("error", e => finishRun(run, { type: "error", id, message: `spawn failed (${claudePath}): ${e.message}` }));
@@ -245,4 +283,7 @@ function onLine(run, line) {
 }
 
 process.on("uncaughtException", e => log("uncaught", e.stack));
-log("host started", process.version);
+if (require.main === module) log("host started", process.version);
+
+// For the tests.
+module.exports = { resolveClaude, claudeCommand };

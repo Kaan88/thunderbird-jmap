@@ -1,6 +1,7 @@
 # Builds and tests the JMAP patches against new Thunderbird and Stalwart releases,
 # and against the current ones when the patches change.
-# Results are kept in the "Upstream compatibility" issue. See ci/upstream.py.
+# Results are kept in the "Upstream compatibility" issue, which also links the notes of
+# new Bulwark releases. See ci/upstream.py.
 name: Upstream releases
 
 on:
@@ -182,3 +183,20 @@ jobs:
           BUILD_RESULT: ${{ needs.thunderbird.result }}
           BUILD_FAILED: ${{ needs.thunderbird.outputs.failed }}
           FLAKY: ${{ needs.thunderbird.outputs.flaky }}
+
+  bulwark:
+    # After the report, as both write to the issue. Also when nothing was tested.
+    needs: [detect, report]
+    if: always() && github.event_name != 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 ci/upstream.py bulwark
+        env:
+          GH_TOKEN: ${{ github.token }}

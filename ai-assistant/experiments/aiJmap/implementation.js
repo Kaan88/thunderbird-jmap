@@ -56,18 +56,54 @@ function findServer(spec) {
     return servers[0];
   }
   const s = String(spec).toLowerCase();
-  const found = servers.find(
+  const byKey = servers.find(
     server =>
-      server.key.toLowerCase() == s ||
-      accountKeyFor(server)?.toLowerCase() == s ||
+      server.key.toLowerCase() == s || accountKeyFor(server)?.toLowerCase() == s
+  );
+  if (byKey) {
+    return byKey;
+  }
+  const found = servers.filter(
+    server =>
       server.prettyName.toLowerCase() == s ||
       server.username.toLowerCase() == s ||
       emailsFor(server).some(e => e.toLowerCase() == s)
   );
-  if (!found) {
+  if (!found.length) {
     throw new ExtensionError(`No JMAP account matches "${spec}".`);
   }
-  return found;
+  if (found.length > 1) {
+    throw new ExtensionError(
+      `Several JMAP accounts match "${spec}". Give the server key of one: ${found
+        .map(server => `${server.key} (${server.prettyName})`)
+        .join(", ")}.`
+    );
+  }
+  return found[0];
+}
+
+/** Which service and login a session is for, as Thunderbird itself tells them apart. */
+function identityOf(reg, client) {
+  return reg.sessionOf
+    ? reg.sessionOf(client)
+    : `${client.apiUrl} ${client.session?.username ?? ""}`;
+}
+
+/**
+ * The session for a change. With `expect` (from resolveAccount) it must still
+ * be the service and login the user was shown: the same server key can lead
+ * somewhere else after the account was edited or replaced.
+ */
+async function clientFor(account, expect) {
+  const reg = registry();
+  const server = findServer(account);
+  const client = await reg.getClient(server);
+  if (expect && identityOf(reg, client) != expect) {
+    throw new ExtensionError(
+      "Nothing was done: this JMAP account is no longer the one that was approved."
+    );
+  }
+  return { server, client };
 }
 
 // Errors from chrome code reach the extension only as ExtensionError; anything
@@ -138,10 +174,34 @@ this.aiJmap = class extends ExtensionCommon.ExtensionAPI {
           return out;
         }),
 
-        request: wrap(async (account, calls, using) => {
+        resolveAccount: wrap(async (account, accountId) => {
           const reg = registry();
           const server = findServer(account);
           const client = await reg.getClient(server);
+          const result = {
+            server: server.key,
+            name: server.prettyName,
+            username: client.session?.username || server.username,
+            identity: identityOf(reg, client),
+          };
+          if (accountId != null) {
+            // One login can reach several JMAP accounts, such as shared ones.
+            // Say which one an upload goes to.
+            const jmapAccountId = accountId || client.getAccountId();
+            const jmapAccount = client.session?.accounts?.[jmapAccountId];
+            if (!jmapAccount) {
+              throw new ExtensionError(
+                `"${jmapAccountId}" is not a JMAP account id of this login. See jmap_accounts.`
+              );
+            }
+            result.jmapAccountId = jmapAccountId;
+            result.jmapAccountName = jmapAccount.name || "";
+          }
+          return result;
+        }),
+
+        request: wrap(async (account, calls, using, expect) => {
+          const { server, client } = await clientFor(account, expect);
           const result = await client.request(
             calls.map(c => ({ name: c.name, args: c.args || {}, callId: c.callId || undefined })),
             { using: using || [], allowErrors: true }
@@ -171,9 +231,13 @@ this.aiJmap = class extends ExtensionCommon.ExtensionAPI {
           };
         }),
 
-        uploadText: wrap(async (account, text, type, accountId) => {
-          const reg = registry();
-          const client = await reg.getClient(findServer(account));
+        uploadText: wrap(async (account, text, type, accountId, expect) => {
+          const { client } = await clientFor(account, expect);
+          if (accountId && !client.session?.accounts?.[accountId]) {
+            throw new ExtensionError(
+              "Nothing was done: the JMAP account that was approved is no longer available."
+            );
+          }
           return plain(
             await client.upload(text, type || "text/plain", {
               accountId: accountId || undefined,

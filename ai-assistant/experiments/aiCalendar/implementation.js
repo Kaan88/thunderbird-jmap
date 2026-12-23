@@ -67,16 +67,101 @@ function fromDateTime(cal, dt) {
   return cal.dtz.dateTimeToJsDate(dt).toISOString();
 }
 
-function convertCalendar(c) {
+function convertCalendar(cal, c) {
   return {
     id: c.id,
     name: c.name,
     type: c.type,
     readOnly: !!c.readOnly,
+    writable: !c.readOnly && cal.acl.isCalendarWritable(c),
     disabled: !!c.getProperty("disabled"),
     supportsEvents: c.getProperty("capabilities.events.supported") !== false,
     supportsTasks: c.getProperty("capabilities.tasks.supported") !== false,
   };
+}
+
+// Names one date of a recurring item, whatever its time zone.
+function occurrenceKey(cal, rid) {
+  return rid.isDate ? rid.icalString : rid.getInTimezone(cal.dtz.UTC).icalString;
+}
+
+function findOccurrence(cal, parent, key) {
+  const info = parent.recurrenceInfo;
+  const missing = () => new ExtensionError(`This item has no occurrence ${key}. Use list_events.`);
+  if (!info || !/^\d{8}(T\d{6}Z?)?$/.test(key)) {
+    throw missing();
+  }
+  const same = rid => rid && occurrenceKey(cal, rid) == key;
+  // A changed date can have been moved far away from its original one.
+  const changed = info.getExceptionIds().find(same);
+  if (changed) {
+    return info.getOccurrenceFor(changed);
+  }
+  const start = cal.createDateTime(key);
+  const end = start.clone();
+  start.day -= 2;
+  end.day += 2;
+  const found = info.getOccurrences(start, end, 0).find(i => same(i.recurrenceId));
+  if (!found) {
+    throw missing();
+  }
+  return found;
+}
+
+// The original dates of a series around a moment, the first one included.
+function seriesDates(cal, parent, around) {
+  const from = around.clone();
+  const to = around.clone();
+  from.day -= 370;
+  to.day += 370;
+  const dates = parent.recurrenceInfo.getOccurrences(from, to, 0).map(i => i.recurrenceId);
+  return [parent.startDate, ...dates.filter(Boolean)];
+}
+
+const jsTime = (cal, dt) => cal.dtz.dateTimeToJsDate(dt).getTime();
+
+/**
+ * The start a whole series gets when one of its dates is to start at `start`:
+ * the date nearest to it moves there and all others move along. The model
+ * mostly gives the date it saw in list_events. Taking that for the start of
+ * the series would drop every date before it.
+ */
+function seriesStartFor(cal, parent, start) {
+  const first = parent.startDate;
+  let nearest = first;
+  for (const date of seriesDates(cal, parent, start)) {
+    if (Math.abs(jsTime(cal, date) - jsTime(cal, start)) < Math.abs(jsTime(cal, nearest) - jsTime(cal, start))) {
+      nearest = date;
+    }
+  }
+  // Counted on the calendar and the clock of the series' own time zone, so
+  // that it keeps its zone, and its time across a clock change.
+  const zoned = !first.isDate && !start.isDate && !first.timezone.isFloating;
+  const from = zoned ? nearest.getInTimezone(first.timezone) : nearest;
+  const to = zoned ? start.getInTimezone(first.timezone) : start;
+  const days = Math.round(
+    (Date.UTC(to.year, to.month, to.day) - Date.UTC(from.year, from.month, from.day)) / 86400000
+  );
+  if (start.isDate != first.isDate || !zoned) {
+    // To or from all-day, or a floating time: as given, on the first date.
+    const result = start.clone();
+    result.year = first.year;
+    result.month = first.month;
+    result.day = first.day + days;
+    return result;
+  }
+  const result = first.clone();
+  result.day += days;
+  result.hour = to.hour;
+  result.minute = to.minute;
+  result.second = to.second;
+  return result;
+}
+
+/** The start of the date of a series that an end given by the model belongs to. */
+function seriesStartBefore(cal, parent, end) {
+  const before = seriesDates(cal, parent, end).filter(date => jsTime(cal, date) < jsTime(cal, end));
+  return before.reduce((a, b) => (jsTime(cal, b) > jsTime(cal, a) ? b : a), before[0] ?? parent.startDate);
 }
 
 function convertItem(cal, item) {
@@ -104,8 +189,15 @@ function convertItem(cal, item) {
     out.allDay = !!item.startDate?.isDate;
   }
   const parent = item.parentItem || item;
+  out.guests =
+    Math.max(item.getAttendees().length, parent.getAttendees().length) || undefined;
   if (parent.recurrenceInfo) {
     out.recurring = true;
+    // Where the series begins; `start` can be one of its later dates.
+    out.seriesStart = fromDateTime(cal, parent.isTodo() ? parent.entryDate : parent.startDate) ?? undefined;
+    if (item.recurrenceId) {
+      out.occurrence = occurrenceKey(cal, item.recurrenceId);
+    }
   }
   return out;
 }
@@ -162,37 +254,50 @@ function settle(cal, kind, itemId, operation, ms = 15000) {
 }
 
 async function findItem(cal, id, calendarId) {
-  let calendars = cal.manager.getCalendars();
+  let calendars = cal.manager.getCalendars().filter(c => !c.getProperty("disabled"));
   if (calendarId) {
-    calendars = calendars.filter(c => c.id == calendarId || c.name == calendarId);
+    calendars = calendars.some(c => c.id == calendarId)
+      ? calendars.filter(c => c.id == calendarId)
+      : calendars.filter(c => c.name == calendarId);
   }
+  const found = [];
   for (const c of calendars) {
     try {
       const item = await c.getItem(id);
       if (item) {
-        return { calendar: c, item };
+        found.push({ calendar: c, item });
       }
     } catch (e) {}
   }
-  throw new ExtensionError(`No event or task with id ${id}.`);
+  if (found.length > 1) {
+    // For example an invitation that is in two calendars.
+    const names = found.map(({ calendar: c }) => `${c.name} (${c.id})`).join(", ");
+    throw new ExtensionError(`Several calendars have ${id}: ${names}. Give the calendar id.`);
+  }
+  if (!found.length) {
+    throw new ExtensionError(`No event or task with id ${id}.`);
+  }
+  return found[0];
 }
 
 function pickCalendar(cal, calendarId, kind) {
   const calendars = cal.manager.getCalendars();
+  const fits = c =>
+    !c.getProperty("disabled") &&
+    !c.readOnly &&
+    cal.acl.isCalendarWritable(c) &&
+    c.getProperty(`capabilities.${kind}.supported`) !== false;
   if (calendarId) {
-    const c = calendars.find(x => x.id == calendarId || x.name == calendarId);
+    const c = calendars.find(x => x.id == calendarId);
     if (!c) {
-      throw new ExtensionError(`No calendar called ${calendarId}.`);
+      throw new ExtensionError(`No calendar with the id ${calendarId}.`);
+    }
+    if (!fits(c)) {
+      throw new ExtensionError(`The calendar ${c.name} can't take ${kind}.`);
     }
     return c;
   }
-  const usable = calendars.filter(
-    c =>
-      !c.getProperty("disabled") &&
-      !c.readOnly &&
-      cal.acl.isCalendarWritable(c) &&
-      c.getProperty(`capabilities.${kind}.supported`) !== false
-  );
+  const usable = calendars.filter(fits);
   if (!usable.length) {
     throw new ExtensionError("There is no calendar that can take this. Turn on or add a calendar in the Calendar tab first.");
   }
@@ -206,7 +311,7 @@ this.aiCalendar = class extends ExtensionCommon.ExtensionAPI {
       aiCalendar: {
         async listCalendars() {
           const { cal } = calModules();
-          return cal.manager.getCalendars().map(convertCalendar);
+          return cal.manager.getCalendars().map(c => convertCalendar(cal, c));
         },
 
         async queryItems(query) {
@@ -310,16 +415,20 @@ this.aiCalendar = class extends ExtensionCommon.ExtensionAPI {
           };
         },
 
-        async getItem(id, calendarId) {
+        async getItem(id, calendarId, occurrence) {
           const { cal } = calModules();
           const { item } = await findItem(cal, id, calendarId);
-          return convertItem(cal, item);
+          return convertItem(cal, occurrence ? findOccurrence(cal, item, occurrence) : item);
         },
 
         async updateItem(change) {
           const { cal } = calModules();
           const { calendar, item: old } = await findItem(cal, change.id, change.calendarId);
-          const item = old.clone();
+          // One date of a series is stored as an exception in the series.
+          const series = change.occurrence ? old.clone() : null;
+          const item = series
+            ? findOccurrence(cal, series, change.occurrence).clone()
+            : old.clone();
           if (change.title != null) {
             item.title = change.title;
           }
@@ -342,27 +451,74 @@ this.aiCalendar = class extends ExtensionCommon.ExtensionAPI {
               item.percentComplete = change.completed ? 100 : 0;
             }
           } else {
-            const allDay = change.allDay ?? item.startDate?.isDate;
-            if (change.start != null) {
-              const duration = item.endDate.subtractDate(item.startDate);
-              item.startDate = toDateTime(cal, change.start, allDay);
-              if (change.end == null) {
-                const end = item.startDate.clone();
-                end.addDuration(duration);
-                item.endDate = end;
-              }
+            const wasAllDay = !!item.startDate.isDate;
+            const allDay = change.allDay ?? wasAllDay;
+            const switched = allDay != wasAllDay;
+            if (switched && !allDay && (change.start == null || DATE_ONLY.test(change.start))) {
+              throw new ExtensionError("Give a start with a time to make this event no longer all-day.");
             }
-            if (change.end != null) {
+            // A whole series: the dates the model gives are those of one of
+            // its occurrences, see seriesStartFor.
+            const isSeries = !series && !!item.recurrenceInfo;
+            let givenStart = null;
+            if (change.start != null || switched) {
+              const duration = item.endDate.subtractDate(item.startDate);
+              givenStart = toDateTime(
+                cal,
+                change.start ?? cal.dtz.dateTimeToJsDate(item.startDate).toISOString(),
+                allDay
+              );
+              const start = isSeries ? seriesStartFor(cal, item, givenStart) : givenStart;
+              const end = start.clone();
+              if (!switched && start.isDate == wasAllDay) {
+                end.addDuration(duration);
+              } else if (start.isDate) {
+                end.day += Math.max(1, Math.ceil(duration.inSeconds / 86400));
+              } else {
+                end.hour += 1;
+              }
+              item.startDate = start;
+              item.endDate = end;
+            }
+            if (change.end != null && isSeries) {
+              // As long as the occurrence the end was given for.
+              const givenEnd = toDateTime(cal, change.end, allDay);
+              const from =
+                change.start != null ? givenStart : seriesStartBefore(cal, old, givenEnd);
+              const end = item.startDate.clone();
+              if (item.startDate.isDate) {
+                end.day += Math.round((jsTime(cal, givenEnd) - jsTime(cal, from)) / 86400000);
+              } else {
+                end.addDuration(givenEnd.subtractDate(from));
+              }
+              item.endDate = end;
+            } else if (change.end != null) {
               item.endDate = toDateTime(cal, change.end, allDay);
             }
+            const order = item.endDate.compare(item.startDate);
+            if (allDay && order <= 0) {
+              const end = item.startDate.clone();
+              end.day += 1;
+              item.endDate = end;
+            } else if (order < 0) {
+              throw new ExtensionError("The end is before the start.");
+            }
           }
-          const r = await settle(cal, "modify", item.id, () => calendar.modifyItem(item, old));
+          series?.recurrenceInfo.modifyException(item, true);
+          const r = await settle(cal, "modify", item.id, () => calendar.modifyItem(series ?? item, old));
           return { ...convertItem(cal, item), confirmed: r.confirmed };
         },
 
-        async deleteItem(id, calendarId) {
+        async deleteItem(id, calendarId, occurrence) {
           const { cal } = calModules();
           const { calendar, item } = await findItem(cal, id, calendarId);
+          if (occurrence) {
+            const series = item.clone();
+            const { recurrenceId, title } = findOccurrence(cal, series, occurrence);
+            series.recurrenceInfo.removeOccurrenceAt(recurrenceId);
+            const done = await settle(cal, "modify", item.id, () => calendar.modifyItem(series, item));
+            return { title: title || "", calendarName: calendar.name, confirmed: done.confirmed };
+          }
           const r = await settle(cal, "delete", item.id, () => calendar.deleteItem(item));
           return { title: item.title || "", calendarName: calendar.name, confirmed: r.confirmed };
         },
