@@ -539,7 +539,7 @@ index 967dd34e..de8d53fb 100644
 +calendar-creation-jmap-account-none =
 +    .label = None (enter a location)
 diff --git a/calendar/locales/en-US/calendar/calendar.ftl b/calendar/locales/en-US/calendar/calendar.ftl
-index 8dd64538..9535bb45 100644
+index 8dd64538..eb0ce964 100644
 --- a/calendar/locales/en-US/calendar/calendar.ftl
 +++ b/calendar/locales/en-US/calendar/calendar.ftl
 @@ -1354,3 +1354,17 @@ calendar-window-title-base = { -brand-full-name }
@@ -61791,10 +61791,10 @@ index 00000000..c8874743
 +});
 diff --git a/mailnews/protocols/jmap/test/unit/xpcshell.toml b/mailnews/protocols/jmap/test/unit/xpcshell.toml
 new file mode 100644
-index 00000000..f71dc8b4
+index 00000000..18ed59c5
 --- /dev/null
 +++ b/mailnews/protocols/jmap/test/unit/xpcshell.toml
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,54 @@
 +[DEFAULT]
 +head = "head.js"
 +
@@ -61803,6 +61803,8 @@ index 00000000..f71dc8b4
 +["test_jmap_auth.js"]
 +
 +["test_jmap_filters.js"]
++# Opens a message, which needs a display on Linux otherwise.
++headless = true
 +
 +["test_jmap_keywords_and_store.js"]
 +
