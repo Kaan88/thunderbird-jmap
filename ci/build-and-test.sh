@@ -128,7 +128,7 @@ case "$stage" in
       echo "== $1"
       if mach "${@:2}" >"$log" 2>&1; then
         echo passed
-      elif retry "$log" "${@:2}"; then
+      elif [[ "$1" != calendar-jmap ]] && retry "$log" "${@:2}"; then
         echo "passed on the second try"
       else
         echo FAILED
