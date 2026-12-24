@@ -31311,12 +31311,122 @@ index 00000000..c0266b9c
 +    content/messenger/jmapserver/jmapServerCharts.js    (content/jmapServerCharts.js)
 +    content/messenger/jmapserver/jmapServerTab.js       (content/jmapServerTab.js)
 +    content/messenger/jmapserver/server.svg             (content/server.svg)
+diff --git a/mail/components/jmapserver/modules/JmapEncryption.sys.mjs b/mail/components/jmapserver/modules/JmapEncryption.sys.mjs
+new file mode 100644
+index 00000000..1330d739
+--- /dev/null
++++ b/mail/components/jmapserver/modules/JmapEncryption.sys.mjs
+@@ -0,0 +1,104 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++import { MailServices } from "resource:///modules/MailServices.sys.mjs";
++
++function primaryKey(server) {
++  const { EnigmailKeyRing } = ChromeUtils.importESModule(
++    "chrome://openpgp/content/modules/keyRing.sys.mjs"
++  );
++  const { RNP } = ChromeUtils.importESModule("chrome://openpgp/content/modules/RNP.sys.mjs");
++  const identity = MailServices.accounts.findAccountForServer(server)?.defaultIdentity;
++  const key = EnigmailKeyRing.getKeyById(identity?.getUnicharAttribute("openpgp_key_id"));
++  if (!key?.getUserIdWithEmail(identity.email)) throw new Error("private");
++  return { key, exportPublic: () => RNP.getPublicKey("0x" + key.fpr) };
++}
++
++function sameKey(left, right) {
++  const normalize = text => text.trim().replaceAll("\r\n", "\n");
++  return typeof left == "string" && normalize(left) == normalize(right);
++}
++
++export class JmapEncryption {
++  constructor(api, server, lookup = primaryKey) {
++    this.api = api;
++    this.server = server;
++    this.lookup = lookup;
++  }
++
++  async #fresh(previous) {
++    const current = (await this.api.settings()).encryptionAtRest;
++    if (!previous || JSON.stringify(previous) != JSON.stringify(current))
++      throw new Error("changed");
++  }
++
++  async #public(file) {
++    try {
++      const { key, exportPublic } = this.lookup(this.server);
++      // The server chooses the encryption subkey. Require the secret for
++      // every candidate, even if just one would satisfy the compose window.
++      if (
++        !key.secretAvailable ||
++        !key.getEncryptionValidity(true).keyValid ||
++        [key, ...key.subKeys].some(k => k.keyUseFor.includes("e") && !k.secretMaterial)
++      ) {
++        throw new Error();
++      }
++      const exported = await exportPublic();
++      if (
++        !exported.startsWith("-----BEGIN PGP PUBLIC KEY BLOCK-----") ||
++        !exported.trimEnd().endsWith("-----END PGP PUBLIC KEY BLOCK-----") ||
++        exported.includes("PRIVATE KEY")
++      )
++        throw new Error();
++      // Never upload file contents. A supplied file must exactly match
++      // Thunderbird's own public export, including all subkeys.
++      if (file && (file.size > 1024 * 1024 || !sameKey(await file.text(), exported)))
++        throw new Error();
++      return exported;
++    } catch {
++      throw new Error("private");
++    }
++  }
++
++  async disable(previous) {
++    await this.#fresh(previous);
++    await this.api.change("AccountSettings", "update", "singleton", {
++      encryptionAtRest: { "@type": "Disabled" },
++    });
++  }
++
++  async enable(
++    previous,
++    { acknowledged, headerProtection, encryptOnAppend, allowSpamTraining, file }
++  ) {
++    if (!acknowledged || !["none", "noConfidentiality"].includes(headerProtection))
++      throw new Error("acknowledge");
++    const key = await this.#public(file);
++    await this.#fresh(previous);
++    await this.api.access("AccountSettings", ["Update"]);
++    const read = () => this.api.list("PublicKey");
++    let row = (await read()).find(entry => sameKey(entry.key, key));
++    if (!row) {
++      const { id } = await this.api.change("PublicKey", "create", "public", {
++        key,
++        description: "OpenPGP",
++      });
++      row = (await read()).find(entry => entry.id == id);
++    }
++    if (!row || !sameKey(row.key, key) || row.kind != "openPgp" || row.warnings?.length)
++      throw new Error("unsafe");
++    await this.#fresh(previous);
++    if (!sameKey(await this.#public(file), key)) throw new Error("private");
++    await this.api.change("AccountSettings", "update", "singleton", {
++      encryptionAtRest: {
++        "@type": "Enabled",
++        publicKey: row.id,
++        headerProtection,
++        encryptOnAppend,
++        allowSpamTraining,
++      },
++    });
++  }
++}
 diff --git a/mail/components/jmapserver/modules/JmapPersonal.sys.mjs b/mail/components/jmapserver/modules/JmapPersonal.sys.mjs
 new file mode 100644
-index 00000000..1f3a1560
+index 00000000..80f8771f
 --- /dev/null
 +++ b/mail/components/jmapserver/modules/JmapPersonal.sys.mjs
-@@ -0,0 +1,201 @@
+@@ -0,0 +1,208 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -31440,6 +31550,13 @@ index 00000000..1f3a1560
 +    if (kind == "update" && Object.hasOwn(result.updated ?? {}, id)) return;
 +    if (kind == "destroy" && result.destroyed?.includes(id)) return;
 +    throw new Error("unknown");
++  }
++
++  async settings() {
++    await this.access("AccountSettings", ["Get"]);
++    const { list } = await this.#call("AccountSettings", "get", { ids: ["singleton"] });
++    if (list?.length != 1 || list[0].id != "singleton") throw new Error("changed");
++    return list[0];
 +  }
 +
 +  async archived(position) {
@@ -35330,10 +35447,10 @@ index 00000000..854caa86
 +};
 diff --git a/mail/components/jmapserver/moz.build b/mail/components/jmapserver/moz.build
 new file mode 100644
-index 00000000..3531a924
+index 00000000..52bb0f88
 --- /dev/null
 +++ b/mail/components/jmapserver/moz.build
-@@ -0,0 +1,17 @@
+@@ -0,0 +1,18 @@
 +# This Source Code Form is subject to the terms of the Mozilla Public
 +# License, v. 2.0. If a copy of the MPL was not distributed with this
 +# file, You can obtain one at http://mozilla.org/MPL/2.0/.
@@ -35342,6 +35459,7 @@ index 00000000..3531a924
 +    BUG_COMPONENT = ("Thunderbird", "General")
 +
 +EXTRA_JS_MODULES.jmapserver += [
++    "modules/JmapEncryption.sys.mjs",
 +    "modules/JmapPersonal.sys.mjs",
 +    "modules/JmapServerAdmin.sys.mjs",
 +    "modules/JmapServerMetrics.sys.mjs",
@@ -38996,10 +39114,10 @@ index 00000000..8016d9e6
 +}
 diff --git a/mail/components/jmapserver/test/unit/test_jmapPersonal.js b/mail/components/jmapserver/test/unit/test_jmapPersonal.js
 new file mode 100644
-index 00000000..75dd9fc4
+index 00000000..1df9e42c
 --- /dev/null
 +++ b/mail/components/jmapserver/test/unit/test_jmapPersonal.js
-@@ -0,0 +1,244 @@
+@@ -0,0 +1,328 @@
 +/* Any copyright is dedicated to the Public Domain.
 + * http://creativecommons.org/publicdomain/zero/1.0/ */
 +
@@ -39243,6 +39361,90 @@ index 00000000..75dd9fc4
 +    async () => ({ edition: "community", permissions: [] })
 +  );
 +  await Assert.rejects(oauth.list("BlockedSender", "mail"), /permission/);
++});
++
++add_task(async function test_encryption_requires_decryption_material() {
++  const { JmapEncryption } = ChromeUtils.importESModule(
++    "resource:///modules/jmapserver/JmapEncryption.sys.mjs"
++  );
++  const exported =
++    "-----BEGIN PGP PUBLIC KEY BLOCK-----\nexample\n-----END PGP PUBLIC KEY BLOCK-----";
++  const keys = [];
++  let changes = 0;
++  const previous = { "@type": "Disabled" };
++  let encryptionAtRest = previous;
++  const api = {
++    async settings() {
++      return { encryptionAtRest };
++    },
++    async list() {
++      return keys;
++    },
++    async access() {},
++    async change(type, kind, id, data) {
++      if (type == "PublicKey") {
++        Assert.ok(data.key === exported);
++        keys.push({ ...data, kind: "openPgp", warnings: [], id: "k" });
++        return { id: "k" };
++      }
++      Assert.equal(id, "singleton");
++      changes++;
++      encryptionAtRest = data.encryptionAtRest;
++    },
++  };
++  const part = { keyUseFor: "e", secretMaterial: false };
++  const key = {
++    secretAvailable: false,
++    keyUseFor: "s",
++    subKeys: [part],
++    getEncryptionValidity: requireSecret => ({ keyValid: requireSecret }),
++  };
++  const service = new JmapEncryption(api, server, () => ({
++    key,
++    exportPublic: async () => exported,
++  }));
++  const options = {
++    acknowledged: true,
++    headerProtection: "none",
++    encryptOnAppend: true,
++    allowSpamTraining: false,
++  };
++  await Assert.rejects(
++    service.enable(previous, { ...options, acknowledged: false }),
++    /acknowledge/
++  );
++  await Assert.rejects(
++    service.enable(previous, { ...options, headerProtection: "baseline" }),
++    /acknowledge/
++  );
++  await Assert.rejects(service.enable(previous, options), /private/);
++  key.secretAvailable = true;
++  await Assert.rejects(service.enable(previous, options), /private/);
++  part.secretMaterial = true;
++  for (const text of [
++    "PRIVATE KEY",
++    exported + "\n-----BEGIN PGP PRIVATE KEY BLOCK-----",
++    exported.replace("example", "mismatch"),
++  ]) {
++    await Assert.rejects(
++      service.enable(previous, { ...options, file: { text: async () => text } }),
++      /private/
++    );
++  }
++  Assert.equal(changes, 0);
++  Assert.equal(keys.length, 0);
++  await service.enable(previous, options);
++  Assert.equal(encryptionAtRest.publicKey, "k");
++  Assert.equal(encryptionAtRest.headerProtection, "none");
++  await Assert.rejects(service.enable(previous, options), /changed/);
++  await service.enable(encryptionAtRest, { ...options, headerProtection: "noConfidentiality" });
++  Assert.equal(encryptionAtRest.headerProtection, "noConfidentiality");
++  Assert.equal(keys.length, 1);
++  keys[0].warnings = ["addressMismatch"];
++  await Assert.rejects(service.enable(encryptionAtRest, options), /unsafe/);
++  Assert.equal(changes, 2);
++  await service.disable(encryptionAtRest);
++  Assert.deepEqual(encryptionAtRest, previous);
 +});
 diff --git a/mail/components/jmapserver/test/unit/test_jmapServerAdmin.js b/mail/components/jmapserver/test/unit/test_jmapServerAdmin.js
 new file mode 100644
@@ -45371,10 +45573,10 @@ index c67413e1..9816a7e6 100644
 +    .label = Add to safe senders…
 diff --git a/mail/locales/en-US/messenger/preferences/am-jmap.ftl b/mail/locales/en-US/messenger/preferences/am-jmap.ftl
 new file mode 100644
-index 00000000..b9b84dbe
+index 00000000..aaaa55bd
 --- /dev/null
 +++ b/mail/locales/en-US/messenger/preferences/am-jmap.ftl
-@@ -0,0 +1,234 @@
+@@ -0,0 +1,254 @@
 +# This Source Code Form is subject to the terms of the Mozilla Public
 +# License, v. 2.0. If a copy of the MPL was not distributed with this
 +# file, You can obtain one at http://mozilla.org/MPL/2.0/.
@@ -45609,6 +45811,26 @@ index 00000000..b9b84dbe
 +jmap-personal-allow = Add to safe senders
 +jmap-personal-remove = Remove
 +jmap-personal-sender-permission = Ask your administrator to grant sender list permissions, which can be missing after a server upgrade.
++
++jmap-page-encryption = Encryption
++jmap-personal-encrypted = Server storage encryption is on
++jmap-personal-unencrypted = Server storage encryption is off
++jmap-personal-keep-key = Keep every old private key. Changing this setting leaves earlier mail encrypted with its original key.
++jmap-personal-turn-off = Stop encrypting new mail
++jmap-personal-encryption-help = Use the OpenPGP key configured for your default identity here. Only its public part goes to Stalwart. Back up the private key first.
++jmap-personal-compare = Optional public key file to compare with Thunderbird’s export
++jmap-personal-headers = Message headers
++jmap-personal-plain = Leave unprotected
++jmap-personal-protected = Protect integrity with headers still visible
++jmap-personal-append = Also encrypt uploaded mail
++jmap-personal-spam = Allow spam training
++jmap-personal-warning = You’ll need your private key to read mail stored from now on. If you lose it, nobody can recover that mail. The server can’t search encrypted content.
++jmap-personal-accept = I understand the risks and have backed up my private key.
++jmap-personal-encrypt = Use my OpenPGP key for new mail
++jmap-personal-private = Thunderbird needs a working private key for this identity. If you chose a file, it must match the public export exactly.
++jmap-personal-unsafe = Stalwart couldn’t verify this public key without warnings. Check the address and key in End-to-End Encryption.
++jmap-personal-changed = The settings changed. Reopen this page before saving.
++jmap-personal-acknowledge = Confirm that you’ve backed up your private key before continuing.
 diff --git a/mail/modules/AttachmentInfo.sys.mjs b/mail/modules/AttachmentInfo.sys.mjs
 index a9003439..38b3f18e 100644
 --- a/mail/modules/AttachmentInfo.sys.mjs
@@ -50784,10 +51006,10 @@ index 00000000..4e7dcd35
 +}
 diff --git a/mailnews/base/prefs/content/am-jmap-personal.js b/mailnews/base/prefs/content/am-jmap-personal.js
 new file mode 100644
-index 00000000..738a0557
+index 00000000..f2420d65
 --- /dev/null
 +++ b/mailnews/base/prefs/content/am-jmap-personal.js
-@@ -0,0 +1,339 @@
+@@ -0,0 +1,396 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -50858,6 +51080,10 @@ index 00000000..738a0557
 +    }
 +    const id = [
 +      "session",
++      "private",
++      "unsafe",
++      "changed",
++      "acknowledge",
 +      "scope",
 +      "permission",
 +      "unknown",
@@ -50893,6 +51119,59 @@ index 00000000..738a0557
 +        );
 +      }
 +    }
++  }
++
++  async encryption() {
++    const { JmapEncryption } = ChromeUtils.importESModule(
++      "resource:///modules/jmapserver/JmapEncryption.sys.mjs"
++    );
++    const service = new JmapEncryption(this.api, this.view.server);
++    const current = (await this.api.settings()).encryptionAtRest;
++    if (!this.current) return;
++    const enabled = current["@type"] == "Enabled";
++    this.body.append(this.node("legend", enabled ? "encrypted" : "unencrypted"));
++    if (enabled) {
++      this.body.append(
++        this.node("p", "keep-key"),
++        this.button("turn-off", () => this.change(() => service.disable(current)))
++      );
++    }
++    this.body.append(this.node("p", "encryption-help"));
++    const file = this.input("compare", "file");
++    const mode = this.field("headers", this.node("select"));
++    for (const [value, label] of [
++      ["none", "plain"],
++      ["noConfidentiality", "protected"],
++    ]) {
++      const option = this.node("option", label);
++      option.value = value;
++      mode.append(option);
++    }
++    mode.value = current.headerProtection ?? "none";
++    const append = this.input("append", "checkbox");
++    append.checked = !!current.encryptOnAppend;
++    const spam = this.input("spam", "checkbox");
++    spam.checked = !!current.allowSpamTraining;
++    this.body.append(this.node("strong", "warning"));
++    const tick = this.input("accept", "checkbox");
++    const save = this.button("encrypt", () => {
++      const data = {
++        acknowledged: tick.checked,
++        headerProtection: mode.value,
++        encryptOnAppend: append.checked,
++        allowSpamTraining: spam.checked,
++        file: file.files[0],
++      };
++      return this.change(() => service.enable(current, data));
++    });
++    save.disabled = true;
++    for (const input of [file, mode, append, spam, tick]) {
++      input.addEventListener("change", () => {
++        if (input != tick) tick.checked = false;
++        save.disabled = !tick.checked;
++      });
++    }
++    this.body.append(save);
 +  }
 +
 +  async senders() {
@@ -53210,10 +53489,10 @@ index 00000000..9800ca38
 +});
 diff --git a/mailnews/base/prefs/content/am-jmap.xhtml b/mailnews/base/prefs/content/am-jmap.xhtml
 new file mode 100644
-index 00000000..9da897ed
+index 00000000..628abf2d
 --- /dev/null
 +++ b/mailnews/base/prefs/content/am-jmap.xhtml
-@@ -0,0 +1,272 @@
+@@ -0,0 +1,276 @@
 +<?xml version="1.0"?>
 +
 +<!-- This Source Code Form is subject to the terms of the Mozilla Public
@@ -53322,6 +53601,8 @@ index 00000000..9da897ed
 +                data-l10n-id="jmap-page-senders" data-personal="Senders" hidden="hidden"></button>
 +        <button type="button" id="jmapTabRecovery" role="tab" aria-controls="jmapPageRecovery"
 +                data-l10n-id="jmap-page-recovery" data-personal="Recovery" hidden="hidden"></button>
++        <button type="button" id="jmapTabEncryption" role="tab" aria-controls="jmapPageEncryption"
++                data-l10n-id="jmap-page-encryption" data-personal="Encryption" hidden="hidden"></button>
 +        <button type="button" id="jmapTabServer" role="tab" aria-controls="jmapPageServer"
 +                data-l10n-id="jmap-page-server" hidden="hidden"></button>
 +      </div>
@@ -53461,6 +53742,8 @@ index 00000000..9da897ed
 +      <section id="jmapPageSenders" class="personal" role="tabpanel" aria-labelledby="jmapTabSenders" hidden="hidden"></section>
 +
 +      <section id="jmapPageRecovery" class="personal" role="tabpanel" aria-labelledby="jmapTabRecovery" hidden="hidden"></section>
++
++      <section id="jmapPageEncryption" class="personal" role="tabpanel" aria-labelledby="jmapTabEncryption" hidden="hidden"></section>
 +
 +      <section id="jmapPageServer" role="tabpanel" aria-labelledby="jmapTabServer" hidden="hidden">
 +        <fieldset id="jmapServerAdmin">
