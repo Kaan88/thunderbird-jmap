@@ -31423,10 +31423,10 @@ index 00000000..1330d739
 +}
 diff --git a/mail/components/jmapserver/modules/JmapPersonal.sys.mjs b/mail/components/jmapserver/modules/JmapPersonal.sys.mjs
 new file mode 100644
-index 00000000..80f8771f
+index 00000000..e1a3cfc7
 --- /dev/null
 +++ b/mail/components/jmapserver/modules/JmapPersonal.sys.mjs
-@@ -0,0 +1,208 @@
+@@ -0,0 +1,224 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -31557,6 +31557,22 @@ index 00000000..80f8771f
 +    const { list } = await this.#call("AccountSettings", "get", { ids: ["singleton"] });
 +    if (list?.length != 1 || list[0].id != "singleton") throw new Error("changed");
 +    return list[0];
++  }
++
++  async setRegion(previous, locale, timeZone) {
++    try {
++      locale = new Intl.Locale(locale).baseName;
++      if (timeZone) new Intl.DateTimeFormat("en", { timeZone });
++    } catch {
++      throw new Error("region-invalid");
++    }
++    const current = await this.settings();
++    if (current.locale != previous.locale || current.timeZone != previous.timeZone)
++      throw new Error("changed");
++    await this.change("AccountSettings", "update", "singleton", {
++      locale,
++      timeZone: timeZone || null,
++    });
 +  }
 +
 +  async archived(position) {
@@ -39114,10 +39130,10 @@ index 00000000..8016d9e6
 +}
 diff --git a/mail/components/jmapserver/test/unit/test_jmapPersonal.js b/mail/components/jmapserver/test/unit/test_jmapPersonal.js
 new file mode 100644
-index 00000000..1df9e42c
+index 00000000..7ed2ba21
 --- /dev/null
 +++ b/mail/components/jmapserver/test/unit/test_jmapPersonal.js
-@@ -0,0 +1,328 @@
+@@ -0,0 +1,357 @@
 +/* Any copyright is dedicated to the Public Domain.
 + * http://creativecommons.org/publicdomain/zero/1.0/ */
 +
@@ -39445,6 +39461,35 @@ index 00000000..1df9e42c
 +  Assert.equal(changes, 2);
 +  await service.disable(encryptionAtRest);
 +  Assert.deepEqual(encryptionAtRest, previous);
++});
++
++add_task(async function test_region_changes_only_region() {
++  const row = { id: "singleton", locale: "de-DE", timeZone: null, description: "Unchanged" };
++  let changes = 0;
++  const api = new JmapPersonal(server, (active.client = session()), async (s, c, calls) => {
++    if (!calls)
++      return {
++        edition: "community",
++        permissions: ["sysAccountSettingsGet", "sysAccountSettingsUpdate"],
++      };
++    const [[method, args, tag]] = calls;
++    const response = { accountId: "one" };
++    if (method == "x:AccountSettings/get") response.list = [{ ...row }];
++    else {
++      Assert.equal(method, "x:AccountSettings/set");
++      Assert.deepEqual(args.update.singleton, { locale: "en-GB", timeZone: "Europe/London" });
++      Object.assign(row, args.update.singleton);
++      response.updated = { singleton: null };
++      changes++;
++    }
++    return [[method, response, tag]];
++  });
++  const original = await api.settings();
++  await Assert.rejects(api.setRegion(original, "not a locale", "UTC"), /region-invalid/);
++  await api.setRegion(original, "en-gb", "Europe/London");
++  await Assert.rejects(api.setRegion(original, "fr-FR", "UTC"), /changed/);
++  Assert.equal(changes, 1);
++  Assert.equal((await api.settings()).description, "Unchanged");
 +});
 diff --git a/mail/components/jmapserver/test/unit/test_jmapServerAdmin.js b/mail/components/jmapserver/test/unit/test_jmapServerAdmin.js
 new file mode 100644
@@ -45573,10 +45618,10 @@ index c67413e1..9816a7e6 100644
 +    .label = Add to safe senders…
 diff --git a/mail/locales/en-US/messenger/preferences/am-jmap.ftl b/mail/locales/en-US/messenger/preferences/am-jmap.ftl
 new file mode 100644
-index 00000000..aaaa55bd
+index 00000000..bc89b6f6
 --- /dev/null
 +++ b/mail/locales/en-US/messenger/preferences/am-jmap.ftl
-@@ -0,0 +1,254 @@
+@@ -0,0 +1,260 @@
 +# This Source Code Form is subject to the terms of the Mozilla Public
 +# License, v. 2.0. If a copy of the MPL was not distributed with this
 +# file, You can obtain one at http://mozilla.org/MPL/2.0/.
@@ -45831,6 +45876,12 @@ index 00000000..aaaa55bd
 +jmap-personal-unsafe = Stalwart couldn’t verify this public key without warnings. Check the address and key in End-to-End Encryption.
 +jmap-personal-changed = The settings changed. Reopen this page before saving.
 +jmap-personal-acknowledge = Confirm that you’ve backed up your private key before continuing.
++
++jmap-page-region = Language & time zone
++jmap-personal-region = Language and time zone on the server
++jmap-personal-zone = Time zone
++jmap-personal-language = Language tag (for example, en-GB)
++jmap-personal-region-invalid = Use a valid language tag and time zone.
 diff --git a/mail/modules/AttachmentInfo.sys.mjs b/mail/modules/AttachmentInfo.sys.mjs
 index a9003439..38b3f18e 100644
 --- a/mail/modules/AttachmentInfo.sys.mjs
@@ -51006,10 +51057,10 @@ index 00000000..4e7dcd35
 +}
 diff --git a/mailnews/base/prefs/content/am-jmap-personal.js b/mailnews/base/prefs/content/am-jmap-personal.js
 new file mode 100644
-index 00000000..f2420d65
+index 00000000..82600731
 --- /dev/null
 +++ b/mailnews/base/prefs/content/am-jmap-personal.js
-@@ -0,0 +1,396 @@
+@@ -0,0 +1,424 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -51081,6 +51132,7 @@ index 00000000..f2420d65
 +    const id = [
 +      "session",
 +      "private",
++      "region-invalid",
 +      "unsafe",
 +      "changed",
 +      "acknowledge",
@@ -51119,6 +51171,33 @@ index 00000000..f2420d65
 +        );
 +      }
 +    }
++  }
++
++  async region() {
++    const current = await this.api.settings();
++    if (!this.current) return;
++    this.body.append(this.node("legend", "region"));
++    const zone = this.field("zone", this.node("select"));
++    const auto = this.node("option", "default");
++    auto.value = "";
++    zone.append(auto);
++    const zones = new Set(["UTC", ...Intl.supportedValuesOf("timeZone")]);
++    if (current.timeZone) zones.add(current.timeZone);
++    for (const value of zones) {
++      const option = this.node("option");
++      option.value = option.textContent = value;
++      zone.append(option);
++    }
++    zone.value = current.timeZone || "";
++    const locale = this.input("language");
++    locale.value = current.locale;
++    this.body.append(
++      this.button("update", () => {
++        const language = locale.value.trim();
++        const timeZone = zone.value;
++        return this.change(() => this.api.setRegion(current, language, timeZone));
++      })
++    );
 +  }
 +
 +  async encryption() {
@@ -53489,10 +53568,10 @@ index 00000000..9800ca38
 +});
 diff --git a/mailnews/base/prefs/content/am-jmap.xhtml b/mailnews/base/prefs/content/am-jmap.xhtml
 new file mode 100644
-index 00000000..628abf2d
+index 00000000..ebe39570
 --- /dev/null
 +++ b/mailnews/base/prefs/content/am-jmap.xhtml
-@@ -0,0 +1,276 @@
+@@ -0,0 +1,280 @@
 +<?xml version="1.0"?>
 +
 +<!-- This Source Code Form is subject to the terms of the Mozilla Public
@@ -53603,6 +53682,8 @@ index 00000000..628abf2d
 +                data-l10n-id="jmap-page-recovery" data-personal="Recovery" hidden="hidden"></button>
 +        <button type="button" id="jmapTabEncryption" role="tab" aria-controls="jmapPageEncryption"
 +                data-l10n-id="jmap-page-encryption" data-personal="Encryption" hidden="hidden"></button>
++        <button type="button" id="jmapTabRegion" role="tab" aria-controls="jmapPageRegion"
++                data-l10n-id="jmap-page-region" data-personal="Region" hidden="hidden"></button>
 +        <button type="button" id="jmapTabServer" role="tab" aria-controls="jmapPageServer"
 +                data-l10n-id="jmap-page-server" hidden="hidden"></button>
 +      </div>
@@ -53744,6 +53825,8 @@ index 00000000..628abf2d
 +      <section id="jmapPageRecovery" class="personal" role="tabpanel" aria-labelledby="jmapTabRecovery" hidden="hidden"></section>
 +
 +      <section id="jmapPageEncryption" class="personal" role="tabpanel" aria-labelledby="jmapTabEncryption" hidden="hidden"></section>
++
++      <section id="jmapPageRegion" class="personal" role="tabpanel" aria-labelledby="jmapTabRegion" hidden="hidden"></section>
 +
 +      <section id="jmapPageServer" role="tabpanel" aria-labelledby="jmapTabServer" hidden="hidden">
 +        <fieldset id="jmapServerAdmin">
@@ -79579,10 +79662,10 @@ index 00000000..87253b13
 +});
 diff --git a/mailnews/protocols/jmap/test/live/test_live_settings_push.js b/mailnews/protocols/jmap/test/live/test_live_settings_push.js
 new file mode 100644
-index 00000000..bbc46bf3
+index 00000000..c16850ad
 --- /dev/null
 +++ b/mailnews/protocols/jmap/test/live/test_live_settings_push.js
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,265 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -79830,6 +79913,23 @@ index 00000000..bbc46bf3
 +    await api.change("MaskedEmail", "destroy", made.id);
 +  }
 +  Assert.ok(!(await api.addresses()).some(row => row.id == made.id));
++});
++
++add_live_task(async function test_account_region() {
++  const { JmapPersonal } = ChromeUtils.importESModule(
++    "resource:///modules/jmapserver/JmapPersonal.sys.mjs"
++  );
++  const api = new JmapPersonal(alice.server, await jsClient(alice.server));
++  const original = await api.settings();
++  try {
++    await api.setRegion(original, "en-GB", "Europe/London");
++    const changed = await api.settings();
++    Assert.equal(changed.timeZone, "Europe/London");
++    Assert.equal(changed.locale, "en-GB");
++    Assert.deepEqual(changed.encryptionAtRest, original.encryptionAtRest);
++  } finally {
++    await api.setRegion(await api.settings(), original.locale, original.timeZone);
++  }
 +});
 diff --git a/mailnews/protocols/jmap/test/live/xpcshell.toml b/mailnews/protocols/jmap/test/live/xpcshell.toml
 new file mode 100644
