@@ -9,6 +9,7 @@
 - `mailnews/addrbook/modules/JmapDirectory.sys.mjs`, `JmapJSContact.sys.mjs`: contacts
 - `calendar/providers/jmap/`: calendars
 - `mail/components/jmapfiles/`: files
+- `mail/components/jmapserver/`: the Server tab for administrators
 
 `patches/gecko-jmap.patch` is small. Gecko only loads a fixed list of mail URL schemes in the parent
 process, and the JMAP message scheme (`x-moz-jmap`) has to be on it or messages never display. It also

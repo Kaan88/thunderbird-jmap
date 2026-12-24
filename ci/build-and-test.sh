@@ -138,6 +138,7 @@ case "$stage" in
     run calendar-jmap xpcshell-test comm/calendar/providers/jmap/test
     run mail-jmap xpcshell-test comm/mailnews/protocols/jmap/test/unit
     run files-jmap xpcshell-test comm/mail/components/jmapfiles/test/unit
+    run server-jmap xpcshell-test comm/mail/components/jmapserver/test/unit
     run address-book xpcshell-test comm/mailnews/addrbook/test/unit
     run account-setup xpcshell-test comm/mail/components/accountcreation/test/xpcshell
     run calendar xpcshell-test comm/calendar/test/unit
@@ -151,7 +152,8 @@ case "$stage" in
     run browser mochitest --headless \
       comm/mail/components/accountcreation/test/browser/browser_accountHubEmailJmapEdit.js \
       comm/mail/components/accountcreation/test/browser/browser_accountHubEmailJmapSignIn.js \
-      comm/mail/components/jmapfiles/test/browser/browser_jmapFilesTab.js
+      comm/mail/components/jmapfiles/test/browser/browser_jmapFilesTab.js \
+      comm/mail/components/jmapserver/test/browser/browser_jmapServerTab.js
     if [ "${#flaky[@]}" -gt 0 ]; then
       echo "Passed only on the second try: ${flaky[*]}"
       echo "flaky=${flaky[*]}" >>"${GITHUB_OUTPUT:-/dev/null}"

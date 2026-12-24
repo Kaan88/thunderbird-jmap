@@ -30,6 +30,9 @@ all there. There is no IMAP, SMTP, CalDAV or CardDAV to set up.
   usually needs a sign-in to your server to open.
 - **Server settings:** Sieve filters and out-of-office replies in Account Settings, and your storage
   use per folder.
+- **Server administration:** a Server tab for administrators of a Stalwart server with an Enterprise
+  licence: charts, delivery queue, accounts, domains, DMARC reports, tasks, logs and maintenance. It
+  only appears if your sign-in, or an API key you enter in the account's JMAP settings, may use it.
 - **Sign-in your way:** a password with an optional two-factor code, or your browser for single
   sign-on.
 - **AI assistant:** an optional side panel that helps you read, write and organize. It works with
