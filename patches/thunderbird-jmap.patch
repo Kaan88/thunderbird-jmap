@@ -30690,10 +30690,10 @@ index 00000000..c0266b9c
 +    content/messenger/jmapserver/server.svg             (content/server.svg)
 diff --git a/mail/components/jmapserver/modules/JmapServerAdmin.sys.mjs b/mail/components/jmapserver/modules/JmapServerAdmin.sys.mjs
 new file mode 100644
-index 00000000..d7117a2c
+index 00000000..a992a7d1
 --- /dev/null
 +++ b/mail/components/jmapserver/modules/JmapServerAdmin.sys.mjs
-@@ -0,0 +1,2595 @@
+@@ -0,0 +1,2599 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -32333,7 +32333,7 @@ index 00000000..d7117a2c
 +  logs: {
 +    type: "Log",
 +    limit: MAX_LOG_ROWS,
-+    sort: [{ property: "timestamp", isAscending: false }],
++    sort: [{ property: "id", isAscending: false }],
 +    columns: ["time", "level", "event", "details"],
 +    row: x => [
 +      dateCell(x.timestamp),
@@ -32657,7 +32657,11 @@ index 00000000..d7117a2c
 +   * @returns {Promise<{list: object[], total: ?number}>}
 +   */
 +  async #list(type, { limit = MAX_ROWS, sort, filter, properties }, signal) {
-+    const query = { limit, calculateTotal: true };
++    const query = { limit };
++    // For logs, Stalwart 1.3.2 returns the query ceiling as the total.
++    if (type != "Log") {
++      query.calculateTotal = true;
++    }
 +    if (sort) {
 +      query.sort = sort;
 +    }
@@ -37202,10 +37206,10 @@ index 00000000..a53745d9
 +}
 diff --git a/mail/components/jmapserver/test/unit/head.js b/mail/components/jmapserver/test/unit/head.js
 new file mode 100644
-index 00000000..f168ee80
+index 00000000..52a358fc
 --- /dev/null
 +++ b/mail/components/jmapserver/test/unit/head.js
-@@ -0,0 +1,556 @@
+@@ -0,0 +1,568 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -37657,6 +37661,18 @@ index 00000000..f168ee80
 +      };
 +    }
 +    if (verb == "query") {
++      const sort = {
++        Log: "id",
++        Task: "due",
++        ClusterNode: "nodeId",
++        QueuedMessage: "due",
++      }[type];
++      if (sort && args.sort?.some(s => s.property != sort)) {
++        return error("unsupportedSort", `Only sorting by '${sort}' is supported`);
++      }
++      if (type == "Log" && args.position) {
++        return error("invalidArguments", "Use an anchor for logs");
++      }
 +      let list = all;
 +      if (args.filter?.status) {
 +        list = list.filter(o => o.status?.["@type"] == args.filter.status);
@@ -41182,7 +41198,7 @@ index 00000000..a4c26d00
 +});
 diff --git a/mail/components/jmapserver/test/unit/test_jmapServerPages.js b/mail/components/jmapserver/test/unit/test_jmapServerPages.js
 new file mode 100644
-index 00000000..98097fbd
+index 00000000..fcfd7dc5
 --- /dev/null
 +++ b/mail/components/jmapserver/test/unit/test_jmapServerPages.js
 @@ -0,0 +1,1308 @@
@@ -42054,8 +42070,7 @@ index 00000000..98097fbd
 +  const none = await session.loadPage("logs");
 +  Assert.deepEqual(fake.calls("x:Log/query")[0], {
 +    limit: 200,
-+    calculateTotal: true,
-+    sort: [{ property: "timestamp", isAscending: false }],
++    sort: [{ property: "id", isAscending: false }],
 +    accountId: "u1",
 +  });
 +  Assert.deepEqual(none.rows, []);
@@ -42080,6 +42095,7 @@ index 00000000..98097fbd
 +  ];
 +  const logs = await session.loadPage("logs");
 +  Assert.ok(!logs.hint);
++  Assert.strictEqual(logs.total, null);
 +  Assert.deepEqual(logs.rows[0].cells, [
 +    { date: Date.parse("2026-12-23T13:50:13Z") },
 +    "info",
