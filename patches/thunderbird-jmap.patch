@@ -379,7 +379,7 @@ index 47775056..3f05a256 100644
 +  },
  };
 diff --git a/calendar/base/src/CalCachedCalendar.sys.mjs b/calendar/base/src/CalCachedCalendar.sys.mjs
-index a05b0ce1..e0d7b6a3 100644
+index a05b0ce1..c487e05f 100644
 --- a/calendar/base/src/CalCachedCalendar.sys.mjs
 +++ b/calendar/base/src/CalCachedCalendar.sys.mjs
 @@ -122,6 +122,10 @@ export function calCachedCalendar(uncachedCalendar) {
@@ -465,7 +465,7 @@ index a05b0ce1..e0d7b6a3 100644
      const self = this;
      const offlineStorage = this.mCachedCalendar.QueryInterface(Ci.calIOfflineStorage);
  
-@@ -526,63 +580,79 @@ calCachedCalendar.prototype = {
+@@ -526,63 +580,83 @@ calCachedCalendar.prototype = {
          }
        } else {
          // perform operation on the next offline item in the queue
@@ -494,7 +494,13 @@ index a05b0ce1..e0d7b6a3 100644
 -            self.mCachedCalendar.deleteItem(item);
 -          } else {
 -            offlineStorage.resetItemOfflineFlag(item);
--          }
++        const { id } = itemQueue.pop();
++        await self._withOfflineLock(id, async () => {
++          // It may have been changed again since the queue was read.
++          const item = await self.mCachedCalendar.getItem(id);
++          if (item && (await self.mCachedCalendar.getItemOfflineFlag(item)) == aPlaybackType) {
++            await playItem(item);
+           }
 -        } else if (
 -          aPlaybackType == Ci.calIChangeLog.OFFLINE_FLAG_CREATED_RECORD &&
 -          error.result == Ci.calIErrors.UID_CONFLICT
@@ -504,13 +510,7 @@ index a05b0ce1..e0d7b6a3 100644
 -          // response onto the server's copy once the next sync has fetched it.
 -          if (!self.mPendingUidConflicts.some(pending => pending.id == item.id)) {
 -            self.mPendingUidConflicts.push(item);
-+        const { id } = itemQueue.pop();
-+        await self._withOfflineLock(id, async () => {
-+          // It may have been changed again since the queue was read.
-+          const item = await self.mCachedCalendar.getItem(id);
-+          if (item && (await self.mCachedCalendar.getItemOfflineFlag(item)) == aPlaybackType) {
-+            await playItem(item);
-           }
+-          }
 -          offlineStorage.resetItemOfflineFlag(item);
 -        } else {
 -          // If the playback action could not be performed, then there
@@ -559,6 +559,10 @@ index a05b0ce1..e0d7b6a3 100644
 +        // The new change is still to be sent.
 +        return;
 +      }
++      if (await self.mUncachedCalendar.wrappedJSObject?.hasOtherEventNow?.(item)) {
++        // The answer belongs to the old row, including its offline flag.
++        return;
++      }
 +      if (!error) {
 +        if (aPlaybackType == Ci.calIChangeLog.OFFLINE_FLAG_DELETED_RECORD) {
 +          await self.mCachedCalendar.deleteItem(item).catch(console.error);
@@ -595,7 +599,28 @@ index a05b0ce1..e0d7b6a3 100644
      itemQueue = itemQueue.concat(
        await this.mCachedCalendar.getItemsAsArray(
          Ci.calICalendar.ITEM_FILTER_ALL_ITEMS | filter,
-@@ -860,9 +930,29 @@ calCachedCalendar.prototype = {
+@@ -631,6 +705,11 @@ calCachedCalendar.prototype = {
+           this.mPendingUidConflicts.push(offlineItem);
+           continue;
+         }
++        // The same UID and SEQUENCE can be used by a replacement. An
++        // answer to the old invitation must never go to the new one.
++        if (await this.mUncachedCalendar.wrappedJSObject?.hasOtherEventNow?.(offlineItem)) {
++          continue;
++        }
+         let attendee = cal.itip.getInvitedAttendee(serverItem, this);
+         if (!attendee || attendee.participationStatus == partStat) {
+           continue;
+@@ -752,7 +831,7 @@ calCachedCalendar.prototype = {
+     return new Promise((resolve, reject) => {
+       this.doAdoptItem(item, (calendar, status, opType, id, detail) => {
+         if (!Components.isSuccessCode(status)) {
+-          return reject(new Components.Exception(detail, status));
++          return reject(detail?.result == status ? detail : new Components.Exception(detail, status));
+         }
+         return resolve(detail);
+       });
+@@ -860,16 +939,36 @@ calCachedCalendar.prototype = {
     * @returns {calIItem}
     */
    async adoptOfflineItem(item) {
@@ -628,7 +653,15 @@ index a05b0ce1..e0d7b6a3 100644
    },
  
    async modifyItem(newItem, oldItem) {
-@@ -912,7 +1002,7 @@ calCachedCalendar.prototype = {
+     return new Promise((resolve, reject) => {
+       this.doModifyItem(newItem, oldItem, (calendar, status, opType, id, detail) => {
+         if (!Components.isSuccessCode(status)) {
+-          return reject(new Components.Exception(detail, status));
++          return reject(detail?.result == status ? detail : new Components.Exception(detail, status));
+         }
+         return resolve(detail);
+       });
+@@ -912,7 +1011,7 @@ calCachedCalendar.prototype = {
      // so this modifyItem() call returns first. This is a needed hack to keep the
      // cached calendar's "onModifyItem" event firing before the endBatch() call of
      // the uncached calendar.
@@ -637,7 +670,7 @@ index a05b0ce1..e0d7b6a3 100644
        // Returned Promise only available through wrappedJSObject.
        if (isUnavailableCode(status)) {
          // The item couldn't be modified at the (remote) location,
-@@ -925,8 +1015,12 @@ calCachedCalendar.prototype = {
+@@ -925,8 +1024,12 @@ calCachedCalendar.prototype = {
          );
          await this.modifyOfflineItem(newItem, oldItem).then(onSuccess, onError);
        } else if (Components.isSuccessCode(status)) {
@@ -652,7 +685,7 @@ index a05b0ce1..e0d7b6a3 100644
        } else {
          // This happens on error, forward the error through the listener
          listener(this, status, opType, id, detail);
-@@ -977,11 +1071,22 @@ calCachedCalendar.prototype = {
+@@ -977,11 +1080,22 @@ calCachedCalendar.prototype = {
     * @returns {calIItem}
     */
    async modifyOfflineItem(newItem, oldItem) {
@@ -680,7 +713,7 @@ index a05b0ce1..e0d7b6a3 100644
    },
  
    async deleteItem(item) {
-@@ -1006,6 +1111,13 @@ calCachedCalendar.prototype = {
+@@ -1006,6 +1120,13 @@ calCachedCalendar.prototype = {
            // Not an offline item, attempt to delete using provider
            await this.mUncachedCalendar.deleteItem(item);
  
@@ -694,7 +727,7 @@ index a05b0ce1..e0d7b6a3 100644
            // On success, delete the item from the cache
            await this.mCachedCalendar.deleteItem(item);
  
-@@ -1026,6 +1138,9 @@ calCachedCalendar.prototype = {
+@@ -1026,6 +1147,9 @@ calCachedCalendar.prototype = {
                  " is unavailable, deleting item offline"
              );
              await this.deleteOfflineItem(item);
@@ -704,7 +737,7 @@ index a05b0ce1..e0d7b6a3 100644
            }
          }
        }
-@@ -1034,7 +1149,12 @@ calCachedCalendar.prototype = {
+@@ -1034,7 +1158,12 @@ calCachedCalendar.prototype = {
  
    async deleteOfflineItem(item) {
      /* We do not delete the item from the cache, as we will need it when reconciling the cache content and the server content. */
@@ -718,24 +751,100 @@ index a05b0ce1..e0d7b6a3 100644
    },
  };
  (function () {
+diff --git a/calendar/base/src/CalItemBase.sys.mjs b/calendar/base/src/CalItemBase.sys.mjs
+index 4260b9bf..65642199 100644
+--- a/calendar/base/src/CalItemBase.sys.mjs
++++ b/calendar/base/src/CalItemBase.sys.mjs
+@@ -157,6 +157,10 @@ calItemBase.prototype = {
+     return this.getProperty("UID");
+   },
+   set id(uid) {
++    if (this.mJmapKey && uid != this.id) {
++      // A copy with a new UID starts its own history.
++      delete this.mJmapKey;
++    }
+     this.mHashId = null; // recompute hashId
+     this.setProperty("UID", uid);
+     if (this.mRecurrenceInfo) {
+@@ -331,6 +335,10 @@ calItemBase.prototype = {
+    */
+   cloneItemBaseInto(cloned, aNewParent) {
+     cloned.mImmutable = false;
++    // Private cache identity, never an iCalendar property.
++    if (this.mJmapKey) {
++      cloned.mJmapKey = this.mJmapKey;
++    }
+     cloned.mACLEntry = this.mACLEntry;
+     cloned.mIsProxy = this.mIsProxy;
+     cloned.mParentItem = aNewParent?.wrappedJSObject || aNewParent || this.mParentItem;
 diff --git a/calendar/base/src/CalTransactionManager.sys.mjs b/calendar/base/src/CalTransactionManager.sys.mjs
-index 04fc8c48..e30c350a 100644
+index 04fc8c48..0f7e36b2 100644
 --- a/calendar/base/src/CalTransactionManager.sys.mjs
 +++ b/calendar/base/src/CalTransactionManager.sys.mjs
-@@ -391,9 +391,12 @@ export class CalModifyTransaction extends CalBaseTransaction {
+@@ -338,6 +338,9 @@ class CalBaseTransaction extends CalTransaction {
+  */
+ export class CalAddTransaction extends CalBaseTransaction {
+   async doTransaction() {
++    // Undo can already see the transaction while the add is waiting.
++    const provider = this.calendar.wrappedJSObject?.mUncachedCalendar?.wrappedJSObject;
++    this.item = provider?.prepareAddition?.(this.item) ?? this.item;
+     const item = await this.calendar.addItem(this.item);
+     this._dispatch(Ci.calIOperationListener.ADD, item, this.oldItem);
+     this.item = item;
+@@ -371,11 +374,7 @@ export class CalModifyTransaction extends CalBaseTransaction {
+       this._dispatch(Ci.calIOperationListener.MODIFY, item, this.oldItem);
+     } else {
+       this.oldCalendar = this.oldItem.calendar;
+-      item = await this.calendar.addItem(this.item);
+-
+-      // A remote calendar can delete the source and then lose the response.
+-      // Keep the destination if deletion rejects; it may be the only copy.
+-      await this.oldItem.calendar.deleteItem(this.oldItem);
++      item = await this.#move(this.calendar, this.item, this.oldItem);
+ 
+       // Scheduling messages are invitations, updates, or cancellations.
+       // Send client scheduling messages only after both move operations succeed.
+@@ -391,12 +390,26 @@ export class CalModifyTransaction extends CalBaseTransaction {
        await this.calendar.modifyItem(cal.itip.prepareSequence(this.oldItem, this.item), this.item);
        this._dispatch(Ci.calIOperationListener.MODIFY, this.oldItem, this.oldItem);
      } else {
+-      await this.calendar.deleteItem(this.item);
 +      // In the order of doTransaction: if the calendar the item came from
 +      // does not take it back, it stays where it is, instead of being gone
 +      // from both. Messages only after both steps were done.
-+      await this.oldCalendar.addItem(this.oldItem);
-       await this.calendar.deleteItem(this.item);
++      await this.#move(this.oldCalendar, this.oldItem, this.item);
        this._dispatch(Ci.calIOperationListener.DELETE, this.item, this.item);
 -      await this.oldCalendar.addItem(this.oldItem);
        this._dispatch(Ci.calIOperationListener.ADD, this.oldItem, this.item);
      }
    }
++
++  async #move(destination, item, original) {
++    const provider = destination.wrappedJSObject?.mUncachedCalendar?.wrappedJSObject;
++    const moved = await provider?.moveFrom?.(item, original);
++    if (moved) {
++      return moved;
++    }
++    const added = await destination.addItem(item);
++    // Deletion could succeed and lose its reply. Keep the destination.
++    await original.calendar.deleteItem(original);
++    return added;
++  }
+ }
+ 
+ /**
+@@ -409,7 +422,10 @@ export class CalDeleteTransaction extends CalBaseTransaction {
+   }
+ 
+   async undoTransaction() {
+-    await this.calendar.addItem(this.item);
++    const restored = await this.calendar.addItem(this.item);
++    if (restored?.wrappedJSObject?.mJmapKey) {
++      this.item = restored;
++    }
+     this._dispatch(Ci.calIOperationListener.ADD, this.item, this.item);
+   }
+ }
 diff --git a/calendar/locales/en-US/calendar/calendar-creation.ftl b/calendar/locales/en-US/calendar/calendar-creation.ftl
 index 967dd34e..de8d53fb 100644
 --- a/calendar/locales/en-US/calendar/calendar-creation.ftl
@@ -750,7 +859,7 @@ index 967dd34e..de8d53fb 100644
 +calendar-creation-jmap-account-none =
 +    .label = None (enter a location)
 diff --git a/calendar/locales/en-US/calendar/calendar.ftl b/calendar/locales/en-US/calendar/calendar.ftl
-index 8dd64538..452a457f 100644
+index 8dd64538..a3a63375 100644
 --- a/calendar/locales/en-US/calendar/calendar.ftl
 +++ b/calendar/locales/en-US/calendar/calendar.ftl
 @@ -116,6 +116,23 @@ paste-and-notify-label = Paste and send now
@@ -777,7 +886,7 @@ index 8dd64538..452a457f 100644
  # LOCALIZATION NOTE (import-items-failed):
  #    $count will be replaced with number of failed items
  #    $error will be replaced with last error code / error string
-@@ -1354,3 +1371,31 @@ calendar-window-title-base = { -brand-full-name }
+@@ -1354,3 +1371,36 @@ calendar-window-title-base = { -brand-full-name }
  #   $calendarName (String) - Calendar name as given by the user.
  #   $location (String) - The calendar server location.
  calendar-auth-enter-user-password-for-calendar = “{ $calendarName }” ({ $location }) is requesting your username and password.
@@ -809,12 +918,17 @@ index 8dd64538..452a457f 100644
 +#   $title (String) - The title of the event.
 +#   $zone (String) - The name of the time zone, for example "Customized Time Zone".
 +jmap-calendar-unknown-timezone = “{ $title }” repeats in the time zone “{ $zone }”, which this calendar can’t store. Nothing was sent to the server. Choose another time zone for the event and try again.
++
++# $title is the title of an event.
++jmap-calendar-uncertain-guests = It’s unclear whether guests were told about “{ $title }”. No further messages will be sent to them.
++jmap-calendar-refused = The server refused your change to “{ $title }”. Edit it to try again.
++jmap-calendar-sync-before-move = Sync “{ $title }” before moving it to another calendar.
 diff --git a/calendar/providers/jmap/CalJmapCalendar.sys.mjs b/calendar/providers/jmap/CalJmapCalendar.sys.mjs
 new file mode 100644
-index 00000000..5e5552be
+index 00000000..549119fb
 --- /dev/null
 +++ b/calendar/providers/jmap/CalJmapCalendar.sys.mjs
-@@ -0,0 +1,3105 @@
+@@ -0,0 +1,2100 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -831,6 +945,7 @@ index 00000000..5e5552be
 + * Calendar URI: jmap://<serverKey>/<calendarId>
 + */
 +
++import { JmapEventRecords, sameJson } from "resource:///modules/JmapEventRecords.sys.mjs";
 +import { cal } from "resource:///modules/calendar/calUtils.sys.mjs";
 +import { setTimeout, clearTimeout } from "resource://gre/modules/Timer.sys.mjs";
 +import {
@@ -860,11 +975,7 @@ index 00000000..5e5552be
 +  isOutcomeUnknown: "resource:///modules/jmap/JmapErrors.sys.mjs",
 +  isTemporaryType: "resource:///modules/jmap/JmapErrors.sys.mjs",
 +});
-+ChromeUtils.defineLazyGetter(
-+  lazy,
-+  "l10n",
-+  () => new Localization(["calendar/calendar.ftl"], true)
-+);
++ChromeUtils.defineLazyGetter(lazy, "l10n", () => new Localization(["calendar/calendar.ftl"], true));
 +ChromeUtils.defineLazyGetter(lazy, "log", () =>
 +  console.createInstance({
 +    prefix: "calendar.jmap",
@@ -881,51 +992,9 @@ index 00000000..5e5552be
 +});
 +
 +const STATE_METADATA_KEY = "jmap-calendarevent-state";
-+// The events this calendar has: <JMAP id> -> <UID>.
-+const ID_METADATA_PREFIX = "jmap-id:";
-+// Ids that were events of this calendar and are gone: <JMAP id> -> <UID>.
-+// See #eventIdOf.
-+const GONE_METADATA_PREFIX = "jmap-gone:";
-+// The event as the server had it when our copy was made.
-+const BASE_METADATA_PREFIX = "jmap-base:";
-+// Set for an event without a base that was changed here, when a sync went past
-+// a version of the server. The state can't tell any more that it is newer.
-+const MISSED_METADATA_PREFIX = "jmap-missed:";
-+// Set when all events have a base. Older versions did not store it.
 +const VERSION_METADATA_KEY = "jmap-cache-version";
 +const CACHE_VERSION = "2";
-+// Events we sent without getting an answer, so the server may have them:
-+// {<uid>: {js, deleted}}. They have no JMAP id here.
-+export const UNSURE_METADATA_KEY = "jmap-unsure";
-+// Changes the server refused for good: {<uid>: <version of the item>}. They
-+// stay here, but are only sent again after another edit.
-+const REFUSED_METADATA_KEY = "jmap-refused";
-+// Set for a new event the server must not write to the guests about, like one
-+// from a file. The item itself carries the mark only on its way here, so it is
-+// never stored, sent or exported.
-+//
-+// The mark is for one event, not for whatever has its UID: <uid> -> the JMAP
-+// id of that event, or UNNOTIFIED_NEW while it has none. An older version
-+// wrote "1", which is taken for the event the calendar has under the UID when
-+// it is first read (see #pruneUnnotified).
-+const UNNOTIFIED_METADATA_PREFIX = "jmap-unnotified:";
 +const UNNOTIFIED_PROPERTY = "X-MOZ-JMAP-UNNOTIFIED";
-+const UNNOTIFIED_NEW = "new";
-+const UNNOTIFIED_OLDER = "1";
-+
-+// A change whose answer never came, so the server may have it or not:
-+// <JMAP id> -> the patch that was sent, or MAYBE_GONE for a deletion.
-+const MAYBE_METADATA_PREFIX = "jmap-maybe:";
-+const MAYBE_GONE = "gone";
-+// For an event of another calendar that Undo may have put back into this
-+// one: { back: <UID> }, as nothing else may know the id by then.
-+const MAYBE_BACK = "back";
-+// An item that was an event of this calendar before, as it was when it was
-+// stored to be added again later: <UID> -> the event. See #noteAddedAgain.
-+const ADDED_METADATA_PREFIX = "jmap-added:";
-+// The UID under which a change is kept as an event of its own, from before it
-+// is sent until that is known to have arrived: <UID of the event> -> <UID>.
-+const COPY_METADATA_PREFIX = "jmap-copy:";
 +
 +/** How often to send a change again when the server's data changed meanwhile. */
 +const MAX_SET_ATTEMPTS = 5;
@@ -1052,6 +1121,7 @@ index 00000000..5e5552be
 + * shown stays.
 + */
 +class NotThisEventError extends Error {
++  result = Cr.NS_ERROR_FAILURE;
 +  name = "NotThisEventError";
 +}
 +
@@ -1121,51 +1191,6 @@ index 00000000..5e5552be
 +  return own;
 +}
 +
-+/**
-+ * @param {any} a
-+ * @param {any} b
-+ * @returns {boolean} Whether two JSON values are the same, in whatever order
-+ *   their properties are.
-+ */
-+function sameJson(a, b) {
-+  if (a === b) {
-+    return true;
-+  }
-+  if (!a || !b || typeof a != "object" || typeof b != "object") {
-+    return false;
-+  }
-+  if (Array.isArray(a) != Array.isArray(b)) {
-+    return false;
-+  }
-+  const keys = Object.keys(a);
-+  return (
-+    keys.length == Object.keys(b).length && keys.every(key => key in b && sameJson(a[key], b[key]))
-+  );
-+}
-+
-+/**
-+ * The notes of a calendar without a cache. The calendar manager always gives
-+ * this calendar a cache ("cache.always"), whose metadata they are then.
-+ */
-+class MemoryNotes extends Map {
-+  getMetaData(key) {
-+    return this.get(key) ?? null;
-+  }
-+  setMetaData(key, value) {
-+    this.set(key, value);
-+  }
-+  deleteMetaData(key) {
-+    this.delete(key);
-+  }
-+  getAllMetaDataIds() {
-+    return [...this.keys()];
-+  }
-+  getAllMetaDataValues() {
-+    return [...this.values()];
-+  }
-+}
-+
-+
 +export class CalJmapCalendar extends cal.provider.BaseClass {
 +  QueryInterface = ChromeUtils.generateQI([
 +    "calICalendar",
@@ -1182,21 +1207,11 @@ index 00000000..5e5552be
 +  #refreshTimer = null;
 +  #removePushListener = null;
 +  #managerObserver = null;
-+  #unnotifiedPruned = false;
-+  // The events that were added without notifying in this session.
-+  #unnotifiedNow = new Set();
-+  // How often the changes of the server were read. See #create.
++  #records = new JmapEventRecords();
 +  #syncsDone = 0;
-+  // What Undo and Redo steps need, which end with the session. See #eventIdOf.
-+  // Ids that went in this session, <JMAP id> -> <uid>. The cache has them too.
-+  #goneNow = new Map();
-+  // What Undo of a deletion created again, <gone JMAP id> -> <JMAP id>.
-+  #again = new Map();
-+  // What items that were added without an id were sent as, <uid> -> <JMAP
-+  // ids>.
-+  #sent = new Map();
-+  #gonePruned = false;
-+  #memoryNotes = new MemoryNotes();
++  // Only a guard against re-entrant push during /set. The request itself
++  // is already durable, so a new provider can recover without this set.
++  #writing = new Map();
 +
 +  constructor() {
 +    super();
@@ -1237,9 +1252,7 @@ index 00000000..5e5552be
 +  }
 +
 +  get calendarId() {
-+    return (
-+      this.getProperty("jmap.calendarId") || parseJmapCalendarUri(this.uri?.spec)?.calendarId
-+    );
++    return this.getProperty("jmap.calendarId") || parseJmapCalendarUri(this.uri?.spec)?.calendarId;
 +  }
 +
 +  getProperty(name) {
@@ -1314,6 +1327,7 @@ index 00000000..5e5552be
 +
 +  set offlineStorage(storage) {
 +    this.#offlineStorage = storage;
++    this.#records = new JmapEventRecords(storage);
 +    this.#state = storage?.getMetaData(STATE_METADATA_KEY) || "";
 +  }
 +
@@ -1397,9 +1411,8 @@ index 00000000..5e5552be
 +
 +    const events = await this.#typeClient();
 +    const calendarId = this.calendarId;
-+    await this.#pruneUnnotified();
-+    await this.#pruneGone();
-+    await this.#deleteUnsureEvents(events);
++    await this.#records.prune();
++    await this.#recover(events);
 +
 +    // The events that changed since the last sync. Null if nobody can tell.
 +    let changedIds = null;
@@ -1425,17 +1438,12 @@ index 00000000..5e5552be
 +      const changes = await events.changesSince(this.#state);
 +      if (changes) {
 +        const changed = [...changes.created, ...changes.updated];
-+        const fetched = changed.length
-+          ? await events.get(changed)
-+          : { list: [], notFound: [] };
++        const fetched = changed.length ? await events.get(changed) : { list: [], notFound: [] };
 +        this.startBatch();
 +        try {
 +          // Remove first: an event may have been deleted and created again
 +          // with the same UID.
-+          for (const id of [
-+            ...(changes.destroyed ?? []),
-+            ...(fetched.notFound ?? []),
-+          ]) {
++          for (const id of [...(changes.destroyed ?? []), ...(fetched.notFound ?? [])]) {
 +            await this.#removeByJmapId(id);
 +          }
 +          for (const js of fetched.list) {
@@ -1486,10 +1494,9 @@ index 00000000..5e5552be
 +        if (!(await this.#hasUnsentChange(item))) {
 +          await this.backingCalendar.deleteItem(item);
 +        }
-+        const jmapId = item.getProperty(JMAP_ID_PROPERTY);
-+        // A copy made by an older version has the id of its original.
-+        if (jmapId && this.#uidOf(jmapId) == item.id) {
-+          this.#setGone(jmapId);
++        const record = this.#records.cached(item);
++        if (record?.live) {
++          this.#records.absent(record);
 +        }
 +      }
 +    } finally {
@@ -1528,9 +1535,7 @@ index 00000000..5e5552be
 +  async #hasUnsentChange(item) {
 +    return !!(
 +      this.#offlineStorage &&
-+      (await this.#offlineStorage
-+        .QueryInterface(Ci.calIOfflineStorage)
-+        .getItemOfflineFlag(item))
++      (await this.#offlineStorage.QueryInterface(Ci.calIOfflineStorage).getItemOfflineFlag(item))
 +    );
 +  }
 +
@@ -1551,149 +1556,61 @@ index 00000000..5e5552be
 +      return;
 +    }
 +    const old = await this.backingCalendar.getItem(item.id);
-+    const formerId = old?.getProperty(JMAP_ID_PROPERTY);
-+    if (formerId && formerId != js.id && this.#uidOf(formerId) == item.id) {
-+      // The UID is another event now. What still has the id of the one
-+      // before, an unsent change or an Undo step, does not mean this one.
-+      this.#setGone(formerId);
++
++    const previous = old && this.#records.cached(old);
++    if (["create", "update", "attach"].includes(this.#writing.get(js.uid))) {
++      // A push raced our write. The writer will invalidate the sync state.
++      return;
++    }
++    let record = this.#records.byId(js.id);
++    if (record?.uid != js.uid) {
++      record = null;
++    }
++    if (previous && previous != record && previous.live) {
++      this.#records.absent(previous);
 +    }
 +    if (old && (await this.#hasUnsentChange(old))) {
-+      if (!(await this.#giveUpRefused(js, item, old, isChanged))) {
-+        // Remember which event it is, as the change may be to a local copy
-+        // that the server had already received.
-+        this.#setLive(js.id, item.id);
-+        if (isChanged !== false && !this.#getBase(js.id)) {
-+          this.#offlineStorage.setMetaData(MISSED_METADATA_PREFIX + js.id, "1");
++      if (!previous || !(await this.#giveUpRefused(js, item, old, isChanged, previous))) {
++        if (previous && !previous.base && isChanged !== false) {
++          previous.missed = true;
++          this.#records.save(previous);
 +        }
 +        return;
 +      }
 +    }
++    record ??= this.#records.make(js.uid);
++    item.wrappedJSObject.mJmapKey = record.key;
 +    if (old) {
-+      keepReminderState(item, old);
-+      keepReplyState(item, old);
++      if (previous == record) {
++        keepReminderState(item, old);
++        keepReplyState(item, old);
++      }
 +      await this.backingCalendar.modifyItem(item, old);
 +    } else {
 +      await this.backingCalendar.adoptItem(item);
 +    }
-+    this.#setLive(js.id, item.id);
-+    this.#setBase(js.id, js);
++    this.#records.live(record, js);
 +  }
 +
-+  /** The notes about ids: the cache's metadata, see MemoryNotes. */
-+  get #notes() {
-+    return this.#offlineStorage ?? this.#memoryNotes;
-+  }
-+
-+  /**
-+   * @param {string} jmapId - An event of this calendar, as the server says or
-+   *   as it was created.
-+   * @param {string} uid
-+   */
-+  #setLive(jmapId, uid) {
-+    this.#notes.setMetaData(ID_METADATA_PREFIX + jmapId, uid);
-+    // Moved back into this calendar by someone.
-+    this.#goneNow.delete(jmapId);
-+    this.#notes.deleteMetaData(GONE_METADATA_PREFIX + jmapId);
-+  }
-+
-+  /**
-+   * An id is no longer an event of this calendar: deleted here or elsewhere,
-+   * moved out, or another event has its UID now. Whatever still has the id,
-+   * an unsent change or an Undo step, means no event from now on (see
-+   * #eventIdOf), and never another one of that UID.
-+   *
-+   * @param {string} jmapId - An id this calendar knows.
-+   */
-+  #setGone(jmapId) {
-+    const uid = this.#uidOf(jmapId);
-+    if (uid) {
-+      this.#goneNow.set(jmapId, uid);
-+      this.#notes.setMetaData(GONE_METADATA_PREFIX + jmapId, uid);
-+    }
-+    this.#notes.deleteMetaData(ID_METADATA_PREFIX + jmapId);
-+    this.#notes.deleteMetaData(MAYBE_METADATA_PREFIX + jmapId);
-+    this.#offlineStorage?.deleteMetaData(BASE_METADATA_PREFIX + jmapId);
-+    this.#offlineStorage?.deleteMetaData(MISSED_METADATA_PREFIX + jmapId);
-+  }
-+
-+  /**
-+   * @param {string} jmapId
-+   * @returns {?string} The UID of the event that had this id in this calendar
-+   *   and is gone.
-+   */
-+  #goneUidOf(jmapId) {
-+    return (
-+      this.#goneNow.get(jmapId) ?? this.#notes.getMetaData(GONE_METADATA_PREFIX + jmapId) ?? null
-+    );
-+  }
-+
-+  /**
-+   * After a restart no Undo step is left. Only an item with a change that was
-+   * not sent can still have an id that is gone, so the rest is forgotten.
-+   */
-+  async #pruneGone() {
-+    if (this.#gonePruned || !this.#offlineStorage) {
++  async #removeByJmapId(id) {
++    const record = this.#records.byId(id);
++    if (!record || (record.live && record.live != id)) {
 +      return;
 +    }
-+    this.#gonePruned = true;
-+    const keys = this.#offlineStorage
-+      .getAllMetaDataIds()
-+      .filter(key => key.startsWith(GONE_METADATA_PREFIX));
-+    if (!keys.length) {
-+      return;
++    const item = await this.backingCalendar.getItem(record.uid);
++    if (item && this.#records.cached(item) == record && !(await this.#hasUnsentChange(item))) {
++      await this.backingCalendar.deleteItem(item);
 +    }
-+    // Also an item without one: it is still shown, and only the note says
-+    // which item to take away when the server reports that the id is gone.
-+    const carried = new Set();
-+    for (const filter of [
-+      0,
-+      Ci.calICalendar.ITEM_FILTER_OFFLINE_CREATED,
-+      Ci.calICalendar.ITEM_FILTER_OFFLINE_MODIFIED,
-+      Ci.calICalendar.ITEM_FILTER_OFFLINE_DELETED,
-+    ]) {
-+      const unsent = await this.#offlineStorage.getItemsAsArray(
-+        Ci.calICalendar.ITEM_FILTER_ALL_ITEMS | filter,
-+        0,
-+        null,
-+        null
-+      );
-+      for (const item of unsent) {
-+        carried.add(item.getProperty(JMAP_ID_PROPERTY));
-+      }
-+    }
-+    for (const key of keys) {
-+      const jmapId = key.slice(GONE_METADATA_PREFIX.length);
-+      // Those of this session stay: its Undo steps can have them.
-+      if (!carried.has(jmapId) && !this.#goneNow.has(jmapId)) {
-+        this.#offlineStorage.deleteMetaData(key);
-+      }
-+    }
++    this.#records.absent(record);
 +  }
 +
-+  #setBase(jmapId, js) {
-+    this.#offlineStorage?.setMetaData(BASE_METADATA_PREFIX + jmapId, JSON.stringify(js));
-+    this.#offlineStorage?.deleteMetaData(MISSED_METADATA_PREFIX + jmapId);
-+  }
-+
-+  /**
-+   * A change the server refused for good stays here until the user edits the
-+   * event again. Not when the server's event changes: nobody would see that.
-+   *
-+   * @param {object} js - The server's event.
-+   * @param {calIItemBase} item - The same as an item.
-+   * @param {calIItemBase} old - Our event, with a change that was not sent.
-+   * @param {?boolean} isChanged
-+   * @returns {Promise<boolean>} True if the server's event is to be stored.
-+   */
-+  async #giveUpRefused(js, item, old, isChanged) {
-+    const refused = this.#getRefused();
-+    if (!(old.id in refused)) {
++  async #giveUpRefused(js, item, old, isChanged, record) {
++    if (record.refused == null) {
 +      return false;
 +    }
-+    if (refused[old.id] !== this.#versionOf(old)) {
-+      // Edited again since. That edit was never refused, so it stays.
-+      delete refused[old.id];
-+      this.#offlineStorage.setMetaData(REFUSED_METADATA_KEY, JSON.stringify(refused));
++    if (record.refused !== this.#versionOf(record, old)) {
++      delete record.refused;
++      this.#records.save(record);
 +      return false;
 +    }
 +    const offline = this.#offlineStorage.QueryInterface(Ci.calIOfflineStorage);
@@ -1702,7 +1619,7 @@ index 00000000..5e5552be
 +      return false;
 +    }
 +    // Compare what is shown: the server adds properties of its own.
-+    const base = this.#getBase(js.id);
++    const base = record.base;
 +    let isNewer = isChanged === true;
 +    if (base) {
 +      try {
@@ -1716,8 +1633,8 @@ index 00000000..5e5552be
 +      return false;
 +    }
 +    await offline.resetItemOfflineFlag(old);
-+    delete refused[old.id];
-+    this.#offlineStorage.setMetaData(REFUSED_METADATA_KEY, JSON.stringify(refused));
++    delete record.refused;
++    this.#records.save(record);
 +    this.notifyError(
 +      Cr.NS_ERROR_FAILURE,
 +      lazy.l10n.formatValueSync("jmap-calendar-change-replaced", { title: old.title ?? "" })
@@ -1725,19 +1642,39 @@ index 00000000..5e5552be
 +    return true;
 +  }
 +
-+  /**
-+   * @param {string} jmapId
-+   * @returns {?object} The server's event our copy was made from. Null for
-+   *   events stored by older versions.
-+   */
-+  #getBase(jmapId) {
-+    try {
-+      return JSON.parse(
-+        this.#offlineStorage?.getMetaData(BASE_METADATA_PREFIX + jmapId) || "null"
-+      );
-+    } catch (e) {
-+      return null;
++  // Resolve user actions by local key, even when Undo still has an older
++  // server id. A UID may locate a cache row, never authorize its use.
++  #same(record, item) {
++    return !!record && record.key == item.wrappedJSObject.mJmapKey && record.uid == item.id;
++  }
++
++  #bind(record, item) {
++    item.wrappedJSObject.mJmapKey = record.key;
++    if (record.live && item.getProperty(JMAP_ID_PROPERTY) != record.live) {
++      item = item.isMutable ? item : item.clone();
++      item.setProperty(JMAP_ID_PROPERTY, record.live);
 +    }
++    return item;
++  }
++
++  async #checked(item, old = null) {
++    const stored = await this.backingCalendar.getItem(item.id);
++    const record = stored && this.#records.cached(stored);
++    const original = old ?? item;
++    // Reading an old cache row for the first time also binds its clones
++    // whose exact id is still known. Never adopt a replacement by UID.
++    const id = original.getProperty(JMAP_ID_PROPERTY);
++    if (!original.wrappedJSObject.mJmapKey && record?.ids.includes(id)) {
++      original.wrappedJSObject.mJmapKey = record.key;
++    }
++    if (
++      !this.#same(record, original) ||
++      (item.wrappedJSObject.mJmapKey && !this.#same(record, item))
++    ) {
++      throw notThisEvent(item);
++    }
++    item.wrappedJSObject.mJmapKey = record.key;
++    return { stored, record };
 +  }
 +
 +  /**
@@ -1750,7 +1687,13 @@ index 00000000..5e5552be
 +   */
 +  async onOfflineModify(newItem, oldItem) {
 +    try {
-+      return await this.#beforeOfflineModify(newItem, oldItem);
++      const result = await this.#beforeOfflineModify(newItem, oldItem);
++      const parent = newItem.parentItem ?? newItem;
++      const record = this.#records.get(parent.wrappedJSObject.mJmapKey);
++      record.revision = (record.revision ?? 0) + 1;
++      delete record.refused;
++      this.#records.save(record);
++      return result;
 +    } catch (error) {
 +      this.#tellIfNotThisEvent(error);
 +      throw error;
@@ -1768,15 +1711,9 @@ index 00000000..5e5552be
 +      isPlainAgain = dropUnchangedException(parent, newItem.recurrenceId);
 +    }
 +    const oldParent = oldItem ? (oldItem.parentItem ?? oldItem) : null;
-+    const carriedId =
-+      parent.getProperty(JMAP_ID_PROPERTY) ?? oldParent?.getProperty(JMAP_ID_PROPERTY);
-+    const stored = await this.#offlineStorage?.getItem(parent.id);
-+    if (!stored || !(await this.#isStored(stored, carriedId))) {
-+      // An Undo step of an event that is gone or is another one now. Stored,
-+      // it would be sent later as a change of whatever has its UID then.
-+      throw notThisEvent(parent);
-+    }
-+    const jmapId = stored.getProperty(JMAP_ID_PROPERTY);
++
++    const { stored, record } = await this.#checked(parent, oldParent);
++    const jmapId = record.live;
 +    const flag = await this.#offlineStorage
 +      .QueryInterface(Ci.calIOfflineStorage)
 +      .getItemOfflineFlag(stored);
@@ -1784,10 +1721,10 @@ index 00000000..5e5552be
 +    // compared with: what is stored is all there is of it.
 +    const isNew = !jmapId || flag == Ci.calIChangeLog.OFFLINE_FLAG_CREATED_RECORD;
 +    const hasUnsentChange = !!flag;
-+    if (!isNew && !this.#getBase(jmapId) && !hasUnsentChange) {
++    if (!isNew && !record.base && !hasUnsentChange) {
 +      // Keep what the event was like before, for events stored by older
 +      // versions.
-+      this.#setBase(jmapId, { ...toJSCalendar(stored), id: jmapId });
++      this.#records.live(record, { ...toJSCalendar(stored), id: jmapId });
 +    }
 +    if (oldParent && Object.keys(toJSCalendarPatch(oldParent, stored)).length) {
 +      // Made with an older version of the event: an Undo step, or a window
@@ -1800,7 +1737,7 @@ index 00000000..5e5552be
 +        now = toJSCalendar(stored);
 +        delete now.id;
 +      } else {
-+        const base = this.#getBase(jmapId);
++        const base = record.base;
 +        if (!base) {
 +          throw notThisEvent(parent, "jmap-calendar-changed-since");
 +        }
@@ -1811,7 +1748,10 @@ index 00000000..5e5552be
 +            )
 +          : base;
 +      }
-+      const shown = this.#asShown(applyPatch(now, toJSCalendarPatch(parent, oldParent, now)), stored);
++      const shown = this.#asShown(
++        applyPatch(now, toJSCalendarPatch(parent, oldParent, now)),
++        stored
++      );
 +      if (isNew) {
 +        // It keeps the id it has, of an event that is gone, or none.
 +        if (jmapId) {
@@ -1820,7 +1760,7 @@ index 00000000..5e5552be
 +          shown.deleteProperty(JMAP_ID_PROPERTY);
 +        }
 +      }
-+      return shown;
++      return this.#bind(record, shown);
 +    }
 +    if (jmapId && parent.getProperty(JMAP_ID_PROPERTY) != jmapId) {
 +      // An item from before the server gave the event its id.
@@ -1831,470 +1771,170 @@ index 00000000..5e5552be
 +    return isPlainAgain ? parent : null;
 +  }
 +
-+  /**
-+   * @param {object} js - An event as the server has it, or will have it.
-+   * @param {calIItemBase} stored - The item it replaces in the cache.
-+   * @returns {calIItemBase} The item to show for it.
-+   */
 +  #asShown(js, stored) {
 +    const item = fromJSCalendar(js, this.superCalendar);
++    item.wrappedJSObject.mJmapKey = stored.wrappedJSObject.mJmapKey;
 +    keepReminderState(item, stored);
 +    keepReplyState(item, stored);
 +    return item;
 +  }
 +
-+  /**
-+   * Called by calCachedCalendar before it deletes an event offline. One that
-+   * was not sent is simply dropped, but the server may have it all the same.
-+   *
-+   * @param {calIItemBase} item
-+   * @throws {NotThisEventError} If the item is not the event that is shown.
-+   */
 +  async onOfflineDelete(item) {
 +    const parent = item.parentItem ?? item;
-+    const stored = await this.#offlineStorage?.getItem(parent.id);
-+    if (stored && !(await this.#isStored(stored, parent.getProperty(JMAP_ID_PROPERTY)))) {
-+      // The cache deletes by UID, and that is another event now.
-+      const error = notThisEvent(parent);
++    if (!(await this.backingCalendar.getItem(parent.id))) {
++      return;
++    }
++    try {
++      const { record, stored } = await this.#checked(parent);
++      // Deleting a local creation removes the cache row completely. Its
++      // request may nevertheless have arrived.
++      if (
++        (await this.#offlineStorage.getItemOfflineFlag(stored)) ==
++          Ci.calIChangeLog.OFFLINE_FLAG_CREATED_RECORD &&
++        (record.pending || record.live)
++      ) {
++        record.cancel = true;
++      }
++      // Keep the version shown at reattachment until we learn whether
++      // it arrived. Undo can still reverse this cancellation.
++      if (!record.pending) {
++        delete record.added;
++      }
++      this.#records.save(record);
++    } catch (error) {
++      this.#tellIfNotThisEvent(error);
++      throw error;
++    }
++  }
++
++  // Called before the transaction hands a clone to the cache.
++  prepareAddition(item) {
++    item = asOwnEvent(item);
++    throwIfNotEvent(item);
++    if (!item.id) {
++      item = item.isMutable ? item : item.clone();
++      item.id = cal.getUUID();
++    }
++    const key = item.wrappedJSObject.mJmapKey;
++    let record = this.#records.get(key);
++    const id = item.getProperty(JMAP_ID_PROPERTY);
++    if (!this.#same(record, item)) {
++      record = this.#records.make(item.id);
++      if (id) {
++        item = item.isMutable ? item : item.clone();
++        item.deleteProperty(JMAP_ID_PROPERTY);
++      }
++    }
++    if (item.hasProperty(UNNOTIFIED_PROPERTY)) {
++      item = item.isMutable ? item : item.clone();
++      item.deleteProperty(UNNOTIFIED_PROPERTY);
++      record.notice = "silent";
++    }
++    this.#records.save(record);
++    return this.#bind(record, item);
++  }
++
++  // Moving in one account is one conditional change of membership.
++  // A queued destination must never cause a destroy at the source.
++  async moveFrom(item, original) {
++    const source = original.calendar.wrappedJSObject?.mUncachedCalendar?.wrappedJSObject;
++    if (!(source instanceof CalJmapCalendar) || source.serverKey != this.serverKey) {
++      return null;
++    }
++    if (this.readOnly || source.readOnly) {
++      throw new Components.Exception("Calendar is read-only", Ci.calIErrors.CAL_IS_READONLY);
++    }
++    const sourceAccount = source.getProperty("jmap.account");
++    const targetAccount = this.getProperty("jmap.account");
++    if (
++      sourceAccount &&
++      targetAccount &&
++      !lazy.JmapAccountRegistry.isAccount(sourceAccount, targetAccount)
++    ) {
++      throw notThisEvent(original);
++    }
++    const { record: from, stored } = await source.#checked(original);
++    if (
++      item.id != from.uid ||
++      !from.live ||
++      from.pending ||
++      (await source.#hasUnsentChange(stored))
++    ) {
++      const error = notThisEvent(original, "jmap-calendar-sync-before-move");
 +      this.#tell(error.message);
 +      throw error;
 +    }
-+    const unsure = this.#getUnsure()[parent.id];
-+    if (unsure) {
-+      this.#setUnsure(parent.id, { ...unsure, deleted: true });
++    if (await this.backingCalendar.getItem(item.id)) {
++      throw new Components.Exception("Calendar already has the event", Ci.calIErrors.DUPLICATE_ID);
 +    }
-+    if (this.#notes.getMetaData(UNNOTIFIED_METADATA_PREFIX + parent.id)) {
-+      // Undo can add it again in this session, and that tells nobody either.
-+      // The event may be from an earlier session, when it was never sent.
-+      this.#unnotifiedNow.add(parent.id);
++    const record =
++      this.#records.get(from.key) ?? this.#records.make(from.uid, from.notice, from.key);
++    record.ids = [...from.ids];
++    record.notice = from.notice;
++    record.moving = source.calendarId;
++    record.added = from.base ?? toJSCalendar(stored);
++    this.#records.save(record);
++    const moved = await this.superCalendar.addItem(this.#bind(record, item.clone()));
++    // The destination owns any pending request now. Only remove the
++    // source cache row, provided it hasn't been replaced during /set.
++    if (!(await source.hasOtherEventNow(original))) {
++      await source.backingCalendar.deleteItem(original);
 +    }
-+    this.#notes.deleteMetaData(ADDED_METADATA_PREFIX + parent.id);
++    source.#records.absent(from);
++    source.resetLog();
++    return moved;
 +  }
 +
-+  /**
-+   * Called by calCachedCalendar before it stores a new item offline. Its cache
-+   * would replace an event that has the same UID.
-+   *
-+   * @param {calIItemBase} item
-+   * @returns {Promise<?{item: calIItemBase, isModified: ?boolean, isNew:
-+   *   ?boolean}>} Null to store the item as it is. With `isNew`, the item to
-+   *   store instead of it: see asOwnEvent. Otherwise nothing is new, and the
-+   *   event is to be as the cache has it (`item`): for the Undo of a deletion
-+   *   that was not sent, and for an event that a sync has stored while its
-+   *   creation was on its way. `isModified` says whether it has a change that
-+   *   is still to be sent.
-+   */
 +  async onOfflineAdd(item) {
 +    const { item: own, existing, isModified } = await this.#beforeAdd(item, true);
 +    if (existing) {
 +      return { item: existing, isModified };
 +    }
-+    return own == item ? null : { item: own, isNew: true };
++    return { item: own, isNew: true };
 +  }
 +
-+  /**
-+   * See to it that an item can be added. Adding it replaces what the cache
-+   * has under its UID.
-+   *
-+   * @param {calIItemBase} item
-+   * @param {boolean} isOffline - Whether the item is to be stored for later.
-+   * @returns {Promise<{item: calIItemBase, existing: ?calIItemBase,
-+   *   isModified: ?boolean}>} The item to add: see asOwnEvent. `existing` is
-+   *   the event of the cache that the item is already, see onOfflineAdd.
-+   * @throws If the calendar shows another event under its UID.
-+   */
-+  async #beforeAdd(item, isOffline) {
-+    throwIfNotEvent(item.parentItem ?? item);
-+    item = asOwnEvent(item);
-+    this.#takeCopiedId(item);
-+    const carriedId = item.getProperty(JMAP_ID_PROPERTY);
-+    const isMarked = this.#takeUnnotifiedMark(item);
-+    if (isMarked) {
-+      item.id ||= cal.getUUID();
-+    }
-+    // Remembered here, as the event may only be sent after a restart. Also
-+    // when Undo or Redo adds an event again that nobody was told about:
-+    // after a restart nothing else says so.
-+    const noteIfUnnotified = (id = carriedId) => {
-+      if (isMarked || (isOffline && item.id && this.#isUnnotifiedNew(item.id, id))) {
-+        this.#setUnnotified(item.id, id);
++  async #beforeAdd(item, offline) {
++    item = this.prepareAddition(item);
++    const record = this.#records.get(item.wrappedJSObject.mJmapKey);
++    const existing = await this.backingCalendar.getItem(item.id);
++    if (existing) {
++      const flag = await this.#offlineStorage?.getItemOfflineFlag(existing);
++      if (
++        this.#records.cached(existing) != record ||
++        flag != Ci.calIChangeLog.OFFLINE_FLAG_DELETED_RECORD
++      ) {
++        throw new Components.Exception(
++          `The calendar already has the event ${item.id}`,
++          Ci.calIErrors.DUPLICATE_ID
++        );
 +      }
-+    };
-+    const existing = item.id && (await this.backingCalendar.getItem(item.id));
-+    if (!existing) {
-+      let idNow = carriedId;
-+      if (isOffline && item.id && !carriedId) {
-+        // An item without an id, like the one Redo adds again after Undo of
-+        // the adding. If its event is gone from this calendar, the item is
-+        // stored with the id of that event: after a restart nothing else
-+        // says which event it was, and one that is still in another calendar
-+        // could not be put back for it (see #putBack).
-+        const last = this.#idsOf(item.id, null).at(-1);
-+        if (last && this.#goneUidOf(last) == item.id) {
-+          item = item.isMutable ? item : item.clone();
-+          item.setProperty(JMAP_ID_PROPERTY, last);
-+          idNow = last;
-+        }
-+      }
-+      noteIfUnnotified(idNow);
-+      if (isOffline && item.id) {
-+        this.#noteAddedAgain(item);
-+      }
-+      return { item, existing: null };
-+    }
-+    const flag = await this.#offlineStorage
-+      ?.QueryInterface(Ci.calIOfflineStorage)
-+      .getItemOfflineFlag(existing);
-+    const storedId = existing.getProperty(JMAP_ID_PROPERTY);
-+    if (isOffline && !flag && storedId && this.#isCreationOf(existing)) {
-+      // The answer to its creation did not come, but a sync has read the
-+      // event meanwhile. So it is created, and stays as it is.
-+      this.#setUnsure(item.id, null);
-+      this.#noteCreated(item.id, carriedId, storedId);
-+      return { item, existing, isModified: false };
-+    }
-+    // One whose deletion was not sent can be added again with Undo: the item
-+    // is that event (see #eventIdOf), or just like it. Anything else with its
-+    // UID, like an older copy from a file, would be sent as a change.
-+    if (
-+      flag != Ci.calIChangeLog.OFFLINE_FLAG_DELETED_RECORD ||
-+      (!(await this.#isStored(existing, carriedId)) &&
-+        Object.keys(toJSCalendarPatch(item, existing)).length)
-+    ) {
-+      throw new Components.Exception(
-+        `The calendar already has the event ${item.id}`,
-+        Ci.calIErrors.DUPLICATE_ID
-+      );
-+    }
-+    if (!storedId || this.#uidOf(storedId) != existing.id) {
-+      // Not an event of this calendar any more, or never: Undo creates it,
-+      // as the cache has it.
-+      noteIfUnnotified();
-+      if (isOffline) {
-+        this.#noteAddedAgain(existing);
-+      }
-+      return { item: existing.clone(), existing: null };
-+    }
-+    if (isMarked) {
-+      this.#notes.setMetaData(UNNOTIFIED_METADATA_PREFIX + existing.id, storedId);
-+    }
-+    const base = this.#getBase(storedId);
-+    return {
-+      item,
-+      existing,
-+      // Without knowing what the server had, it is sent to be compared there.
-+      // Also when its deletion may have arrived: it is created again then.
-+      isModified:
-+        !base ||
-+        this.#notes.getMetaData(MAYBE_METADATA_PREFIX + storedId) == MAYBE_GONE ||
-+        !!Object.keys(toJSCalendarPatch(existing, fromJSCalendar(base, this.superCalendar)))
-+          .length,
-+    };
-+  }
-+
-+  /**
-+   * @param {calIItemBase} stored - An event the cache has, read from the
-+   *   server.
-+   * @returns {boolean} Whether it is what was sent to create an event with
-+   *   its UID, without an answer.
-+   */
-+  #isCreationOf(stored) {
-+    const unsure = this.#getUnsure()[stored.id];
-+    const jmapId = stored.getProperty(JMAP_ID_PROPERTY);
-+    const base = unsure && !unsure.deleted && this.#uidOf(jmapId) == stored.id && this.#getBase(jmapId);
-+    return !!base && this.#isAsSent(base, unsure.js);
-+  }
-+
-+  /**
-+   * A copy of an event, pasted or made by dragging, has a new UID but still
-+   * the JMAP id of its original. Take that off a new item, which is kept as it
-+   * is until it was sent, also by Undo. An item that Undo adds again keeps its
-+   * own id, and so does an event that is moved here from another calendar of
-+   * the account (see #takeIn).
-+   *
-+   * @param {calIItemBase} item
-+   */
-+  #takeCopiedId(item) {
-+    const parent = item.parentItem ?? item;
-+    const jmapId = parent.getProperty(JMAP_ID_PROPERTY);
-+    if (
-+      jmapId &&
-+      parent.isMutable &&
-+      this.#uidOf(jmapId) != parent.id &&
-+      this.#goneUidOf(jmapId) != parent.id &&
-+      !this.#elsewhere(jmapId, parent.id)
-+    ) {
-+      parent.deleteProperty(JMAP_ID_PROPERTY);
-+    }
-+  }
-+
-+  /**
-+   * @param {string} jmapId
-+   * @returns {?string} The UID of the event this calendar has under that id.
-+   */
-+  #uidOf(jmapId) {
-+    return this.#notes.getMetaData(ID_METADATA_PREFIX + jmapId) ?? null;
-+  }
-+
-+  /**
-+   * @param {string} uid
-+   * @returns {?string} The id of the event this calendar has under that UID.
-+   *   Null also when the notes name more than one.
-+   */
-+  #idOfUid(uid) {
-+    const ids = this.#idsNotedFor(uid);
-+    return ids.length == 1 ? ids[0] : null;
-+  }
-+
-+  /**
-+   * @param {string} uid
-+   * @returns {string[]} The ids this calendar has noted as events of that UID.
-+   */
-+  #idsNotedFor(uid) {
-+    const keys = this.#notes.getAllMetaDataIds();
-+    const values = this.#notes.getAllMetaDataValues();
-+    return keys
-+      .filter((key, index) => values[index] == uid && key.startsWith(ID_METADATA_PREFIX))
-+      .map(key => key.slice(ID_METADATA_PREFIX.length));
-+  }
-+
-+  /**
-+   * Which event of this calendar an item means. Only an id this calendar
-+   * knows says that. A UID does not: someone else can delete an event and
-+   * create another one with its UID, and whoever still has an item from
-+   * before that, an unsent change or an Undo step, does not mean that one.
-+   *
-+   * - The id the item has is an event of this calendar: that event.
-+   * - It was one and is gone: what Undo of its deletion created again, if
-+   *   that is an event of this calendar. Otherwise none.
-+   * - The item has no id, as it was added before the server answered: what it
-+   *   was sent as, in the same way.
-+   * - It has the id of another event, or one that nobody here knows. An older
-+   *   version stored a copy with the id of its original. So for an item that
-+   *   the cache holds with just that id, and only for that one, it is the
-+   *   event this calendar knows for its UID. That is not a guess by UID: the
-+   *   note was made when that event was created or read under this UID.
-+   *
-+   * @param {string} uid
-+   * @param {?string} carriedId - The JMAP id the item has.
-+   * @param {boolean} [allowOlderCopy] - False for a deletion that was kept
-+   *   for later: it is never sent to an event that only the UID leads to.
-+   * @returns {Promise<?string>} The JMAP id. Null if that event is gone, or
-+   *   if it can't be told which one it is.
-+   */
-+  async #eventIdOf(uid, carriedId, allowOlderCopy = true) {
-+    if (carriedId && this.#uidOf(carriedId) != uid && this.#goneUidOf(carriedId) != uid) {
-+      if (!allowOlderCopy) {
-+        return null;
-+      }
-+      const stored = await this.backingCalendar.getItem(uid);
-+      return stored?.getProperty(JMAP_ID_PROPERTY) == carriedId ? this.#idOfUid(uid) : null;
-+    }
-+    return this.#idsOf(uid, carriedId).find(jmapId => this.#uidOf(jmapId) == uid) ?? null;
-+  }
-+
-+  /**
-+   * The ids an event had in this session, one after the other: Undo of its
-+   * deletion creates it again, with a new id.
-+   *
-+   * @param {string} uid
-+   * @param {?string} carriedId - The JMAP id an item of it has. None for an
-+   *   item that was added before the server answered: what it was sent as.
-+   * @returns {string[]} Its ids from that one on, those that are gone too.
-+   */
-+  #idsOf(uid, carriedId) {
-+    const ids = [];
-+    for (const first of carriedId ? [carriedId] : (this.#sent.get(uid) ?? [])) {
-+      for (let jmapId = first; jmapId && !ids.includes(jmapId); jmapId = this.#again.get(jmapId)) {
-+        ids.push(jmapId);
++      if (record.live) {
++        return {
++          item,
++          existing,
++          isModified:
++            !record.base ||
++            !!record.pending ||
++            !!Object.keys(
++              toJSCalendarPatch(existing, fromJSCalendar(record.base, this.superCalendar))
++            ).length,
++        };
 +      }
 +    }
-+    return ids;
++    delete record.cancel;
++    if (offline && record.ids.length && !record.live && !record.added) {
++      record.added = toJSCalendar(item);
++    }
++    this.#records.save(record);
++    return { item };
 +  }
 +
-+  /**
-+   * An event was created, or found to be created, for an item. Noted for
-+   * every way that happens, as Undo and Redo go on with the items they have:
-+   * one without an id, or with the id of the event before its deletion.
-+   *
-+   * @param {string} uid
-+   * @param {?string} carriedId - The JMAP id the item had.
-+   * @param {string} jmapId - The event it is now.
-+   */
-+  #noteCreated(uid, carriedId, jmapId) {
-+    const before = this.#idsOf(uid, carriedId);
-+    if (!carriedId) {
-+      const sent = this.#sent.get(uid) ?? [];
-+      if (!before.includes(jmapId)) {
-+        this.#sent.set(uid, [...sent, jmapId]);
-+      }
-+    } else if (!before.includes(jmapId) && this.#goneUidOf(carriedId) == uid) {
-+      // Whoever still holds an item from before the deletion, like Redo or
-+      // an older Undo step, means this event now. A pasted copy can have the
-+      // id of its original, too, but that is not one of its UID.
-+      this.#again.set(before.at(-1), jmapId);
++  #versionOf(record, item) {
++    // The old cache hashed iCalendar text, including generated timestamps
++    // which can change on reload. New refusals last until the next edit.
++    if (typeof record.refused != "number") {
++      return String(record.revision ?? 0);
 +    }
-+    // Nobody was told about the event it was, so nobody was about this one.
-+    const mark = this.#notes.getMetaData(UNNOTIFIED_METADATA_PREFIX + uid);
-+    if (mark == UNNOTIFIED_NEW || (mark && before.includes(mark))) {
-+      this.#notes.setMetaData(UNNOTIFIED_METADATA_PREFIX + uid, jmapId);
-+    }
-+  }
-+
-+  /**
-+   * Whether an item is the event that the cache has under its UID. The cache
-+   * finds items by UID alone.
-+   *
-+   * @param {calIItemBase} stored - What the cache has.
-+   * @param {?string} carriedId - The JMAP id the item has.
-+   * @returns {Promise<boolean>}
-+   */
-+  async #isStored(stored, carriedId) {
-+    const storedId = stored.getProperty(JMAP_ID_PROPERTY) ?? null;
-+    if (storedId == (carriedId ?? null)) {
-+      return true;
-+    }
-+    if (!storedId) {
-+      return false;
-+    }
-+    // Also an id that is gone: what is stored is then the same event, which
-+    // waits to be created again.
-+    return (
-+      this.#idsOf(stored.id, carriedId).includes(storedId) ||
-+      (await this.#eventIdOf(stored.id, carriedId)) == storedId
-+    );
-+  }
-+
-+  /**
-+   * Take the mark of cal.provider.unnotified() off an item.
-+   *
-+   * @param {calIItemBase} item
-+   * @returns {boolean} Whether it had the mark.
-+   */
-+  #takeUnnotifiedMark(item) {
-+    const parent = item.parentItem ?? item;
-+    if (!parent.hasProperty(UNNOTIFIED_PROPERTY)) {
-+      return false;
-+    }
-+    parent.deleteProperty(UNNOTIFIED_PROPERTY);
-+    return true;
-+  }
-+
-+  /**
-+   * @param {string} uid
-+   * @param {string} jmapId - An event of this calendar.
-+   * @returns {boolean} Whether nobody was written to about this event, so
-+   *   nobody is when it is deleted. Another event that has its UID by now is
-+   *   not this one.
-+   */
-+  #isUnnotified(uid, jmapId) {
-+    const mark = this.#notes.getMetaData(UNNOTIFIED_METADATA_PREFIX + uid);
-+    return !!mark && (mark == jmapId || mark == UNNOTIFIED_OLDER);
-+  }
-+
-+  /**
-+   * @param {string} uid
-+   * @param {?string} carriedId - The JMAP id an item has that is to be
-+   *   created.
-+   * @returns {boolean} Whether nobody was written to about the event this
-+   *   item is, so nobody is when it is created, or created again by Undo or
-+   *   Redo.
-+   */
-+  #isUnnotifiedNew(uid, carriedId) {
-+    const mark = this.#notes.getMetaData(UNNOTIFIED_METADATA_PREFIX + uid);
-+    if (mark == UNNOTIFIED_NEW) {
-+      // An item that has an id is not the one that waits to be created.
-+      return !carriedId;
-+    }
-+    return !!mark && (mark == UNNOTIFIED_OLDER || this.#idsOf(uid, carriedId).includes(mark));
-+  }
-+
-+  /**
-+   * An item is added that nobody is to be told about. Stored, as the event
-+   * may only be sent after a restart.
-+   *
-+   * @param {string} uid
-+   * @param {?string} carriedId - The JMAP id the item has: of the event it
-+   *   was before, which Undo or Redo adds again.
-+   */
-+  #setUnnotified(uid, carriedId) {
-+    this.#unnotifiedNow.add(uid);
-+    this.#notes.setMetaData(UNNOTIFIED_METADATA_PREFIX + uid, carriedId ?? UNNOTIFIED_NEW);
-+  }
-+
-+  /**
-+   * The guests were written to about a change of the event, so they know it.
-+   *
-+   * @param {string} uid
-+   * @param {string} jmapId
-+   */
-+  #setNotified(uid, jmapId) {
-+    if (this.#isUnnotified(uid, jmapId)) {
-+      this.#unnotifiedNow.delete(uid);
-+      this.#notes.deleteMetaData(UNNOTIFIED_METADATA_PREFIX + uid);
-+    }
-+  }
-+
-+  /**
-+   * Forget the marks of earlier sessions for events that are gone. Those of
-+   * this session stay: Undo and Redo can create such an event again, and that
-+   * must not write to anyone either. A mark of an older version, which was
-+   * for a UID, becomes one for the event that the calendar has under it.
-+   */
-+  async #pruneUnnotified() {
-+    if (this.#unnotifiedPruned || !this.#offlineStorage) {
-+      return;
-+    }
-+    this.#unnotifiedPruned = true;
-+    const unsure = this.#getUnsure();
-+    for (const key of this.#offlineStorage.getAllMetaDataIds()) {
-+      if (!key.startsWith(UNNOTIFIED_METADATA_PREFIX)) {
-+        continue;
-+      }
-+      const uid = key.slice(UNNOTIFIED_METADATA_PREFIX.length);
-+      const mark = this.#offlineStorage.getMetaData(key);
-+      const stored = await this.backingCalendar.getItem(uid);
-+      const storedId = stored?.getProperty(JMAP_ID_PROPERTY) ?? null;
-+      if (mark == UNNOTIFIED_OLDER && storedId && this.#uidOf(storedId) == uid) {
-+        this.#offlineStorage.setMetaData(key, storedId);
-+        continue;
-+      }
-+      if (this.#unnotifiedNow.has(uid) || this.#goneNow.has(mark)) {
-+        continue;
-+      }
-+      // Not one that is still to be deleted on the server, or to be created.
-+      const isOfStored =
-+        stored &&
-+        (mark == UNNOTIFIED_OLDER ||
-+          mark == storedId ||
-+          (mark == UNNOTIFIED_NEW && (await this.#hasUnsentChange(stored))));
-+      if (!unsure[uid] && !isOfStored) {
-+        this.#offlineStorage.deleteMetaData(key);
-+      }
-+    }
-+  }
-+
-+  #getUnsure() {
-+    try {
-+      return JSON.parse(this.#offlineStorage?.getMetaData(UNSURE_METADATA_KEY) || "{}");
-+    } catch (e) {
-+      return {};
-+    }
-+  }
-+
-+  #getRefused() {
-+    try {
-+      return JSON.parse(this.#offlineStorage?.getMetaData(REFUSED_METADATA_KEY) || "{}");
-+    } catch (e) {
-+      return {};
-+    }
-+  }
-+
-+  /**
-+   * @param {calIItemBase} item
-+   * @returns {number} Short, and different after any edit.
-+   */
-+  #versionOf(item) {
 +    let version = 0;
 +    for (const char of (item.parentItem ?? item).icalString) {
 +      version = (version * 31 + char.codePointAt(0)) | 0;
@@ -2302,162 +1942,38 @@ index 00000000..5e5552be
 +    return version;
 +  }
 +
-+  /**
-+   * Send a change that was kept for later, unless the server has refused just
-+   * that already.
-+   *
-+   * @param {calIItemBase} item
-+   * @param {Function} send
-+   * @returns {Promise<calIItemBase>}
-+   */
 +  async #sendKept(item, send) {
-+    const version = this.#versionOf(item);
-+    const refused = this.#getRefused();
-+    if (refused[item.id] === version) {
++    const record = this.#records.cached(item);
++    const version = this.#versionOf(record, item);
++    if (record.refused === version) {
 +      throw new Components.Exception(
 +        `The server refused this change of ${item.id}`,
 +        Cr.NS_ERROR_FAILURE
 +      );
 +    }
-+    const store = () =>
-+      this.#offlineStorage?.setMetaData(REFUSED_METADATA_KEY, JSON.stringify(refused));
++    const revision = String(record.revision ?? 0);
 +    try {
 +      const result = await send();
-+      if (item.id in refused) {
-+        delete refused[item.id];
-+        store();
-+      }
++      delete record.refused;
++      this.#records.save(record);
 +      return result;
 +    } catch (error) {
-+      if (error instanceof UnknownTimezoneError) {
-+        // Not sent, and not to be tried at every sync: it is the same until
-+        // the user changes the event.
-+        refused[item.id] = version;
-+        store();
-+        this.#tell(error.message);
-+      } else if (!isTemporary(error) && !error.result) {
-+        refused[item.id] = version;
-+        store();
-+        this.notifyError(
-+          Cr.NS_ERROR_FAILURE,
-+          `The server refused a change of "${item.title}": ${error.message ?? error}`
-+        );
++      if (error instanceof UnknownTimezoneError || (!isTemporary(error) && !error.result)) {
++        record.refused = revision;
++        this.#records.save(record);
++        if (error instanceof UnknownTimezoneError) {
++          this.#tell(error.message);
++        } else {
++          this.notifyError(
++            Cr.NS_ERROR_FAILURE,
++            lazy.l10n.formatValueSync("jmap-calendar-refused", { title: item.title ?? "" })
++          );
++        }
 +      }
 +      throw error;
 +    }
 +  }
 +
-+  /**
-+   * @param {string} uid
-+   * @param {?{js: object, deleted: ?boolean}} value - Null when we know whether
-+   *   the server has the event.
-+   */
-+  #setUnsure(uid, value) {
-+    const all = this.#getUnsure();
-+    if (!value && !all[uid]) {
-+      return;
-+    }
-+    if (value) {
-+      all[uid] = value;
-+    } else {
-+      delete all[uid];
-+    }
-+    this.#offlineStorage?.setMetaData(UNSURE_METADATA_KEY, JSON.stringify(all));
-+  }
-+
-+  /**
-+   * Delete events that were deleted here before we knew that the server has
-+   * them.
-+   *
-+   * @param {JmapTypeClient} events
-+   */
-+  async #deleteUnsureEvents(events) {
-+    // The same for an event that Undo may have put back into this calendar.
-+    const keys = this.#notes.getAllMetaDataIds();
-+    const values = this.#notes.getAllMetaDataValues();
-+    for (const [index, key] of keys.entries()) {
-+      if (!key.startsWith(MAYBE_METADATA_PREFIX) || !values[index].includes(MAYBE_BACK)) {
-+        continue;
-+      }
-+      let uid = null;
-+      try {
-+        uid = JSON.parse(values[index])[MAYBE_BACK] ?? null;
-+      } catch (e) {}
-+      if (uid === null) {
-+        // A change of the event, see #update.
-+        continue;
-+      }
-+      const jmapId = key.slice(MAYBE_METADATA_PREFIX.length);
-+      if (uid && !(await this.backingCalendar.getItem(uid))) {
-+        // Takes it out of this calendar only, and tells nobody.
-+        await this.#destroy(events, jmapId, false, uid);
-+      }
-+      if (!uid || !(await this.backingCalendar.getItem(uid))) {
-+        this.#notes.deleteMetaData(key);
-+      }
-+    }
-+    for (const [uid, { js, deleted, silent, carried }] of Object.entries(this.#getUnsure())) {
-+      // It may have been added again with Undo.
-+      if (!deleted || (await this.backingCalendar.getItem(uid))) {
-+        continue;
-+      }
-+      let found;
-+      try {
-+        found = await this.#findByUid(events, uid);
-+        if (found && !this.#isHere(found)) {
-+          // Moved to another calendar by someone, so it is gone from here as
-+          // the user wants it.
-+          found = null;
-+        }
-+      } catch (error) {
-+        if (isTemporary(error)) {
-+          throw error;
-+        }
-+        // Still unknown, so try again next time.
-+        lazy.log.error(`Could not look for event ${uid} of ${this.name}`, error);
-+        continue;
-+      }
-+      try {
-+        if (found && !this.#isWhatWeSent(found, js)) {
-+          // Changed by someone since, or another event that got this UID
-+          // while ours never arrived. Not deleted on a guess: it is read and
-+          // shown, and can be deleted there.
-+          this.resetLog();
-+          this.#tell(
-+            lazy.l10n.formatValueSync("jmap-calendar-unsure-not-deleted", {
-+              title: found.title ?? "",
-+            })
-+          );
-+        } else if (found) {
-+          const isUnnotified = silent ?? this.#isUnnotifiedNew(uid, null);
-+          // It is what was sent for the item that has no id. An Undo or Redo
-+          // step that still has that item means this event from now on.
-+          this.#setLive(found.id, uid);
-+          this.#noteCreated(uid, carried ?? null, found.id);
-+          await this.#destroy(
-+            events,
-+            found.id,
-+            !!Object.keys(js.participants ?? {}).length && !isUnnotified,
-+            uid
-+          );
-+        }
-+      } catch (error) {
-+        if (isTemporary(error)) {
-+          throw error;
-+        }
-+        lazy.log.error(`Could not delete event ${uid} of ${this.name}`, error);
-+      }
-+      this.#setUnsure(uid, null);
-+    }
-+  }
-+
-+  /**
-+   * @param {object} found - An event of the server.
-+   * @param {object} sent - What was sent to create an event with its UID,
-+   *   without an answer.
-+   * @returns {boolean} Whether the event is still what was sent, in all that
-+   *   is shown of it. The server counts the sequence itself.
-+   */
 +  #isAsSent(found, sent) {
 +    try {
 +      const patch = toJSCalendarPatch(
@@ -2471,37 +1987,6 @@ index 00000000..5e5552be
 +    }
 +  }
 +
-+  /**
-+   * Like #isAsSent, for an event that may also have a change of ours whose
-+   * answer never came, like the one before it.
-+   *
-+   * @param {object} found - An event of the server.
-+   * @param {object} sent - What was sent to create it.
-+   * @returns {boolean}
-+   */
-+  #isWhatWeSent(found, sent) {
-+    // What we know of it by now, if an earlier try began to complete it.
-+    const versions = [sent];
-+    const base = this.#getBase(found.id);
-+    if (base) {
-+      versions.push(base);
-+    }
-+    try {
-+      const { patch } = JSON.parse(this.#notes.getMetaData(MAYBE_METADATA_PREFIX + found.id));
-+      if (patch) {
-+        versions.push(...versions.map(version => applyPatch(version, patch)));
-+      }
-+    } catch (e) {}
-+    return versions.some(version => this.#isAsSent(found, version));
-+  }
-+
-+  /**
-+   * Tell the user that something they asked for was not done, in the window
-+   * the calendar has for errors of writing. The calendar itself is all right,
-+   * so its status stays as it is.
-+   *
-+   * @param {string} message
-+   */
 +  #tell(message) {
 +    this.observers.notify("onError", [
 +      this.superCalendar,
@@ -2510,26 +1995,149 @@ index 00000000..5e5552be
 +    ]);
 +  }
 +
-+  /**
-+   * The server no longer has an event in this calendar.
-+   *
-+   * @param {string} jmapId
-+   */
-+  async #removeByJmapId(jmapId) {
-+    // Also one that is noted as gone already, while the cache still has it.
-+    const uid = this.#uidOf(jmapId) ?? this.#goneUidOf(jmapId);
-+    const item = uid ? await this.backingCalendar.getItem(uid) : null;
-+    const storedId = item?.getProperty(JMAP_ID_PROPERTY);
-+    // The UID may belong to a newer event by now. A change that was not sent
-+    // stays, and means no event from now on.
-+    if (
-+      item &&
-+      (storedId == jmapId || (await this.#eventIdOf(uid, storedId)) == jmapId) &&
-+      !(await this.#hasUnsentChange(item))
-+    ) {
-+      await this.backingCalendar.deleteItem(item);
++  // Every CalendarEvent/set passes here. Only a definite refusal clears
++  // the request without first looking at the server.
++  async #write(events, record, kind, args, base = null) {
++    this.#records.begin(record, kind, args);
++    this.#writing.set(record.uid, kind);
++    const before = this.#syncsDone;
++    try {
++      let result;
++      try {
++        result = await events.set(args);
++      } catch (error) {
++        if (!lazy.isOutcomeUnknown(error)) {
++          this.#records.finish(record);
++        }
++        throw error;
++      }
++      if (kind == "create") {
++        base = { ...args.create.c1, id: result.created.c1.id };
++      }
++      this.#records.finish(record, base, kind == "destroy" || kind == "detach");
++    } finally {
++      this.#writing.delete(record.uid);
++      if (before != this.#syncsDone) {
++        this.resetLog();
++      }
 +    }
-+    this.#setGone(jmapId);
++  }
++
++  // A reply was lost or the process stopped after writing the request.
++  // Look for its effect, including on the path that undoes it.
++  async #resolve(events, record) {
++    if (!record.pending) {
++      return;
++    }
++    if (this.#writing.has(record.uid)) {
++      throw new Components.Exception("Calendar change in progress", Cr.NS_ERROR_NOT_AVAILABLE);
++    }
++    const { kind, args } = record.pending;
++    if (kind == "create" || kind == "copy") {
++      const sent = args.create.c1;
++      const js = await this.#findByUid(events, sent.uid);
++      if (kind == "copy") {
++        this.#records.finish(record);
++        return;
++      }
++      if (js && (!this.#isHere(js) || !this.#isAsSent(js, sent))) {
++        // The UID alone proves nothing. Keep any subsequent edit apart.
++        record.conflict = sent;
++        this.resetLog();
++        this.#records.finish(record);
++      } else {
++        this.#records.finish(record, js && { ...sent, id: js.id });
++      }
++      return;
++    }
++    const id = args.destroy?.[0] ?? Object.keys(args.update)[0];
++    const { list } = await events.get([id]);
++    const js = list[0];
++    const here = js && js.uid == record.uid && this.#isHere(js);
++    if (kind == "update" && here) {
++      const patch = { ...args.update[id] };
++      delete patch.sequence;
++      if (sameJson(applyPatch(js, patch), js)) {
++        this.#records.finish(record, record.base ? applyPatch(record.base, patch) : js);
++        return;
++      }
++      // An invited meeting is still invited. A previously silent one
++      // could now be either if someone changed it again after our write.
++      if (
++        args.sendSchedulingMessages &&
++        record.notice == "silent" &&
++        (!record.base || Object.keys(patch).some(k => !sameJson(record.base[k], js[k])))
++      ) {
++        record.notice = "unknown";
++        this.#tell(
++          lazy.l10n.formatValueSync("jmap-calendar-uncertain-guests", { title: js.title ?? "" })
++        );
++      }
++    }
++    this.#records.finish(record, kind == "attach" && here ? js : null, !here);
++  }
++
++  async #recover(events, uid = null) {
++    for (const record of this.#records.all()) {
++      if (uid && (record.uid != uid || !record.cancel)) {
++        continue;
++      }
++      if ((!record.pending && !record.cancel) || this.#writing.has(record.uid)) {
++        continue;
++      }
++      const item = await this.backingCalendar.getItem(record.uid);
++      if (item && this.#records.cached(item) == record && (await this.#hasUnsentChange(item))) {
++        // Playback has the latest version and may already have tried today.
++        continue;
++      }
++      if (record.cancel == "ifMissing" && item && this.#same(record, item)) {
++        // A legacy unanswered addition was taken back, then restored.
++        delete record.cancel;
++        this.#records.save(record);
++      }
++      const pending = record.pending;
++      await this.#resolve(events, record);
++      if (record.cancel) {
++        if (record.conflict) {
++          this.#tell(
++            lazy.l10n.formatValueSync("jmap-calendar-unsure-not-deleted", {
++              title: record.conflict.title ?? "",
++            })
++          );
++          delete record.conflict;
++        } else if (record.live) {
++          await this.#destroy(events, record);
++        }
++        delete record.cancel;
++        this.#records.save(record);
++      } else if (pending) {
++        // No offline row: a restart interrupted an online write before
++        // calCachedCalendar could store its result.
++        await this.#resume(events, record, pending, item);
++      }
++      this.resetLog();
++    }
++  }
++
++  async #resume(events, record, { kind, args }, item) {
++    if (record.conflict || (item && !this.#same(record, item))) {
++      return;
++    }
++    if (kind == "create" && !record.live) {
++      await this.#write(events, record, kind, args);
++    } else if (kind == "attach" && !record.live) {
++      await this.#attach(events, record);
++    } else if (record.live && (kind == "destroy" || kind == "detach")) {
++      await this.#destroy(events, record);
++    } else if (kind == "update" && record.base) {
++      const patch = { ...args.update[record.live] };
++      delete patch.sequence;
++      const wanted = applyPatch(record.base, patch);
++      if (!sameJson(wanted, record.base)) {
++        const parent = this.#bind(record, fromJSCalendar(wanted, this.superCalendar));
++        await this.#update(events, record, parent, null, !args.sendSchedulingMessages);
++      }
++    }
 +  }
 +
 +  async #updateCalendarMetadata() {
@@ -2576,16 +2184,20 @@ index 00000000..5e5552be
 +    this.#pushRegistered = true;
 +    this.#observeUnregister();
 +    try {
-+      this.#removePushListener = lazy.JmapPush.addListener(this.serverKey, ["CalendarEvent", "Calendar"], () => {
-+        // Coalesce bursts of push notifications.
-+        if (this.#refreshTimer) {
-+          return;
++      this.#removePushListener = lazy.JmapPush.addListener(
++        this.serverKey,
++        ["CalendarEvent", "Calendar"],
++        () => {
++          // Coalesce bursts of push notifications.
++          if (this.#refreshTimer) {
++            return;
++          }
++          this.#refreshTimer = setTimeout(() => {
++            this.#refreshTimer = null;
++            this.superCalendar.refresh();
++          }, 1000);
 +        }
-+        this.#refreshTimer = setTimeout(() => {
-+          this.#refreshTimer = null;
-+          this.superCalendar.refresh();
-+        }, 1000);
-+      });
++      );
 +    } catch (e) {
 +      lazy.log.warn("Could not register JMAP push listener", e);
 +    }
@@ -2701,13 +2313,12 @@ index 00000000..5e5552be
 +    const callback = this._cachedAdoptItemCallback;
 +    this._cachedAdoptItemCallback = null;
 +    try {
-+      if (callback) {
++      if (callback || !this.#offlineStorage) {
 +        // For the Undo of a deletion that was not sent, the event as it is
 +        // here: it has the id, which the item of an Undo step may lack.
 +        const { item: own, existing } = await this.#beforeAdd(item, false);
 +        item = await this.#create(existing?.clone() ?? own, {
 +          isPlayback: false,
-+          isUndeleted: !!existing,
 +        });
 +      } else {
 +        const kept = asOwnEvent(item);
@@ -2742,281 +2353,84 @@ index 00000000..5e5552be
 +      if (error instanceof UidConflictError && error.keepCopy) {
 +        const parent = item.parentItem ?? item;
 +        await this.#saveAsCopy(await this.#typeClient(), parent);
-+        this.#setUnsure(parent.id, null);
 +      }
 +      throw error;
 +    }
 +  }
 +
-+  /**
-+   * Create an event on the server, or complete one that is there already.
-+   *
-+   * @param {calIItemBase} item
-+   * @param {object} options
-+   * @param {boolean} options.isPlayback - Whether the item was kept for
-+   *   later, so this may be a second try.
-+   * @param {boolean} [options.isUndeleted] - Whether the item is an event of
-+   *   the cache whose deletion was not sent.
-+   * @param {boolean} [options.isChange] - Whether the item is a change of an
-+   *   event that is gone, see #keepAsNew.
-+   * @returns {Promise<calIItemBase>} The item to store.
-+   * @throws {UidConflictError} If the server has another event with the UID.
-+   */
-+  async #create(item, { isPlayback, isUndeleted = false, isChange = false }) {
++  async #create(item, { isPlayback, isChange = false }) {
 +    if (this.readOnly) {
 +      throw new Components.Exception("Calendar is read-only", Ci.calIErrors.CAL_IS_READONLY);
 +    }
 +    item = item.parentItem ?? item;
 +    throwIfNotEvent(item);
 +    item = item.isMutable ? item : item.clone();
-+    item.id ||= cal.getUUID();
-+    const carriedId = item.getProperty(JMAP_ID_PROPERTY);
-+    // From a file, or pasted without notifying: no messages to the guests.
-+    // The mark is taken off before anything is made of the item.
-+    const isMarked = this.#takeUnnotifiedMark(item);
-+    if (isMarked) {
-+      this.#setUnnotified(item.id, carriedId);
-+    }
-+    let isUnnotified = isMarked || this.#isUnnotifiedNew(item.id, carriedId);
++    const record = this.#records.cached(item);
 +    const events = await this.#typeClient();
-+    let unsure = this.#getUnsure()[item.id];
-+    // What was sent without an answer, and without a word to the guests.
-+    isUnnotified ||= !!unsure?.silent;
-+    if (unsure?.deleted) {
-+      // Deleted here before we knew whether the server has it, and now it is
-+      // wanted again. A sync that runs meanwhile must not delete it.
-+      unsure = { ...unsure, deleted: false };
-+      this.#setUnsure(item.id, unsure);
++    await this.#recover(events, item.id);
++    await this.#resolve(events, record);
++    if (record.conflict) {
++      this.resetLog();
++      const changed = !this.#isAsSent({ ...toJSCalendar(item), id: "local" }, record.conflict);
++      throw new UidConflictError(item.id, isPlayback && changed);
 +    }
-+    // Not for a change of an event that is gone: that is kept beside it, and
-+    // what someone moved away stays where it was put (see #keepAsNew).
-+    const putBackId = isChange
-+      ? null
-+      : ((await this.#putBack(events, item, carriedId)) ??
-+        (await this.#takeIn(events, item, carriedId)));
-+    let wasPutBack = !!putBackId;
-+    // The event the item is already. Only an event that is not shown can be
-+    // that: one whose deletion here was never sent, which Undo adds again, or
-+    // what an item that waits to be sent was sent as before. An item that is
-+    // added is never an event that is shown: adding it would give back that
-+    // event, and Undo of the adding would delete it.
-+    let id = null;
-+    let found = null;
-+    // Twice at most: see where it goes round.
-+    for (let isSecondLook = false; ; isSecondLook = true) {
-+      id =
-+        putBackId ??
-+        (isUndeleted || isPlayback ? await this.#eventIdOf(item.id, carriedId) : null);
-+      const wasNoted = !!id;
-+      if (!id && (unsure || isPlayback)) {
-+        // The only place where the server is asked by UID. For an item we sent
-+        // before, to see whether that arrived: the answer was lost (`unsure`),
-+        // or we stopped between the answer and storing it (it has a base then,
-+        // which only an event has that was created or read as the one of this
-+        // UID). It gets what the user changed since, never the whole item. Any
-+        // other event with this UID is someone else's: nothing is sent to it.
-+        found = await this.#findByUid(events, item.id);
-+        const here = found && this.#isHere(found) ? found : null;
-+        if (unsure) {
-+          const isAsSent = !!found && this.#isWhatWeSent(found, unsure.js);
-+          if (found && (!here || !isAsSent)) {
-+            // What we sent is in another calendar by now, and so gone from
-+            // here. Or the event is not what we sent: changed by someone, or
-+            // another one that got this UID while ours never arrived, and
-+            // nobody can tell which. It is read and shown as it is. What the
-+            // user changed here since it was sent is kept beside it, when the
-+            // item waits in the cache: see #createKept.
-+            const isChanged = Object.keys(
-+              toJSCalendarPatch(
-+                item,
-+                fromJSCalendar({ ...unsure.js, id: found.id }, this.superCalendar)
-+              )
-+            ).some(name => name != "sequence");
-+            if (!isPlayback || !isChanged) {
-+              this.#setUnsure(item.id, null);
-+            }
-+            if (this.#notes.getMetaData(UNNOTIFIED_METADATA_PREFIX + item.id) == UNNOTIFIED_NEW) {
-+              // Nothing waits to be created under this UID any more.
-+              this.#notes.deleteMetaData(UNNOTIFIED_METADATA_PREFIX + item.id);
-+            }
-+            this.resetLog();
-+            throw new UidConflictError(item.id, isPlayback && isChanged);
-+          }
-+        } else if (here && (isChange || !this.#getBase(here.id))) {
-+          // Someone else added it, or it was imported from an older copy. Get
-+          // the server's version, which may be newer. A change of an event that
-+          // is gone is never sent to the event that has its UID now.
-+          this.resetLog();
-+          throw new UidConflictError(item.id, isChange);
-+        }
-+        id = here?.id ?? null;
-+      }
-+      if (id && !putBackId) {
-+        // An earlier try reached the server, although its answer didn't reach us.
-+        if (unsure && !this.#getBase(id)) {
-+          this.#setBase(id, { ...unsure.js, id });
-+        }
-+        try {
-+          await this.#update(events, id, item, null, { isUnnotified });
-+        } catch (error) {
-+          if (error.type != "notFound") {
-+            throw error;
-+          }
-+          // Deleted by someone else meanwhile, or moved to another calendar.
-+          // The user wants it back.
-+          this.#setGone(id);
-+          id = isChange ? null : await this.#putBack(events, item, carriedId);
-+          wasPutBack = !!id;
-+          if (!id && wasNoted && unsure && !isSecondLook) {
-+            // The id was still noted for an event whose deletion arrived
-+            // without an answer. What was sent for the item after that, without
-+            // an answer too, may be there under another id: it is looked for
-+            // as above, instead of being sent a second time.
-+            continue;
-+          }
-+        }
-+      }
-+      break;
-+    }
-+    if (id && wasPutBack) {
-+      item = await this.#afterPutBack(events, id, item, isPlayback);
-+    }
-+    if (!id) {
-+      const js = await this.#toJmapObject(item, events);
-+      const syncsBefore = this.#syncsDone;
++    if (record.live) {
 +      try {
-+        const result = await events.set({
-+          create: { c1: js },
-+          sendSchedulingMessages: !isUnnotified && hasParticipants(item),
-+        });
-+        id = result.created.c1.id;
++        const before = record.added && fromJSCalendar(record.added, this.superCalendar);
++        await this.#update(events, record, item, before, record.notice != "invited");
++        if (before) {
++          item = this.#asShown(record.base, item);
++        }
 +      } catch (error) {
-+        // Not when the server said no: an event with this UID is not ours then.
-+        if (isTemporary(error) && lazy.isOutcomeUnknown(error)) {
-+          // F7. Whether it was sent without a word to the guests is kept
-+          // with it: the mark of the event may be for the id it had before.
-+          // And the id the item had, for whoever still has that item.
-+          this.#setUnsure(item.id, { js, silent: isUnnotified, carried: carriedId ?? null });
-+        } else if ((isChange || isPlayback) && !isTemporary(error) && !error.result) {
-+          // The server said no to an item that was kept for later. If the
-+          // account has an event with its UID, that is why: the event this
-+          // is a change of, or that Undo adds again, or that we sent before,
-+          // is gone from this calendar and in another one, or someone else
-+          // made one with this UID. The server takes no second one, and the
-+          // item would stay here for ever without being sent. What the user
-+          // has in it is kept as an event of its own (see #createKept), and
-+          // the other event is left as it is.
-+          found = await this.#findByUid(events, item.id).catch(() => null);
-+          if (found) {
-+            this.#setUnsure(item.id, null);
-+            this.resetLog();
-+            throw new UidConflictError(item.id, true);
-+          }
++        if (error.type != "notFound") {
++          throw error;
++        }
++        this.#records.absent(record);
++      }
++    }
++    if (!record.live && !isChange && record.ids.length && (await this.#attach(events, record))) {
++      // A move can include an edit. Compare only against the source as
++      // shown, never against what another client may have changed since.
++      const before = record.added;
++      if (before) {
++        await this.#update(events, record, item, fromJSCalendar(before, this.superCalendar));
++      }
++      item = this.#asShown(record.base, item);
++    }
++    if (!record.live) {
++      if ((isPlayback || record.ids.length) && (await this.#findByUid(events, item.id))) {
++        this.resetLog();
++        throw new UidConflictError(item.id, isChange || !!record.added);
++      }
++      const js = await this.#toJmapObject(item, events);
++      try {
++        await this.#write(events, record, "create", {
++          create: { c1: js },
++          sendSchedulingMessages: record.notice == "invited" && hasParticipants(item),
++        });
++      } catch (error) {
++        if (
++          isPlayback &&
++          !isTemporary(error) &&
++          !error.result &&
++          (await this.#findByUid(events, item.id).catch(() => null))
++        ) {
++          this.resetLog();
++          throw new UidConflictError(item.id, true);
 +        }
 +        throw error;
 +      }
-+      const stored = await this.#offlineStorage?.getItem(item.id);
-+      const storedId = stored?.getProperty(JMAP_ID_PROPERTY);
-+      if (storedId && storedId != id && this.#uidOf(storedId) == item.id) {
-+        // Read while the event was on its way: another one has its UID by
-+        // now, so ours was replaced at once. That one stays as it is shown.
-+        this.#setUnsure(item.id, null);
-+        throw notThisEvent(item);
-+      }
-+      this.#setBase(id, { ...js, id });
-+      // The server took it, so the account has no other event with this UID.
-+      // An id that is still noted for it here is gone: its deletion arrived
-+      // without an answer. Whoever has an item without an id, like the Undo
-+      // step of the adding, means the new event (see #eventIdOf).
-+      for (const other of this.#idsNotedFor(item.id)) {
-+        this.#setGone(other);
-+      }
-+      if (this.#syncsDone != syncsBefore) {
-+        // The changes of the server were read while the event was on its
-+        // way. Nobody knew its id then, so what was done to it meanwhile,
-+        // like its deletion by someone else, went unnoticed and is not
-+        // reported again. Everything is read again.
-+        this.resetLog();
-+      }
 +    }
-+    this.#setUnsure(item.id, null);
-+    this.#notes.deleteMetaData(ADDED_METADATA_PREFIX + item.id);
++    delete record.added;
++    delete record.moving;
++    delete record.cancel;
++    this.#records.save(record);
 +    item.calendar = this.superCalendar;
-+    item.setProperty(JMAP_ID_PROPERTY, id);
-+    this.#noteCreated(item.id, carriedId, id);
-+    this.#setLive(id, item.id);
++    item = this.#bind(record, item);
 +    if (!this.#offlineStorage) {
 +      await this.#memoryCalendar.adoptItem(item);
 +    }
 +    return item;
-+  }
-+
-+  /**
-+   * An event was put back into this calendar for an item (see #putBack). It
-+   * is as the server has it, with what others changed while it was away, and
-+   * so it is shown: the item is from before that.
-+   *
-+   * What the user changed after adding the item again, while that could not
-+   * be sent, is sent now, and nothing else of the item.
-+   *
-+   * @param {JmapTypeClient} events
-+   * @param {string} jmapId
-+   * @param {calIItemBase} item
-+   * @param {boolean} isPlayback - Whether the item was kept for later.
-+   * @returns {Promise<calIItemBase>} The item to store.
-+   */
-+  async #afterPutBack(events, jmapId, item, isPlayback) {
-+    // In a move the item can have a change as well, and Undo of the move
-+    // takes that back: what differs from the event as the calendar that it
-+    // comes from shows it.
-+    const added =
-+      (isPlayback ? this.#getAddedAgain(item.id) : null) ??
-+      this.#elsewhere(jmapId, item.id)?.#getBase(jmapId);
-+    if (added) {
-+      await this.#update(
-+        events,
-+        jmapId,
-+        item,
-+        fromJSCalendar({ ...added, id: jmapId }, this.superCalendar)
-+      );
-+    }
-+    const base = this.#getBase(jmapId);
-+    return base ? this.#asShown(base, item) : item;
-+  }
-+
-+  /**
-+   * An item is stored to be added later. If it was an event of this calendar
-+   * before, that event may be put back for it then (see #putBack), and what
-+   * is sent after it is what the user changed from here on.
-+   *
-+   * @param {calIItemBase} item - The item as it is stored.
-+   */
-+  #noteAddedAgain(item) {
-+    const key = ADDED_METADATA_PREFIX + item.id;
-+    const last = this.#idsOf(item.id, item.getProperty(JMAP_ID_PROPERTY)).at(-1);
-+    let note = null;
-+    if (last && this.#goneUidOf(last) == item.id) {
-+      try {
-+        note = JSON.stringify(toJSCalendar(item));
-+      } catch (e) {}
-+    }
-+    if (note) {
-+      this.#notes.setMetaData(key, note);
-+    } else {
-+      this.#notes.deleteMetaData(key);
-+    }
-+  }
-+
-+  /**
-+   * @param {string} uid
-+   * @returns {?object} See #noteAddedAgain.
-+   */
-+  #getAddedAgain(uid) {
-+    try {
-+      return JSON.parse(this.#notes.getMetaData(ADDED_METADATA_PREFIX + uid) || "null");
-+    } catch (e) {
-+      return null;
-+    }
 +  }
 +
 +  /**
@@ -3029,7 +2443,11 @@ index 00000000..5e5552be
 +  async #storeSent(item, sent) {
 +    const stored = await this.#offlineStorage?.getItem(item.id);
 +    // Not when it was changed again meanwhile: that is still to be sent.
-+    if (stored && stored.icalString == (sent.parentItem ?? sent).icalString) {
++    if (
++      stored &&
++      this.#same(this.#records.cached(stored), item) &&
++      stored.icalString == (sent.parentItem ?? sent).icalString
++    ) {
 +      await this.#offlineStorage.modifyItem(item, item);
 +    }
 +  }
@@ -3039,8 +2457,7 @@ index 00000000..5e5552be
 +   * @param {string} uid
 +   * @returns {Promise<?object>} The event of the account with this UID: the
 +   *   one in this calendar if there is one (see #isHere). That alone does not
-+   *   say that it is the event an item means: see #eventIdOf, and #create for
-+   *   the one place where the server is asked.
++   *   say that it is the event an item means.
 +   */
 +  async #findByUid(events, uid) {
 +    let ids;
@@ -3087,15 +2504,14 @@ index 00000000..5e5552be
 +   */
 +  async #saveAsCopy(events, parent) {
 +    // Once only, also when the answer does not come and it is tried again.
-+    const key = COPY_METADATA_PREFIX + parent.id;
-+    let uid = this.#notes.getMetaData(key);
-+    if (!uid) {
-+      uid = cal.getUUID();
-+      this.#notes.setMetaData(key, uid);
-+    } else if (await this.#findByUid(events, uid)) {
-+      this.#notes.deleteMetaData(key);
++
++    const record = this.#records.cached(parent);
++    if (record.copy && (await this.#findByUid(events, record.copy))) {
++      delete record.copy;
++      this.#records.save(record);
 +      return;
 +    }
++    const uid = (record.copy ??= cal.getUUID());
 +    const copy = parent.clone();
 +    copy.id = uid;
 +    copy.deleteProperty(JMAP_ID_PROPERTY);
@@ -3109,32 +2525,18 @@ index 00000000..5e5552be
 +      copy.recurrenceInfo.modifyException(exception, true);
 +    }
 +    const js = await this.#toJmapObject(copy, events);
-+    try {
-+      await events.set({ create: { c1: js }, sendSchedulingMessages: false });
-+    } catch (error) {
-+      if (!isTemporary(error) || !lazy.isOutcomeUnknown(error)) {
-+        // It did not arrive, so there is nothing to look for next time.
-+        this.#notes.deleteMetaData(key);
-+      }
-+      throw error;
-+    }
-+    this.#notes.deleteMetaData(key);
++
++    await this.#write(events, record, "copy", {
++      create: { c1: js },
++      sendSchedulingMessages: false,
++    });
++    delete record.copy;
++    this.#records.save(record);
 +  }
 +
-+  /**
-+   * Send the changes of an event.
-+   *
-+   * @param {JmapTypeClient} events
-+   * @param {string} jmapId
-+   * @param {calIItemBase} parent - The changed (master) item.
-+   * @param {?calIItemBase} oldParent - What the user changed. Null when the
-+   *   change was kept for later.
-+   * @param {object} [options]
-+   * @param {boolean} [options.isUnnotified] - Whether this completes a new
-+   *   event that nobody is to get a message about.
-+   */
-+  async #update(events, jmapId, parent, oldParent, { isUnnotified = false } = {}) {
-+    let base = this.#getBase(jmapId);
++  async #update(events, record, parent, oldParent, isUnnotified = false) {
++    const jmapId = record.live;
++    const base = record.base;
 +    const isLate = !oldParent;
 +    const read = async () => {
 +      const { state, list } = await events.get([jmapId]);
@@ -3154,13 +2556,8 @@ index 00000000..5e5552be
 +      return { state, js: list[0] };
 +    };
 +    let latest = await read();
-+    base = this.#withArrivedChange(jmapId, parent.id, base, latest.js);
 +    if (isLate) {
-+      if (
-+        !base &&
-+        (this.#offlineStorage?.getMetaData(MISSED_METADATA_PREFIX + jmapId) ||
-+          (await this.#hasChangedOnServer(events, jmapId)))
-+      ) {
++      if (!base && (record.missed || (await this.#hasChangedOnServer(events, jmapId)))) {
 +        // An offline change made with a version that did not store what the
 +        // event was like before. There is no telling what the user changed,
 +        // so keep both.
@@ -3180,10 +2577,10 @@ index 00000000..5e5552be
 +    // reason to start: its guests would get a cancellation of something they
 +    // were never invited to. Nor is putting them back with Undo: that would
 +    // be their invitation. Any other change is told, as the user wants it.
-+    isUnnotified ||=
-+      this.#isUnnotified(parent.id, jmapId) && onlyChangesExcludedDates(parent, oldParent);
 +
-+    const wasKnown = this.#uidOf(jmapId) == parent.id;
++    isUnnotified ||=
++      record.notice == "unknown" ||
++      (record.notice == "silent" && onlyChangesExcludedDates(parent, oldParent));
 +    for (let attempt = 1; ; attempt++) {
 +      const patch = toJSCalendarPatch(parent, oldParent, latest.js);
 +      if (patchLosesTimezone(patch, parent, oldParent, latest.js)) {
@@ -3208,9 +2605,7 @@ index 00000000..5e5552be
 +        update: { [jmapId]: patch },
 +        // Also when the last guest was removed: that one gets a cancellation.
 +        sendSchedulingMessages:
-+          !isUnnotified &&
-+          !isPersonal &&
-+          (hasParticipants(parent) || hasParticipants(oldParent)),
++          !isUnnotified && !isPersonal && (hasParticipants(parent) || hasParticipants(oldParent)),
 +      };
 +      if (latest.state) {
 +        // Recheck the event and its calendar even for a title change. It
@@ -3218,97 +2613,22 @@ index 00000000..5e5552be
 +        args.ifInState = latest.state;
 +      }
 +      try {
-+        await events.set(args);
-+        if (args.sendSchedulingMessages) {
-+          this.#setNotified(parent.id, jmapId);
-+        }
++        const next = base
++          ? applyPatch(base, toJSCalendarPatch(parent, oldParent, base))
++          : applyPatch(latest.js, patch);
++        await this.#write(events, record, "update", args, next);
 +        break;
 +      } catch (error) {
 +        if (error.type == "stateMismatch" && attempt < MAX_SET_ATTEMPTS) {
 +          latest = await read();
 +          continue;
 +        }
-+        if (isTemporary(error) && lazy.isOutcomeUnknown(error)) {
-+          // The server may have it or not. What is sent later is compared
-+          // with what it had before, so a change back to that would not be
-+          // sent at all, and the server would keep this one.
-+          this.#notes.setMetaData(
-+            MAYBE_METADATA_PREFIX + jmapId,
-+            JSON.stringify({ patch, told: args.sendSchedulingMessages })
-+          );
-+        }
 +        throw error;
 +      }
 +    }
-+    if (wasKnown && this.#uidOf(jmapId) != parent.id) {
-+      // Read while the change was on its way: the event went right after it,
-+      // or another one has its UID now. That one stays as it is shown.
++    if (await this.hasOtherEventNow(parent)) {
++      this.resetLog();
 +      throw notThisEvent(parent);
-+    }
-+    // What a sync stored meanwhile has more than what we began with. And not
-+    // what the server has now, as our copy lacks what others changed.
-+    base = this.#getBase(jmapId);
-+    if (base) {
-+      this.#setBase(jmapId, applyPatch(base, toJSCalendarPatch(parent, oldParent, base)));
-+    }
-+  }
-+
-+  /**
-+   * A change whose answer never came may have arrived. If the server's event
-+   * has all of it, it did: our copy was made from the event with that change.
-+   *
-+   * @param {string} jmapId
-+   * @param {string} uid
-+   * @param {?object} base - The server's event our copy was made from.
-+   * @param {object} latest - The server's event now.
-+   * @returns {?object} The base to compare with from now on.
-+   */
-+  #withArrivedChange(jmapId, uid, base, latest) {
-+    const note = this.#notes.getMetaData(MAYBE_METADATA_PREFIX + jmapId);
-+    if (!note) {
-+      return base;
-+    }
-+    this.#notes.deleteMetaData(MAYBE_METADATA_PREFIX + jmapId);
-+    let patch = null;
-+    let told = false;
-+    try {
-+      ({ patch, told } = note == MAYBE_GONE ? {} : JSON.parse(note));
-+    } catch (e) {}
-+    if (!patch) {
-+      return base;
-+    }
-+    // The server counts the changes itself.
-+    delete patch.sequence;
-+    if (!sameJson(applyPatch(latest, patch), latest)) {
-+      return base;
-+    }
-+    if (told) {
-+      // And the guests were written to about it.
-+      this.#setNotified(uid, jmapId);
-+    }
-+    if (base) {
-+      base = applyPatch(base, patch);
-+      this.#setBase(jmapId, base);
-+    }
-+    return base;
-+  }
-+
-+  /**
-+   * Find out whether a change arrived whose answer never came, before
-+   * something is done that depends on it.
-+   *
-+   * @param {JmapTypeClient} events
-+   * @param {string} jmapId
-+   * @param {string} uid
-+   */
-+  async #resolveArrivedChange(events, jmapId, uid) {
-+    const note = this.#notes.getMetaData(MAYBE_METADATA_PREFIX + jmapId);
-+    if (!note || note == MAYBE_GONE) {
-+      return;
-+    }
-+    const { list } = await events.get([jmapId]);
-+    if (list.length) {
-+      this.#withArrivedChange(jmapId, uid, this.#getBase(jmapId), list[0]);
 +    }
 +  }
 +
@@ -3357,7 +2677,7 @@ index 00000000..5e5552be
 +   * @param {calIItemBase} newItem - An item, or one occurrence of a series.
 +   * @param {?calIItemBase} oldItem - Null when an offline change is sent.
 +   * @returns {Promise<{item: calIItemBase, shown: ?calIItemBase}>} The master
-+   *   item to store, and what to show instead of it: see #shownAfter.
++   *   item to store, and what to show instead of it.
 +   */
 +  async #modify(newItem, oldItem) {
 +    if (this.readOnly) {
@@ -3372,105 +2692,50 @@ index 00000000..5e5552be
 +      dropUnchangedException(parent, newItem.recurrenceId);
 +    }
 +    const oldParent = oldItem ? (oldItem.parentItem ?? oldItem) : null;
-+    // An invitation replaces all properties, so the old item has the id.
-+    const carriedId =
-+      parent.getProperty(JMAP_ID_PROPERTY) ?? oldParent?.getProperty(JMAP_ID_PROPERTY);
++
++    const { record, stored } = await this.#checked(parent, oldParent);
 +    const events = await this.#typeClient();
-+    let jmapId = await this.#eventIdOf(parent.id, carriedId);
-+    // The user deleted it, the answer never came, and then wanted it again
-+    // (see #beforeAdd). If it is gone, that was the user's own deletion.
-+    let isAddedAgain = false;
-+    if (jmapId) {
-+      if (parent.getProperty(JMAP_ID_PROPERTY) != jmapId) {
-+        parent = parent.clone();
-+        parent.setProperty(JMAP_ID_PROPERTY, jmapId);
-+      }
-+      isAddedAgain =
-+        !oldParent && this.#notes.getMetaData(MAYBE_METADATA_PREFIX + jmapId) == MAYBE_GONE;
++    const restoring = ["destroy", "detach"].includes(record.pending?.kind);
++    await this.#resolve(events, record);
++    if (record.live) {
++      parent = this.#bind(record, parent);
 +      try {
-+        await this.#update(events, jmapId, parent, oldParent);
++        await this.#update(events, record, parent, oldParent);
 +      } catch (error) {
 +        if (error.type != "notFound") {
 +          throw error;
 +        }
-+        // Deleted by someone else, and we had not heard of it.
-+        this.#setGone(jmapId);
-+        jmapId = null;
++        this.#records.absent(record);
 +      }
 +    }
-+    if (!jmapId) {
++    if (!record.live) {
 +      if (oldParent) {
-+        // The event this was made with is gone. Not created again, and not
-+        // sent to whatever has its UID now.
 +        throw notThisEvent(parent);
 +      }
-+      return {
-+        item: await this.#keepAsNew(events, parent, carriedId, isAddedAgain),
-+        shown: null,
-+      };
++      // Offline changes to a moved or replaced event are kept separately.
++      try {
++        return {
++          item: await this.#create(parent, { isPlayback: true, isChange: !restoring }),
++          shown: null,
++        };
++      } catch (error) {
++        if (!(error instanceof UidConflictError)) {
++          throw error;
++        }
++        await this.#saveAsCopy(events, parent);
++        this.resetLog();
++        return { item: parent, shown: null };
++      }
 +    }
 +    if (!this.#offlineStorage && oldItem) {
 +      await this.#memoryCalendar.modifyItem(parent, oldItem);
 +    }
++    // Undo has only its own edit, but show the changes of others as well.
++    const changed = oldParent && Object.keys(toJSCalendarPatch(oldParent, stored)).length;
 +    return {
 +      item: parent,
-+      shown: oldParent ? await this.#shownAfter(jmapId, parent, oldParent) : null,
++      shown: changed && record.base ? this.#asShown(record.base, stored) : null,
 +    };
-+  }
-+
-+  /**
-+   * A change that was made while offline, of an event that is gone since.
-+   * The user's event is kept: created again, or, when the server has another
-+   * event with its UID by now, as an event of its own. That other event is
-+   * not changed.
-+   *
-+   * Not so for an event that is gone by the user's own deletion, which was
-+   * taken back: that is added again like any other. One that is in another
-+   * calendar as well is then put back into this one (see #putBack).
-+   *
-+   * @param {JmapTypeClient} events
-+   * @param {calIItemBase} parent
-+   * @param {?string} carriedId
-+   * @param {boolean} [isAddedAgain] - Whether it is the Undo of a deletion.
-+   * @returns {Promise<calIItemBase>} The item to store.
-+   */
-+  async #keepAsNew(events, parent, carriedId, isAddedAgain = false) {
-+    const copy = parent.clone();
-+    if (carriedId && this.#goneUidOf(carriedId) != parent.id) {
-+      // Not an id of this event.
-+      copy.deleteProperty(JMAP_ID_PROPERTY);
-+    }
-+    try {
-+      return await this.#create(copy, { isPlayback: true, isChange: !isAddedAgain });
-+    } catch (error) {
-+      if (error.result != Ci.calIErrors.UID_CONFLICT) {
-+        throw error;
-+      }
-+      // #create has seen to it that the other event is read.
-+      await this.#saveAsCopy(events, parent);
-+      return parent;
-+    }
-+  }
-+
-+  /**
-+   * What to show after a change that was made with an older version of the
-+   * event: an Undo step, or a window that was open while the event changed.
-+   * Only what the user changed was sent. The item is from before the changes
-+   * of others, which must not look undone here.
-+   *
-+   * @param {string} jmapId
-+   * @param {calIItemBase} parent - The changed item.
-+   * @param {calIItemBase} oldParent
-+   * @returns {Promise<?calIItemBase>} Null if the item itself is right.
-+   */
-+  async #shownAfter(jmapId, parent, oldParent) {
-+    const stored = await this.#offlineStorage?.getItem(parent.id);
-+    // Not what the server has now, but our copy with this change.
-+    const base = stored && this.#getBase(jmapId);
-+    if (!base || !Object.keys(toJSCalendarPatch(oldParent, stored)).length) {
-+      return null;
-+    }
-+    return this.#asShown(base, stored);
 +  }
 +
 +  async deleteItem(item) {
@@ -3484,26 +2749,10 @@ index 00000000..5e5552be
 +    }
 +  }
 +
-+  /**
-+   * Called by calCachedCalendar after a deletion was done here, before it
-+   * removes what its cache has under the UID of the item. A sync can have
-+   * stored another event with that UID while the deletion was on its way.
-+   *
-+   * @param {calIItemBase} item - The item that was deleted.
-+   * @returns {Promise<boolean>} True if the cache has another event under
-+   *   the UID by now, which is to stay.
-+   */
 +  async hasOtherEventNow(item) {
 +    const parent = item.parentItem ?? item;
-+    if (parent != item && item.recurrenceId) {
-+      // One date of a series was taken out.
-+      return false;
-+    }
-+    // The event that was deleted is gone, so one that is known as an event
-+    // of this calendar is another one.
 +    const stored = await this.#offlineStorage?.getItem(parent.id);
-+    const storedId = stored?.getProperty(JMAP_ID_PROPERTY);
-+    return !!storedId && this.#uidOf(storedId) == parent.id;
++    return !!stored && !this.#same(this.#records.cached(stored), parent);
 +  }
 +
 +  /**
@@ -3516,15 +2765,19 @@ index 00000000..5e5552be
 +   * @returns {Promise<boolean>} True if the deletion is given up.
 +   */
 +  async #giveUpDeletion(item, error) {
-+    const isRefused = error.result
-+      ? error.result == Ci.calIErrors.CAL_IS_READONLY && !!this.getProperty("jmap.readOnlyByServer")
-+      : !isTemporary(error);
++    const isRefused =
++      error instanceof NotThisEventError ||
++      (error.result
++        ? error.result == Ci.calIErrors.CAL_IS_READONLY &&
++          !!this.getProperty("jmap.readOnlyByServer")
++        : !isTemporary(error));
 +    const parent = item.parentItem ?? item;
 +    const stored = isRefused && (await this.#offlineStorage?.getItem(parent.id));
 +    if (
 +      !stored ||
-+      (await this.#offlineStorage.QueryInterface(Ci.calIOfflineStorage).getItemOfflineFlag(stored)) !=
-+        Ci.calIChangeLog.OFFLINE_FLAG_DELETED_RECORD
++      (await this.#offlineStorage
++        .QueryInterface(Ci.calIOfflineStorage)
++        .getItemOfflineFlag(stored)) != Ci.calIChangeLog.OFFLINE_FLAG_DELETED_RECORD
 +    ) {
 +      return false;
 +    }
@@ -3553,42 +2806,18 @@ index 00000000..5e5552be
 +      await this.modifyItem(newParent, parent);
 +      return;
 +    }
++    // Deletion is idempotent. There is no row left to act on.
++    if (!(await this.backingCalendar.getItem(parent.id))) {
++      return;
++    }
 +    const events = await this.#typeClient();
-+    const carriedId = parent.getProperty(JMAP_ID_PROPERTY);
-+    // A deletion that was kept for later is only ever sent to the event it
-+    // was made of. An item of an older version can have an id that says
-+    // nothing (see #eventIdOf); then nothing is deleted, and the event that
-+    // the server has under the UID is shown again.
-+    const stored = await this.#offlineStorage?.getItem(parent.id);
-+    const isKept =
-+      !!stored &&
-+      (await this.#offlineStorage.QueryInterface(Ci.calIOfflineStorage).getItemOfflineFlag(stored)) ==
-+        Ci.calIChangeLog.OFFLINE_FLAG_DELETED_RECORD;
-+    const jmapId = await this.#eventIdOf(parent.id, carriedId, !isKept);
-+    if (jmapId) {
-+      // Whether the guests know the event can depend on it.
-+      await this.#resolveArrivedChange(events, jmapId, parent.id);
-+    }
-+    const isDeleted =
-+      !!jmapId &&
-+      // No cancellation of an event that nobody got an invitation to.
-+      (await this.#destroy(
-+        events,
-+        jmapId,
-+        hasParticipants(parent) && !this.#isUnnotified(parent.id, jmapId),
-+        parent.id,
-+        parent.title
-+      ));
-+    if (!isDeleted) {
-+      await this.#deletedNothing(parent, [carriedId, jmapId]);
-+    }
-+    const unsure = this.#getUnsure()[parent.id];
-+    if (unsure && !isDeleted) {
-+      // Nothing was deleted, but the server may have what was sent to create
-+      // the event again, without an answer. That is looked for and deleted.
-+      this.#setUnsure(parent.id, { ...unsure, deleted: true });
++
++    const { record } = await this.#checked(parent);
++    await this.#resolve(events, record);
++    if (record.live) {
++      await this.#destroy(events, record, parent.title);
 +    } else {
-+      this.#setUnsure(parent.id, null);
++      this.resetLog();
 +    }
 +    if (!this.#offlineStorage) {
 +      await this.#memoryCalendar.deleteItem(parent);
@@ -3596,56 +2825,14 @@ index 00000000..5e5552be
 +    this.observers.notify("onDeleteItem", [parent]);
 +  }
 +
-+  /**
-+   * The event an item means is not in this calendar any more, so nothing was
-+   * deleted on the server. calCachedCalendar now deletes what it has under
-+   * the UID of the item, which can be another event.
-+   *
-+   * @param {calIItemBase} parent
-+   * @param {Array<?string>} ids - The JMAP id the item has, and the one it
-+   *   meant.
-+   * @throws {NotThisEventError} If another event is shown under its UID.
-+   */
-+  async #deletedNothing(parent, ids) {
-+    const stored = await this.#offlineStorage?.getItem(parent.id);
-+    if (!stored) {
-+      // Nothing is shown under its UID, as the user wants it.
-+      return;
-+    }
-+    const storedId = stored.getProperty(JMAP_ID_PROPERTY) ?? null;
-+    if (!ids.some(id => (id ?? null) == storedId)) {
-+      throw notThisEvent(parent);
-+    }
-+    const flag = await this.#offlineStorage
-+      .QueryInterface(Ci.calIOfflineStorage)
-+      .getItemOfflineFlag(stored);
-+    if (flag == Ci.calIChangeLog.OFFLINE_FLAG_DELETED_RECORD) {
-+      // A deletion that waited while its event went. What the server has
-+      // under this UID by now was not stored meanwhile, so read it.
-+      this.resetLog();
-+    }
-+  }
-+
-+  /**
-+   * Delete an event on the server.
-+   *
-+   * @param {JmapTypeClient} events
-+   * @param {string} jmapId
-+   * @param {boolean} sendSchedulingMessages
-+   * @param {string} uid
-+   * @param {string} [title] - For the message to the user.
-+   * @returns {Promise<boolean>} False if the event was not in this calendar
-+   *   any more.
-+   * @throws {NotThisEventError} If the server has another event under the id.
-+   */
-+  async #destroy(events, jmapId, sendSchedulingMessages, uid, title = "") {
-+    let wasThere = false;
++  async #destroy(events, record, title = "") {
++    const { live: jmapId, uid } = record;
 +    try {
 +      for (let attempt = 1; ; attempt++) {
 +        // An event can be in several calendars. Then only take it out of this
 +        // one: the others keep it, and nobody gets a cancellation.
 +        const { state, list } = await events.get([jmapId], {
-+          properties: ["uid", "calendarIds"],
++          properties: ["uid", "calendarIds", "participants"],
 +        });
 +        if (!list.length) {
 +          break;
@@ -3667,6 +2854,9 @@ index 00000000..5e5552be
 +        const isElsewhere = Object.entries(list[0].calendarIds ?? {}).some(
 +          ([id, isIn]) => isIn && id != this.calendarId
 +        );
++
++        const sendSchedulingMessages =
++          record.notice == "invited" && !!Object.keys(list[0].participants ?? {}).length;
 +        const args = isElsewhere
 +          ? {
 +              update: { [jmapId]: { [`calendarIds/${this.#calendarKey}`]: null } },
@@ -3678,157 +2868,73 @@ index 00000000..5e5552be
 +          args.ifInState = state;
 +        }
 +        try {
-+          await events.set(args);
-+          wasThere = true;
-+          break;
++          await this.#write(events, record, isElsewhere ? "detach" : "destroy", args);
++          return;
 +        } catch (error) {
 +          if (error.type == "stateMismatch" && attempt < MAX_SET_ATTEMPTS) {
 +            continue;
-+          }
-+          if (isTemporary(error) && lazy.isOutcomeUnknown(error)) {
-+            // The server may have done it. If the user takes the deletion
-+            // back before that is known, the event is looked at again.
-+            this.#notes.setMetaData(MAYBE_METADATA_PREFIX + jmapId, MAYBE_GONE);
 +          }
 +          throw error;
 +        }
 +      }
 +    } catch (error) {
-+      // If it is already gone, finish the local delete.
 +      if (error.type != "notFound") {
 +        throw error;
 +      }
 +    }
-+    this.#setGone(jmapId);
-+    return wasThere;
++    this.resetLog();
++    this.#records.absent(record);
 +  }
++
 +  /** @returns {string} The id of this calendar as part of a patch path. */
 +  get #calendarKey() {
 +    return this.calendarId.replace(/~/g, "~0").replace(/\//g, "~1");
 +  }
 +
-+  /**
-+   * An item that is added was an event of this calendar before, and that
-+   * event is still on the server: it was in another calendar as well, so
-+   * deleting it here only took it out of this one, or someone moved it away.
-+   * Undo or Redo then puts it into this calendar again, instead of creating
-+   * a second event with its UID, which the server would refuse.
-+   *
-+   * Asked with the id that the item's event had last (see #idsOf) and that
-+   * is known as gone from here. That is in the cache, so it also works after
-+   * a restart for an item that waits to be sent.
-+   *
-+   * @param {JmapTypeClient} events
-+   * @param {calIItemBase} item
-+   * @param {?string} carriedId - The JMAP id the item has.
-+   * @returns {Promise<?string>} The JMAP id, or null if there is no such
-+   *   event.
-+   */
-+  async #putBack(events, item, carriedId) {
-+    const jmapId = this.#idsOf(item.id, carriedId).at(-1);
-+    if (!jmapId || this.#goneUidOf(jmapId) != item.id) {
-+      return null;
-+    }
-+    const { list } = await events.get([jmapId]);
-+    const js = list[0];
-+    if (!js || js.uid != item.id) {
-+      // Deleted everywhere.
-+      return null;
-+    }
-+    if (!this.#isHere(js)) {
-+      try {
-+        await events.set({
-+          update: { [jmapId]: { [`calendarIds/${this.#calendarKey}`]: true } },
-+          sendSchedulingMessages: false,
-+        });
-+      } catch (error) {
-+        if (isTemporary(error) && lazy.isOutcomeUnknown(error)) {
-+          // If the item is deleted here before that is known, the event is
-+          // taken out again: see #deleteUnsureEvents.
-+          this.#notes.setMetaData(
-+            MAYBE_METADATA_PREFIX + jmapId,
-+            JSON.stringify({ [MAYBE_BACK]: item.id })
-+          );
++  async #attach(events, record) {
++    const id = record.ids.at(-1);
++    for (let attempt = 1; ; attempt++) {
++      const { list, state } = await events.get([id]);
++      const js = list[0];
++      if (!js || js.uid != record.uid) {
++        if (record.moving) {
++          this.resetLog();
++          throw new UidConflictError(record.uid, true);
 +        }
-+        throw error;
++        return false;
 +      }
-+      js.calendarIds = { ...js.calendarIds, [this.calendarId]: true };
-+    }
-+    this.#notes.deleteMetaData(MAYBE_METADATA_PREFIX + jmapId);
-+    // What others changed meanwhile comes with the next sync.
-+    this.#setBase(jmapId, js);
-+    return jmapId;
-+  }
-+
-+  /**
-+   * An item that is added is an event of another calendar of this account:
-+   * it has the id of that event and its UID, and this calendar never had it.
-+   * The user moves it here. The server keeps one event of a UID in an
-+   * account and would refuse a second one, so the event is put into this
-+   * calendar as well. The calendar it comes from then takes it out of itself
-+   * when the move deletes it there (see #destroy). Nobody gets a message
-+   * about that, and the event keeps its id and what its guests answered.
-+   *
-+   * @param {JmapTypeClient} events
-+   * @param {calIItemBase} item
-+   * @param {?string} carriedId - The JMAP id the item has.
-+   * @returns {Promise<?string>} The JMAP id, or null if the item is no such
-+   *   event.
-+   */
-+  async #takeIn(events, item, carriedId) {
-+    if (!carriedId || this.#uidOf(carriedId) || this.#goneUidOf(carriedId)) {
-+      return null;
-+    }
-+    if (!this.#elsewhere(carriedId, item.id)) {
-+      // No calendar of this account shows it: a copy from a file, or an id
-+      // of another account. Nothing is asked for an id that means nothing.
-+      return null;
-+    }
-+    const { list } = await events.get([carriedId]);
-+    const js = list[0];
-+    if (!js || js.uid != item.id || this.#isHere(js)) {
-+      return null;
-+    }
-+    try {
-+      await events.set({
-+        update: { [carriedId]: { [`calendarIds/${this.#calendarKey}`]: true } },
-+        sendSchedulingMessages: false,
-+      });
-+    } catch (error) {
-+      if (isTemporary(error) && lazy.isOutcomeUnknown(error)) {
-+        // As in #putBack.
-+        this.#notes.setMetaData(
-+          MAYBE_METADATA_PREFIX + carriedId,
-+          JSON.stringify({ [MAYBE_BACK]: item.id })
++      if (this.#isHere(js)) {
++        this.#records.live(record, js);
++        return true;
++      }
++      const membership = { [`calendarIds/${this.#calendarKey}`]: true };
++      if (record.moving) {
++        if (!js.calendarIds?.[record.moving]) {
++          this.resetLog();
++          throw new UidConflictError(record.uid, true);
++        }
++        const key = record.moving.replace(/~/g, "~0").replace(/\//g, "~1");
++        membership[`calendarIds/${key}`] = null;
++      }
++      try {
++        await this.#write(
++          events,
++          record,
++          "attach",
++          {
++            update: { [id]: membership },
++            ifInState: state,
++            sendSchedulingMessages: false,
++          },
++          applyPatch(js, membership)
 +        );
-+      }
-+      throw error;
-+    }
-+    js.calendarIds = { ...js.calendarIds, [this.calendarId]: true };
-+    this.#setBase(carriedId, js);
-+    return carriedId;
-+  }
-+
-+  /**
-+   * @param {string} jmapId
-+   * @param {string} uid
-+   * @returns {?CalJmapCalendar} Another calendar of this account that shows
-+   *   this event now. Its base (see #getBase) is what the user saw of it.
-+   */
-+  #elsewhere(jmapId, uid) {
-+    for (const calendar of cal.manager.getCalendars()) {
-+      const cached = calendar.wrappedJSObject;
-+      const other = cached?.mUncachedCalendar?.wrappedJSObject ?? cached;
-+      if (
-+        other instanceof CalJmapCalendar &&
-+        other != this &&
-+        other.serverKey == this.serverKey &&
-+        other.#uidOf(jmapId) == uid
-+      ) {
-+        return other;
++        return true;
++      } catch (error) {
++        if (error.type != "stateMismatch" || attempt == MAX_SET_ATTEMPTS) {
++          throw error;
++        }
 +      }
 +    }
-+    return null;
 +  }
 +
 +  async getItem(id) {
@@ -3891,7 +2997,10 @@ index 00000000..5e5552be
 +    }
 +    const fmt = dt => {
 +      const utc = dt.getInTimezone(cal.dtz.UTC);
-+      return cal.dtz.toRFC3339(utc).replace(/\.\d+/, "").replace(/\+00:00$/, "Z");
++      return cal.dtz
++        .toRFC3339(utc)
++        .replace(/\.\d+/, "")
++        .replace(/\+00:00$/, "Z");
 +    };
 +    const result = await client.call(
 +      "Principal/getAvailability",
@@ -3922,7 +3031,7 @@ index 00000000..5e5552be
 +}
 diff --git a/calendar/providers/jmap/CalJmapProvider.sys.mjs b/calendar/providers/jmap/CalJmapProvider.sys.mjs
 new file mode 100644
-index 00000000..488255b3
+index 00000000..7bbe873f
 --- /dev/null
 +++ b/calendar/providers/jmap/CalJmapProvider.sys.mjs
 @@ -0,0 +1,315 @@
@@ -3936,11 +3045,11 @@ index 00000000..488255b3
 + */
 +
 +import { cal } from "resource:///modules/calendar/calUtils.sys.mjs";
++import { hasUnsettledEvents } from "resource:///modules/JmapEventRecords.sys.mjs";
 +import {
 +  calendarIsWritable,
 +  makeJmapCalendarUri,
 +  parseJmapCalendarUri,
-+  UNSURE_METADATA_KEY,
 +} from "resource:///modules/CalJmapCalendar.sys.mjs";
 +
 +const lazy = {};
@@ -4078,7 +3187,7 @@ index 00000000..488255b3
 +  try {
 +    // An event that was sent without an answer and then deleted here is in
 +    // no list. It may still have to be deleted on its server.
-+    if (Object.keys(JSON.parse(cache.getMetaData(UNSURE_METADATA_KEY) || "{}")).length) {
++    if (hasUnsettledEvents(cache)) {
 +      return true;
 +    }
 +    for (const flag of ["CREATED", "MODIFIED", "DELETED"]) {
@@ -4241,6 +3350,321 @@ index 00000000..488255b3
 +    return detectJmapCalendars(server.key);
 +  },
 +};
+diff --git a/calendar/providers/jmap/JmapEventRecords.sys.mjs b/calendar/providers/jmap/JmapEventRecords.sys.mjs
+new file mode 100644
+index 00000000..f013c7ef
+--- /dev/null
++++ b/calendar/providers/jmap/JmapEventRecords.sys.mjs
+@@ -0,0 +1,309 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++/**
++ * A record starts local (no ids), becomes live on creation or discovery,
++ * and becomes absent on removal. Restore makes it live again, possibly
++ * under a new id. Only a live record can be edited or removed.
++ *
++ * Before a write, pending holds the request. An answer or reconciliation
++ * commits its effect or clears it without changing the base. No answer
++ * leaves it pending, including across restart. A refused offline version
++ * waits for another edit. A cancellation can outlive the last cache row.
++ * A silent record becomes invited only on evidence of a sent notification.
++ * With uncertain delivery normal writes stay silent.
++ */
++const PREFIX = "jmap-event:";
++
++/**
++ * @param {any} a
++ * @param {any} b
++ * @returns {boolean} Whether two JSON values are the same, in whatever order
++ *   their properties are.
++ */
++export function sameJson(a, b) {
++  if (a === b) {
++    return true;
++  }
++  if (!a || !b || typeof a != "object" || typeof b != "object") {
++    return false;
++  }
++  if (Array.isArray(a) != Array.isArray(b)) {
++    return false;
++  }
++  const keys = Object.keys(a);
++  return (
++    keys.length == Object.keys(b).length &&
++    keys.every(key => Object.hasOwn(b, key) && sameJson(a[key], b[key]))
++  );
++}
++
++export function hasUnsettledEvents(storage) {
++  if (Object.keys(JSON.parse(storage.getMetaData("jmap-unsure") || "{}")).length) {
++    return true;
++  }
++  return storage.getAllMetaDataIds().some(key => {
++    if (key.startsWith("jmap-maybe:")) {
++      return true;
++    }
++    if (!key.startsWith(PREFIX)) {
++      return false;
++    }
++    const record = JSON.parse(storage.getMetaData(key));
++    return record.pending || record.cancel || record.copy;
++  });
++}
++
++export class JmapEventRecords {
++  #storage;
++  #records = new Map();
++  #byId = new Map();
++  #old;
++
++  constructor(storage) {
++    this.#storage = storage;
++    const keys = storage?.getAllMetaDataIds() ?? [];
++    for (const key of keys) {
++      if (key.startsWith(PREFIX)) {
++        const record = JSON.parse(storage.getMetaData(key));
++        this.#index(record);
++      }
++    }
++    this.#old = new Set(this.#records.keys());
++    this.#upgrade(keys);
++  }
++
++  #index(record) {
++    this.#records.set(record.key, record);
++    for (const id of record.ids) {
++      this.#byId.set(id, record.key);
++    }
++  }
++
++  all() {
++    return this.#records.values();
++  }
++
++  get(key) {
++    return this.#records.get(key);
++  }
++
++  byId(id) {
++    return this.get(this.#byId.get(id));
++  }
++
++  make(uid, notice = "invited", key = Services.uuid.generateUUID().toString()) {
++    const record = { key, uid, ids: [], live: null, base: null, notice, pending: null };
++    this.save(record);
++    return record;
++  }
++
++  save(record) {
++    if (this.#storage) {
++      const name = PREFIX + record.key;
++      const value = JSON.stringify(record);
++      this.#storage.setMetaData(name, value);
++      // A storage backend can log a failed insert without throwing.
++      if (this.#storage.getMetaData(name) !== value) {
++        throw new Error("Could not save the calendar change");
++      }
++    }
++    this.#index(record);
++    this.#old.delete(record.key);
++  }
++
++  live(record, js) {
++    if (record.uid != js.uid || !js.id) {
++      throw new Error("Unexpected calendar event");
++    }
++    if (!record.ids.includes(js.id)) {
++      record.ids.push(js.id);
++    }
++    record.live = js.id;
++    record.base = js;
++    delete record.missed;
++    this.save(record);
++  }
++
++  absent(record) {
++    record.live = null;
++    record.base = null;
++    delete record.missed;
++    this.save(record);
++  }
++
++  begin(record, kind, args) {
++    if (record.pending || (!record.live && ["update", "destroy", "detach"].includes(kind))) {
++      throw new Error("Unsettled calendar change");
++    }
++    record.pending = { kind, args };
++    this.save(record);
++  }
++
++  finish(record, js = null, removed = false) {
++    const { args } = record.pending;
++    if (js && args.sendSchedulingMessages) {
++      record.notice = "invited";
++    }
++    record.pending = null;
++    if (removed) {
++      delete record.cancel;
++      this.absent(record);
++    } else if (js) {
++      this.live(record, js);
++    } else {
++      this.save(record);
++    }
++  }
++
++  // There is no Undo stack after a restart. Keep anything the cache
++  // still refers to, even a row hidden by a pending deletion.
++  async prune() {
++    for (const key of this.#old) {
++      const r = this.get(key);
++      if (r.live || r.pending || r.cancel || r.copy || r.refused != null) {
++        continue;
++      }
++      const item = await this.#storage.getItem(r.uid);
++      if (item && (!item.wrappedJSObject.mJmapKey || item.wrappedJSObject.mJmapKey == key)) {
++        continue;
++      }
++      if (this.#old.has(key)) {
++        this.#storage.deleteMetaData(PREFIX + key);
++        this.#records.delete(key);
++        for (const id of r.ids) {
++          this.#byId.delete(id);
++        }
++      }
++    }
++    this.#old.clear();
++  }
++
++  // Old cache rows have no private key. Bind by their own server id,
++  // or by the imported local creation if there was no server id yet.
++  cached(item) {
++    const raw = item.wrappedJSObject;
++    if (raw.mJmapKey) {
++      return this.get(raw.mJmapKey);
++    }
++    const id = item.getProperty("X-JMAP-ID");
++    let r = this.byId(id);
++    if (r?.uid != item.id) {
++      r = null;
++    }
++    if (!id) {
++      r = Array.from(this.all()).find(other => other.uid == item.id && other.imported);
++    }
++    if (!r) {
++      r = this.make(item.id);
++      if (!id) {
++        r.imported = true;
++        this.save(r);
++      }
++    }
++    raw.mJmapKey = r.key;
++    return r;
++  }
++
++  // Import notes before playback, which can precede the first sync. Do
++  // not erase any until the entire conversion has reached the database.
++  #upgrade(keys) {
++    const legacy = keys.filter(key =>
++      /^jmap-(?:(?:id|gone|base|missed|maybe|unnotified|added|copy):|(?:unsure|refused)$)/.test(key)
++    );
++    if (!legacy.length) {
++      return;
++    }
++    const read = key => this.#storage.getMetaData(key);
++    const json = key => JSON.parse(read(key) || "null");
++    const unsure = json("jmap-unsure") ?? {};
++    const refused = json("jmap-refused") ?? {};
++    const uids = new Set([...Object.keys(unsure), ...Object.keys(refused)]);
++    for (const key of legacy) {
++      const [prefix] = key.split(":");
++      const id = key.slice(prefix.length + 1);
++      if (["jmap-unnotified", "jmap-added", "jmap-copy"].includes(prefix)) {
++        uids.add(id);
++        continue;
++      }
++      if (!id) {
++        continue;
++      }
++      const live = read("jmap-id:" + id);
++      const base = json("jmap-base:" + id);
++      const value = read("jmap-maybe:" + id);
++      const maybe = value && value != "gone" ? JSON.parse(value) : null;
++      const uid = live || read("jmap-gone:" + id) || base?.uid || maybe?.back;
++      if (!uid || this.byId(id)) {
++        continue;
++      }
++      const r = this.make(uid);
++      r.ids.push(id);
++      r.live = live ? id : null;
++      r.base = base;
++      r.missed = !!read("jmap-missed:" + id);
++      if (value == "gone") {
++        r.pending = { kind: "destroy", args: { destroy: [id] } };
++      } else if (maybe?.patch) {
++        r.pending = {
++          kind: "update",
++          args: { update: { [id]: maybe.patch }, sendSchedulingMessages: !!maybe.told },
++        };
++      } else if (maybe?.back) {
++        r.pending = {
++          kind: "attach",
++          args: { update: { [id]: {} }, sendSchedulingMessages: false },
++        };
++        r.cancel = "ifMissing";
++      }
++      this.save(r);
++    }
++    for (const uid of uids) {
++      const sent = Object.hasOwn(unsure, uid) && unsure[uid];
++      const mark = read("jmap-unnotified:" + uid);
++      const matches = Array.from(this.all()).filter(r => r.uid == uid);
++      const marked = matches.find(r => r.ids.includes(mark));
++      const carried = matches.find(r => r.ids.includes(sent?.carried));
++      const current = matches.find(r => r.live);
++      const added = json("jmap-added:" + uid);
++      let r =
++        carried ??
++        (added && matches.find(m => m.ids.includes(added.id))) ??
++        matches.find(m => m.imported) ??
++        current ??
++        marked ??
++        matches.at(-1);
++      // A live id can coexist with the unanswered creation of an
++      // unrelated event. A matching UID or title is insufficient.
++      if (!r || (sent && r.live && !carried && !sameJson(r.base, { ...sent.js, id: r.live }))) {
++        r = this.make(uid);
++      }
++      r.imported = true;
++      if (mark == "new" || mark == "1" || sent?.silent) {
++        r.notice = "silent";
++      } else if (marked) {
++        marked.notice = "silent";
++        this.save(marked);
++      }
++      if (sent) {
++        if (!r.live) {
++          r.pending = {
++            kind: "create",
++            args: { create: { c1: sent.js }, sendSchedulingMessages: !sent.silent },
++          };
++        }
++        r.cancel = sent.deleted ? "ifMissing" : false;
++      }
++      if (Object.hasOwn(refused, uid)) {
++        r.refused = refused[uid];
++      }
++      r.added = added;
++      r.copy = read("jmap-copy:" + uid);
++      this.save(r);
++    }
++    for (const key of legacy) {
++      this.#storage.deleteMetaData(key);
++    }
++  }
++}
 diff --git a/calendar/providers/jmap/JmapJSCalendar.sys.mjs b/calendar/providers/jmap/JmapJSCalendar.sys.mjs
 new file mode 100644
 index 00000000..9fc1cf46
@@ -6211,10 +5635,10 @@ index 00000000..8728ccb1
 +]
 diff --git a/calendar/providers/jmap/moz.build b/calendar/providers/jmap/moz.build
 new file mode 100644
-index 00000000..c34dcedd
+index 00000000..00908a42
 --- /dev/null
 +++ b/calendar/providers/jmap/moz.build
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,21 @@
 +# This Source Code Form is subject to the terms of the Mozilla Public
 +# License, v. 2.0. If a copy of the MPL was not distributed with this
 +# file, You can obtain one at http://mozilla.org/MPL/2.0/.
@@ -6222,6 +5646,7 @@ index 00000000..c34dcedd
 +EXTRA_JS_MODULES += [
 +    "CalJmapCalendar.sys.mjs",
 +    "CalJmapProvider.sys.mjs",
++    "JmapEventRecords.sys.mjs",
 +    "JmapJSCalendar.sys.mjs",
 +]
 +
@@ -6252,12 +5677,44 @@ index 00000000..a7a3e5c0
 +do_get_profile();
 +
 +// The timezone service starts on first use, as in calendar/test/unit.
+diff --git a/calendar/providers/jmap/test/legacy-event-notes.json b/calendar/providers/jmap/test/legacy-event-notes.json
+new file mode 100644
+index 00000000..494baa62
+--- /dev/null
++++ b/calendar/providers/jmap/test/legacy-event-notes.json
+@@ -0,0 +1,26 @@
++{
++  "jmap-added:again": "{\"@type\":\"Event\",\"uid\":\"again\",\"title\":\"again\",\"start\":\"2026-11-09T10:00:00\",\"duration\":\"PT1H\",\"freeBusyStatus\":\"busy\",\"showWithoutTime\":false,\"timeZone\":\"Etc/UTC\"}",
++  "jmap-base:srv1": "{\"@type\":\"Event\",\"uid\":\"quiet\",\"title\":\"quiet\",\"start\":\"2026-11-09T10:00:00\",\"duration\":\"PT1H\",\"freeBusyStatus\":\"busy\",\"showWithoutTime\":false,\"timeZone\":\"Etc/UTC\",\"organizerCalendarAddress\":\"mailto:me@example.com\",\"participants\":{\"p1\":{\"@type\":\"Participant\",\"calendarAddress\":\"mailto:me@example.com\",\"roles\":{\"owner\":true}},\"p2\":{\"@type\":\"Participant\",\"calendarAddress\":\"mailto:ann@example.com\",\"roles\":{\"required\":true}}},\"calendarIds\":{\"cal1\":true},\"id\":\"srv1\"}",
++  "jmap-base:srv2": "{\"@type\":\"Event\",\"uid\":\"edit\",\"title\":\"edit\",\"start\":\"2026-11-09T10:00:00\",\"duration\":\"PT1H\",\"freeBusyStatus\":\"busy\",\"showWithoutTime\":false,\"timeZone\":\"Etc/UTC\",\"calendarIds\":{\"cal1\":true},\"id\":\"srv2\"}",
++  "jmap-base:srv3": "{\"@type\":\"Event\",\"uid\":\"refuse\",\"title\":\"refuse\",\"start\":\"2026-11-09T10:00:00\",\"duration\":\"PT1H\",\"freeBusyStatus\":\"busy\",\"showWithoutTime\":false,\"timeZone\":\"Etc/UTC\",\"calendarIds\":{\"cal1\":true},\"id\":\"srv3\"}",
++  "jmap-base:srv8": "{\"@type\":\"Event\",\"uid\":\"new\",\"title\":\"new\",\"start\":\"2026-11-09T10:00:00\",\"duration\":\"PT1H\",\"freeBusyStatus\":\"busy\",\"showWithoutTime\":false,\"timeZone\":\"Etc/UTC\",\"organizerCalendarAddress\":\"mailto:me@example.com\",\"participants\":{\"p1\":{\"@type\":\"Participant\",\"calendarAddress\":\"mailto:me@example.com\",\"roles\":{\"owner\":true}},\"p2\":{\"@type\":\"Participant\",\"calendarAddress\":\"mailto:ann@example.com\",\"roles\":{\"required\":true}}},\"calendarIds\":{\"cal1\":true},\"id\":\"srv8\"}",
++  "jmap-cache-version": "2",
++  "jmap-calendarevent-state": "16",
++  "jmap-copy:copy": "d284d7e2-2e24-43bf-97de-5ada7d34af96",
++  "jmap-copy:miss": "d2dec8ab-d1f7-4d40-8bd0-e8c0d29ca2c4",
++  "jmap-gone:srv5": "again",
++  "jmap-gone:srv6": "copy",
++  "jmap-gone:srv7": "remove",
++  "jmap-id:srv1": "quiet",
++  "jmap-id:srv2": "edit",
++  "jmap-id:srv3": "refuse",
++  "jmap-id:srv4": "miss",
++  "jmap-id:srv8": "new",
++  "jmap-maybe:srv2": "{\"patch\":{\"title\":\"Local\"},\"told\":false}",
++  "jmap-maybe:srv8": "{\"patch\":{\"participants\":{\"p1\":{\"@type\":\"Participant\",\"calendarAddress\":\"mailto:me@example.com\",\"roles\":{\"owner\":true}},\"p2\":{\"@type\":\"Participant\",\"calendarAddress\":\"mailto:ann@example.com\",\"roles\":{\"required\":true}}}},\"told\":false}",
++  "jmap-missed:srv4": "1",
++  "jmap-refused": "{\"refuse\":-824173450}",
++  "jmap-unnotified:new": "new",
++  "jmap-unnotified:quiet": "srv1",
++  "jmap-unsure": "{\"new\":{\"js\":{\"@type\":\"Event\",\"uid\":\"new\",\"title\":\"new\",\"start\":\"2026-11-09T10:00:00\",\"duration\":\"PT1H\",\"freeBusyStatus\":\"busy\",\"showWithoutTime\":false,\"timeZone\":\"Etc/UTC\",\"organizerCalendarAddress\":\"mailto:me@example.com\",\"participants\":{\"p1\":{\"@type\":\"Participant\",\"calendarAddress\":\"mailto:me@example.com\",\"roles\":{\"owner\":true}},\"p2\":{\"@type\":\"Participant\",\"calendarAddress\":\"mailto:ann@example.com\",\"roles\":{\"required\":true}}},\"calendarIds\":{\"cal1\":true}},\"silent\":true,\"carried\":null},\"again\":{\"js\":{\"@type\":\"Event\",\"uid\":\"again\",\"title\":\"again\",\"start\":\"2026-11-09T10:00:00\",\"duration\":\"PT1H\",\"freeBusyStatus\":\"busy\",\"showWithoutTime\":false,\"timeZone\":\"Etc/UTC\",\"calendarIds\":{\"cal1\":true}},\"silent\":false,\"carried\":\"srv5\"}}"
++}
 diff --git a/calendar/providers/jmap/test/test_jmapCalendar.js b/calendar/providers/jmap/test/test_jmapCalendar.js
 new file mode 100644
-index 00000000..f94193d7
+index 00000000..c9d023b6
 --- /dev/null
 +++ b/calendar/providers/jmap/test/test_jmapCalendar.js
-@@ -0,0 +1,3868 @@
+@@ -0,0 +1,4125 @@
 +/* Any copyright is dedicated to the Public Domain.
 + * http://creativecommons.org/publicdomain/zero/1.0/ */
 +
@@ -6669,6 +6126,31 @@ index 00000000..f94193d7
 +  }
 +}
 +
++// Inspect the persisted record, including after a second provider has
++// reopened the same cache. The former per-field notes no longer exist.
++function records(storage = provider().offlineStorage) {
++  return storage.getAllMetaDataIds()
++    .filter(key => key.startsWith("jmap-event:"))
++    .map(key => JSON.parse(storage.getMetaData(key)));
++}
++
++function goneUid(id) {
++  return records().find(r => r.ids.includes(id) && r.live != id)?.uid ?? null;
++}
++
++function isSilent(uid) {
++  return records().some(r => r.uid == uid && r.notice == "silent");
++}
++
++// Simulate the same incomplete or inconsistent metadata in the new format.
++function changeRecord(id, change) {
++  const storage = provider().offlineStorage;
++  const record = records(storage).find(r => r.live == id);
++  change(record);
++  storage.setMetaData("jmap-event:" + record.key, JSON.stringify(record));
++  provider().offlineStorage = storage;
++}
++
 +function provider() {
 +  return calendar.wrappedJSObject.mUncachedCalendar.wrappedJSObject;
 +}
@@ -6715,8 +6197,8 @@ index 00000000..f94193d7
 +  await sync();
 +  // Older versions did not store the server's version.
 +  const storage = provider().offlineStorage;
-+  storage.deleteMetaData(`jmap-base:${id}`);
-+  storage.deleteMetaData(`jmap-base:${otherId}`);
++  changeRecord(id, r => (r.base = null));
++  changeRecord(otherId, r => (r.base = null));
 +  await whileOffline(() => edit("upgraded", item => (item.title = "New")));
 +  server.patch(id, { start: "2026-11-12T15:00:00" });
 +  await sync();
@@ -6725,7 +6207,7 @@ index 00000000..f94193d7
 +
 +  storage.deleteMetaData("jmap-cache-version");
 +  await sync();
-+  Assert.ok(storage.getMetaData(`jmap-base:${otherId}`), "read again after the upgrade");
++  Assert.ok(records(storage).find(r => r.live == otherId)?.base, "read again after the upgrade");
 +  Assert.equal(storage.getMetaData("jmap-cache-version"), "2");
 +});
 +
@@ -6992,8 +6474,8 @@ index 00000000..f94193d7
 +    await edit("no-conflict", item => (item.title = "Mine"));
 +  });
 +  // Older versions did not store the server's version.
-+  provider().offlineStorage.deleteMetaData(`jmap-base:${changedId}`);
-+  provider().offlineStorage.deleteMetaData(`jmap-base:${quietId}`);
++  changeRecord(changedId, r => (r.base = null));
++  changeRecord(quietId, r => (r.base = null));
 +  server.patch(changedId, { start: "2026-11-12T15:00:00" });
 +  await sync();
 +  Assert.equal(onServer("no-conflict").title, "Mine", "nobody else changed it");
@@ -7239,7 +6721,7 @@ index 00000000..f94193d7
 +  await sync();
 +  await whileOffline(() => edit("missed", item => (item.title = "Mine too")));
 +  // Older versions did not store the server's version.
-+  provider().offlineStorage.deleteMetaData(`jmap-base:${id}`);
++  changeRecord(id, r => (r.base = null));
 +  server.patch(id, { start: "2026-11-12T15:00:00" });
 +  // The change can't be sent, but the sync works and moves the state on.
 +  server.error = new JmapNetworkError("Connection refused");
@@ -7487,7 +6969,7 @@ index 00000000..f94193d7
 +  await whileOffline(() => edit("upgrade-gap", item => (item.title = "Mine after upgrade")));
 +  // As stored by an older version.
 +  const storage = provider().offlineStorage;
-+  storage.deleteMetaData(`jmap-base:${id}`);
++  changeRecord(id, r => (r.base = null));
 +  storage.deleteMetaData("jmap-cache-version");
 +  // The change can't be sent for now.
 +  server.error = new JmapNetworkError("Connection refused");
@@ -7541,7 +7023,7 @@ index 00000000..f94193d7
 +  stored = await calendar.getItem("from-file-offline");
 +  Assert.ok(!stored.icalString.includes("UNNOTIFIED"), "not kept in the item");
 +  Assert.ok(
-+    provider().offlineStorage.getMetaData("jmap-unnotified:from-file-offline"),
++    isSilent("from-file-offline"),
 +    "but beside it, also over a restart"
 +  );
 +  await sync();
@@ -7595,7 +7077,7 @@ index 00000000..f94193d7
 +    "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:ann@example.com",
 +  ];
 +  const silent = uid => cal.provider.unnotified(calendar, makeEvent(uid, guests));
-+  const mark = uid => provider().offlineStorage.getMetaData(`jmap-unnotified:${uid}`);
++  const mark = uid => isSilent(uid);
 +  const destroyed = id => server.sent.findLast(args => args.destroy?.includes(id));
 +  const lose = async body => {
 +    server.error = new JmapNetworkError("Timed out");
@@ -7907,7 +7389,7 @@ index 00000000..f94193d7
 +    await calendar.addItem(makeEvent(uid));
 +    const ownId = onServer(uid).id;
 +    await giveWrongId(uid);
-+    provider().offlineStorage.setMetaData(`jmap-id:${originalId}`, uid);
++    changeRecord(ownId, r => (r.live = originalId));
 +    const item = await calendar.getItem(uid);
 +    let told;
 +    if (mode == "online") {
@@ -8034,14 +7516,14 @@ index 00000000..f94193d7
 +    Assert.equal((await shown(uid))?.title, "From elsewhere", `${mode}: the new event is shown`);
 +    if (mode == "restart") {
 +      Assert.equal(
-+        provider().offlineStorage.getMetaData(`jmap-gone:${firstId}`),
++        goneUid(firstId),
 +        uid,
 +        "the id that is gone is noted while an Undo step can have it"
 +      );
 +      restart();
 +      await sync();
 +      Assert.equal(
-+        provider().offlineStorage.getMetaData(`jmap-gone:${firstId}`),
++        goneUid(firstId),
 +        null,
 +        "and forgotten after a restart, when no Undo step is left"
 +      );
@@ -8103,7 +7585,7 @@ index 00000000..f94193d7
 +      Assert.equal(onServer(uid)?.id, otherId, `${mode}: nothing is deleted by the first try`);
 +      Assert.equal(await flagOf(uid), OFFLINE_DELETED, `${mode}: the deletion still waits`);
 +      if (mode == "restart") {
-+        const note = () => provider().offlineStorage.getMetaData(`jmap-gone:${firstId}`);
++        const note = () => goneUid(firstId);
 +        Assert.equal(note(), uid, `${mode}: the id is known to be gone`);
 +        restart();
 +        // The first sync forgets the ids that are gone, but not this one.
@@ -8390,7 +7872,7 @@ index 00000000..f94193d7
 + */
 +add_task(async function test_what_is_kept_about_ids_that_are_gone() {
 +  const gone = storage =>
-+    storage.getAllMetaDataIds().filter(key => key.startsWith("jmap-gone:"));
++    records(storage).flatMap(r => r.ids.filter(id => r.live != id));
 +  const uid = "gone-notes";
 +  await calendar.addItem(makeEvent(uid));
 +  const ids = [onServer(uid).id];
@@ -8405,12 +7887,12 @@ index 00000000..f94193d7
 +  await calendar.deleteItem(await calendar.getItem(uid));
 +  Assert.ok(!onServer(uid));
 +  for (const id of ids) {
-+    Assert.ok(gone(provider().offlineStorage).includes(`jmap-gone:${id}`), "noted for Undo");
++    Assert.ok(gone(provider().offlineStorage).includes(id), "noted for Undo");
 +  }
 +  restart();
 +  await sync();
 +  for (const id of ids) {
-+    Assert.ok(!gone(provider().offlineStorage).includes(`jmap-gone:${id}`), "not after a restart");
++    Assert.ok(!gone(provider().offlineStorage).includes(id), "not after a restart");
 +  }
 +  // The status of the calendar is that of the last sync.
 +  const { changesSince } = server;
@@ -8446,7 +7928,7 @@ index 00000000..f94193d7
 +add_task(async function test_date_taken_out_of_a_series_nobody_was_told_about() {
 +  const manager = CalTransactionManager.getInstance();
 +  const uid = "silent-series";
-+  const mark = () => provider().offlineStorage.getMetaData(`jmap-unnotified:${uid}`);
++  const mark = () => isSilent(uid);
 +  const day = n => cal.createDateTime(`202611${n}T100000Z`);
 +  const withoutDay = (item, n) => {
 +    const changed = item.clone();
@@ -8516,7 +7998,7 @@ index 00000000..f94193d7
 +  const day = n => cal.createDateTime(`202611${n}T100000Z`);
 +  for (const mode of ["online", "sent-later", "restart"]) {
 +    const uid = `silent-series-undo-${mode}`;
-+    const mark = () => provider().offlineStorage.getMetaData(`jmap-unnotified:${uid}`);
++    const mark = () => isSilent(uid);
 +    const excluded = () => Object.keys(onServer(uid).recurrenceOverrides ?? {}).length;
 +    await calendar.addItem(
 +      cal.provider.unnotified(
@@ -9597,7 +9079,7 @@ index 00000000..f94193d7
 +  const manager = CalTransactionManager.getInstance();
 +  for (const mode of ["undo", "undo-redo-undo", "restart"]) {
 +    const uid = `silent-series-unsent-${mode}`;
-+    const mark = () => provider().offlineStorage.getMetaData(`jmap-unnotified:${uid}`);
++    const mark = () => isSilent(uid);
 +    await calendar.addItem(
 +      cal.provider.unnotified(
 +        calendar,
@@ -9731,8 +9213,11 @@ index 00000000..f94193d7
 +    // What the older version left: the other event is the one of this UID,
 +    // and nothing is known about the id the deletion has.
 +    const storage = provider().offlineStorage;
-+    storage.deleteMetaData(`jmap-id:${firstId}`);
-+    storage.deleteMetaData(`jmap-gone:${firstId}`);
++    changeRecord(firstId, r => {
++      r.ids = [];
++      r.live = null;
++      r.base = null;
++    });
 +    storage.setMetaData(`jmap-id:${otherId}`, uid);
 +    if (mode == "restart") {
 +      restart();
@@ -9872,7 +9357,7 @@ index 00000000..f94193d7
 +    await calendar.addItem(cal.provider.unnotified(calendar, makeEvent(uid, MEETING_GUESTS)));
 +    await sync();
 +    const first = onServer(uid);
-+    Assert.ok(provider().offlineStorage.getMetaData(`jmap-unnotified:${uid}`));
++    Assert.ok(isSilent(uid));
 +    // Removed elsewhere, and a meeting made with that UID whose guests were
 +    // written to.
 +    server.remove(first.id);
@@ -10126,13 +9611,241 @@ index 00000000..f94193d7
 +    cal.manager.unregisterCalendar(target);
 +  }
 +});
-\ No newline at end of file
++
++add_task(async function test_private_identity() {
++  const uid = "private-key";
++  const transaction = new CalAddTransaction(
++    cal.provider.unnotified(calendar, makeEvent(uid, MEETING_GUESTS)),
++    calendar,
++    null,
++    NO_MESSAGES
++  );
++  const manager = new CalTransactionManager();
++  const keyOf = item => item.wrappedJSObject.mJmapKey;
++  let first;
++  server.beforeSet = args => {
++    server.beforeSet = null;
++    first = keyOf(transaction.item);
++    Assert.ok(first, "the transaction already knows the identity");
++    const record = records().find(r => r.key == first);
++    Assert.deepEqual(record.pending.args, args, "written before /set");
++    Assert.ok(!JSON.stringify(args).includes(first));
++    Assert.ok(!args.sendSchedulingMessages);
++  };
++  await manager.commit(transaction);
++  const stored = await calendar.getItem(uid);
++  Assert.ok(first);
++  Assert.equal(keyOf(stored), first);
++  Assert.ok(!stored.icalString.includes(first));
++  Assert.ok(!keyOf(throughClipboard(stored)));
++  const dragged = stored.clone();
++  dragged.id = "new-event";
++  Assert.ok(!keyOf(dragged));
++  await manager.undo();
++  await manager.redo();
++  Assert.equal(keyOf(transaction.item), first);
++  Assert.equal(records().find(r => r.key == first).ids.length, 2);
++  restart();
++  const reopened = await calendar.getItem(uid);
++  Assert.equal(keyOf(reopened), first);
++  await calendar.deleteItem(reopened);
++  Assert.ok(!server.sent.at(-1).sendSchedulingMessages);
++});
++
++add_task(async function test_uncertain_delivery_is_reported_once() {
++  const uid = "unknown-delivery";
++  await calendar.addItem(cal.provider.unnotified(calendar, makeEvent(uid, MEETING_GUESTS)));
++  await sync();
++  await withLostAnswer(() => edit(uid, item => (item.title = "First change")));
++  const { id } = onServer(uid);
++  server.patch(id, { title: "Changed again elsewhere" });
++  restart();
++  server.sent.length = 0;
++  const told = await whatIsTold(sync);
++  Assert.equal(told.length, 1);
++  Assert.ok(told[0].includes("guests"));
++  Assert.equal((await whatIsTold(sync)).length, 0);
++  Assert.ok(server.sent.every(args => !args.sendSchedulingMessages));
++  Assert.equal(records().find(r => r.live == id).notice, "unknown");
++  await calendar.deleteItem(await calendar.getItem(uid));
++  Assert.ok(!server.sent.at(-1).sendSchedulingMessages);
++});
++
++add_task(async function test_restart_during_writes() {
++  // Cut at the point of /set, before the reply. Copy the request from
++  // SQLite and reopen it with and without its effect on the server.
++  for (const arrived of [true, false]) {
++    const uid = "interrupted-" + arrived;
++    let detached;
++    for (const kind of ["create", "update", "detach", "attach", "destroy"]) {
++      let snapshot;
++      const before = await calendar.getItem(uid);
++      if (kind == "detach") {
++        server.patch(onServer(uid).id, { "calendarIds/cal2": true });
++      } else if (kind == "destroy") {
++        server.patch(onServer(uid).id, { "calendarIds/cal2": null });
++      }
++      const previous = structuredClone(onServer(uid));
++      server.beforeSet = args => {
++        server.beforeSet = null;
++        snapshot = records().find(r => r.uid == uid && r.pending);
++        Assert.equal(snapshot.pending.kind, kind);
++        Assert.deepEqual(snapshot.pending.args, args);
++      };
++      if (kind == "create") {
++        await calendar.addItem(cal.provider.unnotified(calendar, makeEvent(uid, MEETING_GUESTS)));
++      } else if (kind == "update") {
++        await edit(uid, item => (item.title = "Edited"));
++      } else if (kind == "attach") {
++        await calendar.addItem(detached);
++      } else {
++        if (kind == "detach") {
++          detached = before;
++        }
++        await calendar.deleteItem(before);
++      }
++      Assert.ok(snapshot);
++      const storage = provider().offlineStorage;
++      const after = await storage.getItem(uid);
++      if (after) {
++        await storage.deleteItem(after);
++      }
++      if (before) {
++        await storage.addItem(before);
++      }
++      if (!arrived) {
++        if (previous) {
++          server.events.set(previous.id, previous);
++        } else {
++          server.remove(onServer(uid).id);
++        }
++      }
++      storage.setMetaData("jmap-event:" + snapshot.key, JSON.stringify(snapshot));
++      restart();
++      server.sent.length = 0;
++      await sync();
++      await sync();
++      Assert.equal(server.sent.length, arrived ? 0 : 1, kind);
++      const event = onServer(uid);
++      Assert.equal(!!event?.calendarIds?.cal1, !["destroy", "detach"].includes(kind), kind);
++      Assert.equal(!!(await shown(uid)), !!event?.calendarIds?.cal1);
++      if (kind == "update") {
++        Assert.equal(event.title, "Edited");
++      }
++      if (event) {
++        const record = records().find(r => r.key == snapshot.key);
++        Assert.strictEqual(record.pending, null);
++        Assert.equal(record.notice, kind == "create" ? "silent" : "invited");
++      }
++    }
++  }
++});
++
++add_task(async function test_playback_after_upgrade() {
++  const notes = await IOUtils.readJSON(do_get_file("legacy-event-notes.json").path);
++  const { fromJSCalendar } = ChromeUtils.importESModule(
++    "resource:///modules/JmapJSCalendar.sys.mjs"
++  );
++  const previous = calendar;
++  const { events, log, nextId, state, sent } = server;
++  Object.assign(server, { events: new Map(), log: [], nextId: 9, state: 0, sent: [] });
++  try {
++    const raw = cal.manager.createCalendar("jmap", Services.io.newURI("jmap://server1/cal1"));
++    raw.id = cal.getUUID();
++    calendar = new calCachedCalendar(raw);
++    const storage = provider().offlineStorage;
++    registerCleanupFunction(() =>
++      storage.QueryInterface(Ci.calICalendarProvider).deleteCalendar(storage)
++    );
++    const old = JSON.parse(notes["jmap-unsure"]);
++    for (const name of [
++      "jmap-unsure",
++      "jmap-id:srv2",
++      "jmap-base:srv2",
++      "jmap-maybe:srv2",
++      "jmap-added:again",
++      "jmap-gone:srv5",
++      "jmap-unnotified:new",
++    ]) {
++      storage.setMetaData(name, notes[name]);
++    }
++    // The old provider didn't get the replies for an edit and two
++    // creations. Only "again" never reached the server.
++    const edited = { ...JSON.parse(notes["jmap-base:srv2"]), title: "Local" };
++    const event = fromJSCalendar(edited, calendar);
++    await storage.addItem(event);
++    await storage.modifyOfflineItem(event);
++    server.events.set(edited.id, edited);
++    for (const uid of ["new", "again"]) {
++      const item = fromJSCalendar({ ...old[uid].js, id: "srv5" }, calendar);
++      if (uid == "new") {
++        item.deleteProperty("X-JMAP-ID");
++        server.put(old[uid].js);
++      }
++      await storage.addItem(item);
++      await storage.addOfflineItem(item);
++    }
++    server.sent.length = 0;
++    restart();
++    await sync();
++    restart();
++    await sync();
++    Assert.equal(server.sent.length, 1);
++    Assert.equal(server.sent[0].create.c1.uid, "again");
++    Assert.equal((await shown("edit")).title, "Local");
++    for (const uid of ["edit", "new", "again"]) {
++      const item = await shown(uid);
++      Assert.equal(item.getProperty("X-JMAP-ID"), onServer(uid).id);
++      Assert.ok(item.wrappedJSObject.mJmapKey);
++      Assert.ok(!(await flagOf(uid)));
++    }
++    await calendar.deleteItem(await shown("new"));
++    Assert.ok(!server.sent.at(-1).sendSchedulingMessages, "still silent after upgrading twice");
++  } finally {
++    calendar = previous;
++    Object.assign(server, { events, log, nextId, state, sent });
++  }
++});
++
++add_task(async function test_reply_does_not_follow_a_reused_uid() {
++  const uid = "answered-before-sync";
++  const address = "mailto:guest@example.com";
++  calendar.setProperty("organizerId", address);
++  try {
++    const old = makeEvent(uid, [
++      "ORGANIZER:mailto:organizer@example.com",
++      "ATTENDEE;PARTSTAT=ACCEPTED:" + address,
++    ]);
++    await whileOffline(() => calendar.addItem(old));
++    const id = server.put({
++      uid,
++      title: "Another invitation",
++      start: "2026-11-09T12:00:00",
++      duration: "PT1H",
++      organizerCalendarAddress: "mailto:organizer@example.com",
++      participants: {
++        a: {
++          calendarAddress: address,
++          roles: { required: true },
++          participationStatus: "needs-action",
++        },
++      },
++    });
++    const sent = server.sent.length;
++    await sync();
++    Assert.equal((await shown(uid)).title, "Another invitation");
++    Assert.equal(server.sent.length, sent, "the old answer was not sent to the new invitation");
++    Assert.equal(server.events.get(id).participants.a.participationStatus, "needs-action");
++  } finally {
++    calendar.deleteProperty("organizerId");
++  }
++});
 diff --git a/calendar/providers/jmap/test/test_jmapCalendarRandom.js b/calendar/providers/jmap/test/test_jmapCalendarRandom.js
 new file mode 100644
-index 00000000..19507a2d
+index 00000000..b3a4b846
 --- /dev/null
 +++ b/calendar/providers/jmap/test/test_jmapCalendarRandom.js
-@@ -0,0 +1,2052 @@
+@@ -0,0 +1,2337 @@
 +/* Any copyright is dedicated to the Public Domain.
 + * http://creativecommons.org/publicdomain/zero/1.0/ */
 +
@@ -10906,6 +10619,10 @@ index 00000000..19507a2d
 +   * @returns {Promise<boolean>} False if it can't be done as things are.
 +   */
 +  async perform(action) {
++    if (action.t == "account") {
++      await accountSteps(action.seed, text => this.say(text));
++      return true;
++    }
 +    const { calendar, server } = this;
 +    switch (action.t) {
 +      case "add": {
@@ -11472,6 +11189,176 @@ index 00000000..19507a2d
 +}
 +
 +/**
++ * A second generator exercises operations on a whole account. Keep the
++ * original generator's choices reproducible. One account run in twenty
++ * adds a batch, moves, a reply and a restart before a /set returns.
++ */
++async function accountSteps(seed, say) {
++  const random = randomFrom(seed);
++  const pick = list => list[Math.floor(random() * list.length)];
++  const manager = new CalTransactionManager();
++  const names = ["cal1", "cal2"];
++  const silent = random() < 0.5;
++  let editing = false;
++  const events = Array.from({ length: 2 + Math.floor(random() * 3) }, (_, n) => ({
++    uid: `group-${n}`,
++    title: `Meeting ${n}`,
++    hour: 10,
++    day: 9 + n,
++    hasGuests: true,
++    isSeries: random() < 0.5,
++  }));
++  let violation;
++  let checkingMove = false;
++  const server = new FakeServer({
++    onCreated() {},
++    onAnswerLost() {},
++    onAnswered() {},
++    say,
++    onRequest(args) {
++      if (checkingMove && (args.destroy || args.create || args.sendSchedulingMessages)) {
++        violation ??= new Error("A move created or destroyed a meeting or notified guests");
++      }
++      if (args.sendSchedulingMessages && silent && !editing) {
++        violation ??= new Error("A silent meeting notified guests");
++      }
++      if (args.destroy && !silent && !args.sendSchedulingMessages) {
++        violation ??= new Error("Missing cancellation");
++      }
++    },
++  });
++  const previous = current;
++  current = { server };
++  const calendars = [];
++  function open(name, id) {
++    const raw = cal.manager.createCalendar("jmap", Services.io.newURI(`jmap://server1/${name}`));
++    raw.name = name;
++    raw.setProperty("refreshInterval", "0");
++    if (id) {
++      raw.id = id;
++      return new calCachedCalendar(raw);
++    }
++    cal.manager.registerCalendar(raw);
++    const registered = cal.manager.getCalendarById(raw.id);
++    calendars.push(registered);
++    return registered;
++  }
++  const sync = async target => {
++    await target.wrappedJSObject.playbackOfflineItems();
++    await target.wrappedJSObject.synchronize();
++  };
++  const check = (ok, why) => {
++    if (!ok) {
++      throw new Error(why);
++    }
++  };
++  try {
++    const a = open(names[0]);
++    const b = open(names[1]);
++    await sync(a);
++    await sync(b);
++    for (const event of events) {
++      const item = makeItem(event);
++      await a.addItem(silent ? cal.provider.unnotified(a, item) : item);
++    }
++    await sync(a);
++
++    const uid = pick(events).uid;
++    const get = () => [...server.events.values()].find(js => js.uid == uid);
++    const id = get().id;
++    const original = await a.getItem(uid);
++    const moved = original.clone();
++    moved.calendar = b;
++    const failure = pick([null, "fail", "lose"]);
++    say(`move ${uid} to the second calendar, failure ${failure}`);
++    checkingMove = true;
++    if (failure) {
++      server.failures.push(failure);
++    }
++    await manager.commit(new CalModifyTransaction(moved, b, original, NO_ITIP));
++    const placed = async (target, other, name) => {
++      await sync(target);
++      await sync(other);
++      check(get()?.id == id && Object.keys(get().calendarIds).join() == name, "Wrong move");
++      check(
++        (await target.getItem(uid)) && !(await other.getItem(uid)),
++        "Wrong calendar in the cache"
++      );
++    };
++    await placed(b, a, "cal2");
++    const roundTrips = 1 + Math.floor(random() * 3);
++    for (let i = 0; i < roundTrips; i++) {
++      await manager.undo();
++      await placed(a, b, "cal1");
++      if (i + 1 < roundTrips) {
++        await manager.redo();
++        await placed(b, a, "cal2");
++      }
++    }
++    checkingMove = false;
++
++    say("delete the group in one step, then Undo");
++    const batch = manager.beginBatch();
++    if (random() < 0.5) {
++      server.failures.push("lose");
++    }
++    for (const event of events) {
++      await batch.commit(new CalDeleteTransaction(await a.getItem(event.uid), a, null, NO_ITIP));
++    }
++    await sync(a);
++    check(!server.events.size, "Incomplete batch deletion");
++    await manager.undo();
++    await sync(a);
++    check(server.events.size == events.length, "Incomplete batch Undo");
++    for (const event of events) {
++      check((await a.getItem(event.uid))?.title == event.title, "Batch restored the wrong meeting");
++    }
++
++    // The attendee answered elsewhere. The organizer changes the meeting
++    // and restarts after the server took the change but before the reply.
++    const guest = Object.keys(get().participants).find(k => get().participants[k].roles.required);
++    const reply = pick(["accepted", "declined", "tentative"]);
++    say(`guest replied ${reply}, restart during edit of ${uid}`);
++    server.patch(get().id, { [`participants/${guest}/participationStatus`]: reply });
++    await sync(a);
++    const before = await a.getItem(uid);
++    const after = before.clone();
++    after.setProperty("LOCATION", "Hall");
++    // A real edit can invite the guests of a previously silent event.
++    const set = server.set.bind(server);
++    let reopened;
++    server.set = async args => {
++      server.set = set;
++      const result = await set(args);
++      reopened = open("cal1", a.id);
++      await sync(reopened);
++      return result;
++    };
++    const sent = server.sent.length;
++    editing = true;
++    await a.modifyItem(after, before);
++    if (violation) {
++      throw violation;
++    }
++    check(!!reopened, "The write did not start");
++    await sync(reopened);
++    check(server.sent.length == sent + 1, "A write was repeated on restart");
++    check(get().participants[guest].participationStatus == reply, "Reply lost on server");
++    const restored = await reopened.getItem(uid);
++    check(restored.getProperty("LOCATION") == "Hall", "Edit lost");
++    check(
++      restored.getAttendees().some(g => g.participationStatus == reply.toUpperCase()),
++      "Reply lost in cache"
++    );
++  } finally {
++    for (const calendar of calendars) {
++      cal.manager.unregisterCalendar(calendar);
++    }
++    current = previous;
++  }
++}
++
++/**
 + * Run one sequence.
 + *
 + * @param {string} name - For the calendar: another one each time.
@@ -11509,6 +11396,11 @@ index 00000000..19507a2d
 +    if (!world.failure) {
 +      world.say("at the end: go online, sync until nothing is left, and compare");
 +      await world.settle();
++      if (!world.failure && seed && seed % 20 == 0) {
++        const action = { t: "account", seed };
++        done.push(action);
++        await world.perform(action);
++      }
 +    }
 +  } catch (error) {
 +    world.fail(`the test itself failed: ${error} ${error?.stack ?? ""}`);
@@ -11579,11 +11471,11 @@ index 00000000..19507a2d
 +      return current.server;
 +    }
 +    return {
-+      get: async () => {
++      get: async ([id]) => {
 +        if (current.server.down) {
 +          throw new JmapNetworkError("Connection refused");
 +        }
-+        return { list: [{ id: "cal1", name: "Random", myRights: { mayWriteAll: true } }] };
++        return { list: [{ id, name: "Random", myRights: { mayWriteAll: true } }] };
 +      },
 +    };
 +  };
@@ -11602,6 +11494,112 @@ index 00000000..19507a2d
 + * are written here, with the same checks as the random ones.
 + */
 +const ONCE_FAILED = {
++  // A failed move must not delete the source before the destination exists.
++  move_before_the_destination_answers: [{ t: "account", seed: 80 }],
++  // Seed 1070
++  attaching_again_after_a_lost_answer_keeps_another_clients_note: [
++    { t: "add", n: 1, uid: "u1", series: false, guests: false, silent: false, day: 10 },
++    { t: "copy", uid: "u1", how: "drag", shift: 2, newUid: "u2", silent: true },
++    { t: "o-move", uid: "u2" },
++    { t: "edit", uid: "u2", what: "loc", value: 3 },
++    { t: "delete", uid: "u2" },
++    { t: "lose" },
++    { t: "undo" },
++    { t: "o-edit", uid: "u2", value: 8 },
++    { t: "redo" },
++    { t: "undo" },
++  ],
++  // Seed 25176
++  redo_offline_of_a_copy_keeps_the_choice_not_to_invite: [
++    { t: "offline" },
++    { t: "add", n: 1, uid: "u1", series: false, guests: true, silent: true, day: 10 },
++    { t: "copy", uid: "u1", how: "drag", shift: 1, newUid: "u2", silent: true },
++    { t: "online" },
++    { t: "check" },
++    { t: "offline" },
++    { t: "edit", uid: "u2", what: "hour", value: 3 },
++    { t: "online" },
++    { t: "lose" },
++    { t: "undo" },
++    { t: "undo" },
++    { t: "sync" },
++    { t: "offline" },
++    { t: "redo" },
++  ],
++  // Seed 22462
++  delete_after_undo_tells_the_guests_of_the_replacement: [
++    { t: "lose" },
++    { t: "add", n: 1, uid: "u1", series: false, guests: true, silent: true, day: 10 },
++    { t: "o-replace", uid: "u1", n: 2 },
++    { t: "delete", uid: "u1" },
++    { t: "sync" },
++    { t: "delete", uid: "u1" },
++    { t: "undo" },
++    { t: "delete", uid: "u1" },
++  ],
++  // Seed 23437
++  undo_after_replacement_does_not_edit_the_first_event: [
++    { t: "add", n: 1, uid: "u1", series: false, guests: false, silent: false, day: 9 },
++    { t: "o-replace", uid: "u1", n: 2 },
++    { t: "meanwhile", when: "after", sync: true, action: { t: "o-edit", uid: "u1", value: 3 } },
++    { t: "undo" },
++    { t: "add", n: 4, uid: "u4", series: false, guests: true, silent: false, day: 15 },
++    { t: "delete", uid: "u1" },
++    { t: "lose" },
++    { t: "redo" },
++    { t: "undo" },
++    { t: "undo" },
++  ],
++  // Seed 20276
++  redo_delete_of_a_series_after_a_failed_undo_and_restart: [
++    { t: "add", n: 2, uid: "u2", series: true, guests: true, silent: true, day: 10 },
++    { t: "edit", uid: "u2", what: "title", value: 3 },
++    { t: "delete", uid: "u2" },
++    { t: "fail" },
++    { t: "undo" },
++    { t: "restart" },
++    { t: "delete", uid: "u2" },
++    { t: "sync" },
++    { t: "undo" },
++    { t: "redo" },
++  ],
++  // Seed 21540
++  redo_edit_of_a_series_after_a_failed_redo: [
++    { t: "add", n: 1, uid: "u1", series: true, guests: false, silent: false, day: 15 },
++    { t: "delete", uid: "u1" },
++    { t: "undo" },
++    { t: "edit", uid: "u1", what: "title", value: 3 },
++    { t: "undo" },
++    { t: "undo" },
++    { t: "fail" },
++    { t: "redo" },
++    { t: "redo" },
++  ],
++  // Seed 26144
++  redo_edit_of_one_date_after_a_failed_redo_and_restart: [
++    { t: "add", n: 4, uid: "u4", series: true, guests: true, silent: true, day: 16 },
++    { t: "undo" },
++    { t: "fail" },
++    { t: "redo" },
++    { t: "restart" },
++    { t: "edit-occ", uid: "u4", day: 9, value: 6 },
++    { t: "undo" },
++    { t: "sync" },
++    { t: "redo" },
++  ],
++  // Seed 28599
++  redo_delete_after_an_offline_redo_and_restart: [
++    { t: "add", n: 1, uid: "u1", series: false, guests: false, silent: false, day: 16 },
++    { t: "undo" },
++    { t: "offline" },
++    { t: "redo" },
++    { t: "restart" },
++    { t: "delete", uid: "u1" },
++    { t: "online" },
++    { t: "sync" },
++    { t: "undo" },
++    { t: "redo" },
++  ],
 +  // Seed 256: u2 "E2 v0" is shown and not on the server
 +  change_after_lost_answers_of_an_event_that_was_moved_away: [
 +    { t: "lose" },
@@ -12184,6 +12182,205 @@ index 00000000..19507a2d
 +      `failed, ${kinds.size} kinds of failure, ${Math.round((Date.now() - started) / 1000)} s`
 +  );
 +  Assert.equal(failed, 0, `all ${seeds.length} sequences end as the user left things`);
++});
+diff --git a/calendar/providers/jmap/test/test_jmapEventRecords.js b/calendar/providers/jmap/test/test_jmapEventRecords.js
+new file mode 100644
+index 00000000..27d51215
+--- /dev/null
++++ b/calendar/providers/jmap/test/test_jmapEventRecords.js
+@@ -0,0 +1,193 @@
++/* Any copyright is dedicated to the Public Domain.
++ * http://creativecommons.org/publicdomain/zero/1.0/ */
++
++const { JmapEventRecords, hasUnsettledEvents } = ChromeUtils.importESModule(
++  "resource:///modules/JmapEventRecords.sys.mjs"
++);
++
++function cache() {
++  const storage = cal.manager.createCalendar(
++    "storage",
++    Services.io.newURI("moz-storage-calendar://")
++  );
++  storage.id = cal.getUUID();
++  registerCleanupFunction(() =>
++    storage.QueryInterface(Ci.calICalendarProvider).deleteCalendar(storage)
++  );
++  return storage;
++}
++
++add_task(function test_transitions() {
++  for (const restart of [false, true]) {
++    for (const lost of [false, true]) {
++      const storage = cache();
++      let store = new JmapEventRecords(storage);
++      let record = store.make("meeting", "silent");
++      const { key } = record;
++      const read = () => {
++        store = new JmapEventRecords(storage);
++        record = store.get(key);
++        Assert.equal(record.uid, "meeting");
++        Assert.equal(record.key, key);
++      };
++      const change = (kind, args, js, removed = false) => {
++        const was = record.live;
++        store.begin(record, kind, args);
++        Assert.ok(hasUnsettledEvents(storage));
++        if (restart) {
++          read();
++        }
++        if (lost) {
++          read();
++          Assert.throws(() => store.begin(record, kind, args), /Unsettled/);
++        }
++        Assert.deepEqual(record.pending, { kind, args });
++        Assert.equal(record.live, was, "still waiting");
++        store.finish(record, js, removed);
++        read();
++        Assert.strictEqual(record.pending, null);
++        Assert.ok(!hasUnsettledEvents(storage));
++      };
++      const event = { uid: "meeting", title: "Planning" };
++      const create = { create: { c1: event }, sendSchedulingMessages: false };
++      const first = { ...event, id: "a" };
++      Assert.throws(() => store.begin(record, "destroy", {}), /Unsettled/);
++      change("create", create, null);
++      Assert.deepEqual(record.ids, [], "refused");
++      change("create", create, first);
++      Assert.equal(record.live, "a");
++      Assert.equal(record.notice, "silent");
++      const edit = { update: { a: { title: "Lunch" } }, sendSchedulingMessages: true };
++      change("update", edit, null);
++      Assert.deepEqual(record.base, first);
++      Assert.equal(record.notice, "silent");
++      const after = { ...first, title: "Lunch" };
++      change("update", edit, after);
++      Assert.deepEqual(record.base, after);
++      Assert.equal(record.notice, "invited");
++      change(
++        "detach",
++        { update: { a: { "calendarIds/a": null } }, sendSchedulingMessages: false },
++        null,
++        true
++      );
++      Assert.strictEqual(record.live, null);
++      change(
++        "attach",
++        { update: { a: { "calendarIds/a": true } }, sendSchedulingMessages: false },
++        after
++      );
++      Assert.equal(record.live, "a");
++      change("destroy", { destroy: ["a"], sendSchedulingMessages: true }, null, true);
++      Assert.strictEqual(record.base, null);
++      change("create", { ...create, sendSchedulingMessages: true }, { ...event, id: "b" });
++      Assert.deepEqual(record.ids, ["a", "b"]);
++      Assert.equal(store.byId("a").live, "b");
++      change("copy", { create: { c1: { uid: "separate" } }, sendSchedulingMessages: false }, null);
++      Assert.equal(record.live, "b");
++      Assert.equal(storage.getAllMetaDataIds().length, 1);
++      const replacement = store.make(record.uid);
++      Assert.notEqual(replacement.key, key);
++      Assert.ok(!replacement.ids.length);
++      Assert.equal(record.notice, "invited");
++    }
++  }
++});
++
++add_task(async function test_upgrade() {
++  // Captured from a storage calendar written by the previous provider.
++  // Both a change and an addition arrived without an answer. Another
++  // addition never got through, and two edits needed separate copies.
++  const notes = await IOUtils.readJSON(do_get_file("legacy-event-notes.json").path);
++  const storage = cache();
++  for (const [name, value] of Object.entries(notes)) {
++    storage.setMetaData(name, value);
++  }
++  Assert.ok(hasUnsettledEvents(storage));
++  const upgraded = new JmapEventRecords(storage);
++  const all = Array.from(upgraded.all());
++  const byId = id => upgraded.byId("srv" + id);
++  Assert.equal(byId(1).notice, "silent");
++  Assert.equal(byId(1).base.title, "quiet");
++  Assert.deepEqual(byId(2).pending.args.update.srv2, { title: "Local" });
++  Assert.equal(byId(3).refused, JSON.parse(notes["jmap-refused"]).refuse);
++  Assert.ok(byId(4).missed);
++  Assert.equal(byId(4).copy, notes["jmap-copy:miss"]);
++  Assert.equal(byId(5).added.uid, "again");
++  Assert.equal(byId(5).pending.args.create.c1.uid, "again");
++  Assert.strictEqual(byId(5).live, null);
++  Assert.equal(byId(6).copy, notes["jmap-copy:copy"]);
++  Assert.strictEqual(byId(7).live, null);
++  Assert.equal(byId(8).notice, "silent");
++  Assert.equal(byId(8).pending.kind, "update");
++  Assert.ok(!byId(8).pending.args.sendSchedulingMessages);
++  for (const key of storage.getAllMetaDataIds()) {
++    Assert.ok(
++      key.startsWith("jmap-event:") ||
++        ["jmap-cache-version", "jmap-calendarevent-state"].includes(key),
++      key
++    );
++  }
++  const reopened = new JmapEventRecords(storage);
++  Assert.deepEqual(
++    Array.from(reopened.all()).sort((a, b) => a.key.localeCompare(b.key)),
++    all.sort((a, b) => a.key.localeCompare(b.key)),
++    "one conversion"
++  );
++});
++
++add_task(function test_older_marks() {
++  const storage = cache();
++  storage.setMetaData("jmap-gone:old", "same");
++  storage.setMetaData("jmap-id:new", "same");
++  storage.setMetaData("jmap-unnotified:same", "old");
++  storage.setMetaData("jmap-maybe:new", "gone");
++  storage.setMetaData("jmap-maybe:moved", JSON.stringify({ back: "elsewhere" }));
++  storage.setMetaData(
++    "jmap-unsure",
++    JSON.stringify({
++      untold: { js: { uid: "untold" }, silent: true, deleted: true },
++    })
++  );
++  const store = new JmapEventRecords(storage);
++  Assert.notEqual(store.byId("new").key, store.byId("old").key);
++  Assert.equal(store.byId("new").notice, "invited");
++  Assert.equal(store.byId("old").notice, "silent");
++  Assert.deepEqual(store.byId("new").pending.args.destroy, ["new"]);
++  Assert.equal(store.byId("moved").pending.kind, "attach");
++  const untold = Array.from(store.all()).find(r => r.uid == "untold");
++  Assert.ok(untold.cancel);
++  Assert.equal(untold.notice, "silent");
++  Assert.strictEqual(untold.pending.args.sendSchedulingMessages, false);
++});
++
++add_task(function test_same_title_does_not_identify_a_creation() {
++  const storage = cache();
++  storage.setMetaData("jmap-id:other", "meeting");
++  storage.setMetaData(
++    "jmap-base:other",
++    JSON.stringify({
++      uid: "meeting",
++      id: "other",
++      title: "Lunch",
++      start: "2026-12-09T12:00:00",
++    })
++  );
++  storage.setMetaData(
++    "jmap-unsure",
++    JSON.stringify({
++      meeting: {
++        js: { uid: "meeting", title: "Lunch", start: "2026-11-09T12:00:00" },
++        silent: true,
++        deleted: true,
++      },
++    })
++  );
++  const store = new JmapEventRecords(storage);
++  const other = store.byId("other");
++  Assert.equal(other.notice, "invited");
++  Assert.ok(!other.cancel);
++  const local = Array.from(store.all()).find(record => record.pending);
++  Assert.ok(local.cancel);
++  Assert.notEqual(local.key, other.key);
 +});
 diff --git a/calendar/providers/jmap/test/test_jmapJSCalendar.js b/calendar/providers/jmap/test/test_jmapJSCalendar.js
 new file mode 100644
@@ -13235,10 +13432,10 @@ index 00000000..732e89b3
 \ No newline at end of file
 diff --git a/calendar/providers/jmap/test/xpcshell.toml b/calendar/providers/jmap/test/xpcshell.toml
 new file mode 100644
-index 00000000..2536e73b
+index 00000000..b1d3cd32
 --- /dev/null
 +++ b/calendar/providers/jmap/test/xpcshell.toml
-@@ -0,0 +1,13 @@
+@@ -0,0 +1,17 @@
 +[DEFAULT]
 +head = "head.js"
 +prefs = [
@@ -13247,11 +13444,15 @@ index 00000000..2536e73b
 +]
 +
 +["test_jmapCalendar.js"]
++support-files = ["legacy-event-notes.json"]
 +
 +["test_jmapCalendarRandom.js"]
 +requesttimeoutfactor = 6
 +
 +["test_jmapJSCalendar.js"]
++
++["test_jmapEventRecords.js"]
++support-files = ["legacy-event-notes.json"]
 diff --git a/calendar/providers/moz.build b/calendar/providers/moz.build
 index 4ccb5c32..94f82278 100644
 --- a/calendar/providers/moz.build
@@ -13309,7 +13510,7 @@ index e6294702..a5f4a040 100644
  
    /**
 diff --git a/calendar/providers/storage/CalStorageCalendar.sys.mjs b/calendar/providers/storage/CalStorageCalendar.sys.mjs
-index 983be913..9c989ed8 100644
+index 983be913..0ce75518 100644
 --- a/calendar/providers/storage/CalStorageCalendar.sys.mjs
 +++ b/calendar/providers/storage/CalStorageCalendar.sys.mjs
 @@ -327,7 +327,7 @@ CalStorageCalendar.prototype = {
@@ -13374,6 +13575,89 @@ index 983be913..9c989ed8 100644
    },
  
    //
+@@ -536,8 +541,21 @@ CalStorageCalendar.prototype = {
+   //
+ 
+   setMetaData(id, value) {
+-    this.mMetaModel.deleteMetaDataById(id);
+-    this.mMetaModel.addMetaData(id, value);
++    // An interrupted replacement must leave either the old or the new
++    // value. The metadata table has no unique (calendar, item) constraint.
++    if (this.mMetaModel.getMetaData(id) === null) {
++      this.mMetaModel.addMetaData(id, value);
++      return;
++    }
++    const update = this.mStatements.mUpdateMetaData;
++    try {
++      this.mStorageDb.prepareStatement(update);
++      update.params.item_id = id;
++      update.params.value = value;
++      update.executeStep();
++    } finally {
++      update.reset();
++    }
+   },
+ 
+   deleteMetaData(id) {
+diff --git a/calendar/providers/storage/CalStorageItemModel.sys.mjs b/calendar/providers/storage/CalStorageItemModel.sys.mjs
+index 2d3c8ae8..624eb5f1 100644
+--- a/calendar/providers/storage/CalStorageItemModel.sys.mjs
++++ b/calendar/providers/storage/CalStorageItemModel.sys.mjs
+@@ -569,6 +569,9 @@ export class CalStorageItemModel extends CalStorageModelBase {
+ 
+       const name = row.getResultByName("key");
+       switch (name) {
++        case ":jmap-key":
++          item.wrappedJSObject.mJmapKey = row.getResultByName("value");
++          break;
+         case "DURATION":
+           // for events DTEND/DUE is enforced by calEvent/calTodo, so suppress DURATION:
+           break;
+@@ -833,6 +836,9 @@ export class CalStorageItemModel extends CalStorageModelBase {
+         await this.db.executeAsync(selectItem, row => {
+           const name = row.getResultByName("key");
+           switch (name) {
++            case ":jmap-key":
++              item.wrappedJSObject.mJmapKey = row.getResultByName("value");
++              break;
+             case "DURATION":
+               // for events DTEND/DUE is enforced by calEvent/calTodo, so suppress DURATION:
+               break;
+@@ -1245,6 +1251,12 @@ export class CalStorageItemModel extends CalStorageModelBase {
+ 
+   #prepareProperties(stmts, item) {
+     let ret = 0;
++    // This name is not a legal iCalendar property. Keep it out of the
++    // property bag even while reading a row.
++    if (!item.recurrenceId && item.wrappedJSObject.mJmapKey) {
++      this.#prepareProperty(stmts, item, ":jmap-key", item.wrappedJSObject.mJmapKey);
++      ret = CAL_ITEM_FLAG.HAS_PROPERTIES;
++    }
+     for (let [name, value] of item.properties) {
+       ret = CAL_ITEM_FLAG.HAS_PROPERTIES;
+       if (item.isPropertyPromoted(name)) {
+diff --git a/calendar/providers/storage/CalStorageStatements.sys.mjs b/calendar/providers/storage/CalStorageStatements.sys.mjs
+index b5c85012..def1ce32 100644
+--- a/calendar/providers/storage/CalStorageStatements.sys.mjs
++++ b/calendar/providers/storage/CalStorageStatements.sys.mjs
+@@ -212,6 +212,7 @@ export class CalStorageStatements {
+    * @type {mozIStorageStatement}
+    */
+   mInsertMetaData = null;
++  mUpdateMetaData = null;
+ 
+   /**
+    * @type {mozIStorageAsyncStatement}
+@@ -631,6 +632,9 @@ export class CalStorageStatements {
+          VALUES (:cal_id, :item_id, :icalString, :recurrence_id, :recurrence_id_tz)`
+     );
+ 
++    this.mUpdateMetaData = db.createStatement(
++      "UPDATE cal_metadata SET value = :value WHERE cal_id = :cal_id AND item_id = :item_id"
++    );
+     this.mInsertMetaData = db.createStatement(
+       `INSERT INTO cal_metadata
+            (cal_id, item_id, value)
 diff --git a/calendar/test/browser/browser.toml b/calendar/test/browser/browser.toml
 index 381de606..91e25583 100644
 --- a/calendar/test/browser/browser.toml
