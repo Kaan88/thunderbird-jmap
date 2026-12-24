@@ -27924,10 +27924,10 @@ index 00000000..c28fd8f8
 +["test_jmapFilesMarkdown.js"]
 diff --git a/mail/components/jmapserver/content/jmapServer.css b/mail/components/jmapserver/content/jmapServer.css
 new file mode 100644
-index 00000000..ebb0b9a9
+index 00000000..9c41f4f1
 --- /dev/null
 +++ b/mail/components/jmapserver/content/jmapServer.css
-@@ -0,0 +1,1206 @@
+@@ -0,0 +1,1213 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -28398,6 +28398,13 @@ index 00000000..ebb0b9a9
 +  display: flex;
 +  flex-wrap: wrap;
 +  gap: var(--server-gap);
++}
++
++/* Keep the fifth connection card the same size when it wraps. */
++.dash-row:has([data-panel="sieve-connections"]) {
++  display: grid;
++  grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr));
++  grid-auto-rows: 1fr;
 +}
 +
 +.dash-column {
@@ -36397,10 +36404,10 @@ index 00000000..800d7e99
 +});
 diff --git a/mail/components/jmapserver/test/browser/browser_jmapServerTab.js b/mail/components/jmapserver/test/browser/browser_jmapServerTab.js
 new file mode 100644
-index 00000000..007f423a
+index 00000000..405ea644
 --- /dev/null
 +++ b/mail/components/jmapserver/test/browser/browser_jmapServerTab.js
-@@ -0,0 +1,1508 @@
+@@ -0,0 +1,1524 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -36723,6 +36730,22 @@ index 00000000..007f423a
 +
 +  await goToPage(win, "monitoring");
 +  Assert.ok(!doc.getElementById("dashboard").hidden);
++  const sieve = doc.querySelector('[data-panel="sieve-connections"]');
++  const row = sieve.closest(".dash-row");
++  row.style.inlineSize = "920px";
++  try {
++    const cards = row.querySelectorAll(".card");
++    Assert.equal(cards.length, 5);
++    Assert.greater(
++      sieve.getBoundingClientRect().top,
++      cards[0].getBoundingClientRect().top,
++      "Sieve wrapped"
++    );
++    Assert.equal(sieve.offsetWidth, cards[0].offsetWidth, "same card width");
++    Assert.equal(sieve.offsetHeight, cards[0].offsetHeight, "same height");
++  } finally {
++    row.style.removeProperty("inline-size");
++  }
 +  for (const sub of ["delivery", "cache"]) {
 +    await goToSub(win, sub);
 +    Assert.greater(
