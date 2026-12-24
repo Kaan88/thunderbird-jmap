@@ -4,6 +4,8 @@
 #   ci/build-and-test.sh STAGE VERSION WORKDIR [ACCOUNTS.json]
 #
 # STAGE is source, patch, configure, build or test; run them in that order.
+# package, after build, makes the archive that build-appimage.sh takes. EXTRA_OPTIONS adds
+# options to configure, separated by spaces.
 # random, after build, runs the random calendar test with the seeds 1 to RANDOM_TO.
 # WORKDIR must be outside any Git checkout and needs about 40 GB.
 # ACCOUNTS.json comes from ci/stalwart.py and is needed for `test`.
@@ -80,6 +82,9 @@ case "$stage" in
       if command -v sccache >/dev/null; then
         echo "ac_add_options --with-ccache=sccache"
       fi
+      for option in ${EXTRA_OPTIONS:-}; do
+        echo "ac_add_options $option"
+      done
     } >"$src/mozconfig"
     mach configure
     ;;
@@ -92,6 +97,15 @@ case "$stage" in
       exit 1
     fi
     tail -5 "$log"
+    ;;
+
+  package)
+    log="$work/package.log"
+    if ! mach package >"$log" 2>&1; then
+      tail -60 "$log"
+      exit 1
+    fi
+    ls -l "$src"/obj/dist/thunderbird-*.tar.xz
     ;;
 
   test)

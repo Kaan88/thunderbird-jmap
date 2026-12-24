@@ -4,7 +4,7 @@ The Thunderbird desktop email client you know, with [JMAP](https://jmap.io) buil
 [Stalwart](https://stalw.art) mail server once, and your **mail, calendars, contacts and files** are
 all there. There is no IMAP, SMTP, CalDAV or CardDAV to set up.
 
-[**Download for Windows**](https://github.com/Kaan88/thunderbird-jmap/releases/latest) ·
+[**Download for Windows or Linux**](https://github.com/Kaan88/thunderbird-jmap/releases/latest) ·
 [Add your account](#add-your-account) ·
 [Questions](#questions) ·
 [Build it yourself](docs/BUILDING.md)
@@ -47,6 +47,8 @@ The screenshots show made-up demo data.
 
 ## Install
 
+### Windows
+
 You need 64-bit Windows.
 
 1. Download `thunderbird-jmap-…-win64.zip` from the
@@ -57,6 +59,18 @@ You need 64-bit Windows.
 
 New versions install through Thunderbird's normal updater. They come from this repository and are
 signed with this project's own key.
+
+### Linux
+
+You need a 64-bit (x86_64) desktop.
+
+1. Download `thunderbird-jmap-…-x86_64.AppImage` from the
+   [latest release](https://github.com/Kaan88/thunderbird-jmap/releases/latest).
+2. Allow it to run: `chmod +x thunderbird-jmap-*.AppImage`
+3. Start it. It adds itself to your applications menu and keeps its own profile in
+   `~/.config/thunderbird-jmap`, apart from a regular Thunderbird.
+
+The AppImage does not update itself: download the new one from the releases page. Your profile stays.
 
 ## Add your account
 
@@ -99,8 +113,8 @@ tested.
 
 **Can I still use my IMAP accounts?** Yes. JMAP is added next to everything Thunderbird already does.
 
-**Is there a Linux or macOS version?** There are no downloads for them yet. The patches are tested on
-Linux, and you can [build it yourself](docs/BUILDING.md).
+**Is there a macOS version?** There is no download for it. You can try to
+[build it yourself](docs/BUILDING.md).
 
 **Something doesn't work?** [Open an issue](https://github.com/Kaan88/thunderbird-jmap/issues) with your
 Stalwart version and what you did. Please report security problems [privately](SECURITY.md).

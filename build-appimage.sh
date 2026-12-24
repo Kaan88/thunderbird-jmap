@@ -1,6 +1,7 @@
 #!/bin/bash
 # Build the Linux AppImage from the packaged tarball (./mach package output).
 # Usage: ./build-appimage.sh path/to/thunderbird-*.linux-x86_64.tar.xz
+# APPIMAGE_RUNTIME can name a runtime file, else appimagetool downloads the newest one.
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 TARBALL="${1:?pass the path to the packaged Thunderbird tarball}"
@@ -14,7 +15,9 @@ tar -xf "$TARBALL" -C "$APPDIR/usr/lib"
 mv "$APPDIR/usr/lib/thunderbird" "$APPDIR/usr/lib/thunderbird-jmap"
 VERSION="$(sed -n 's/^Version=//p' "$APPDIR/usr/lib/thunderbird-jmap/application.ini")"
 [[ "$VERSION" =~ ^[0-9][a-zA-Z0-9.]*$ ]] || { echo "Invalid Thunderbird version: $VERSION" >&2; exit 1; }
-OUT="work/Thunderbird-JMAP-$VERSION-x86_64.AppImage"
+BUILD="$(sed -n 's/^BuildID=//p' "$APPDIR/usr/lib/thunderbird-jmap/application.ini")"
+[[ "$BUILD" =~ ^[0-9]{14}$ ]] || { echo "Invalid build ID: $BUILD" >&2; exit 1; }
+OUT="work/thunderbird-jmap-$VERSION-$BUILD-x86_64.AppImage"
 # Bundle the AI assistant add-on: Thunderbird installs distribution/extensions/*.xpi into new profiles.
 XPI="$(ai-assistant/build.sh | tail -1)"
 mkdir -p "$APPDIR/usr/lib/thunderbird-jmap/distribution/extensions"
@@ -27,5 +30,5 @@ cp packaging/thunderbird-jmap.desktop "$APPDIR/"
 cp packaging/thunderbird-jmap.desktop "$APPDIR/usr/share/applications/"
 cp packaging/thunderbird-jmap.png "$APPDIR/"
 
-ARCH=x86_64 appimagetool "$APPDIR" "$OUT"
+ARCH=x86_64 appimagetool ${APPIMAGE_RUNTIME:+--runtime-file "$APPIMAGE_RUNTIME"} "$APPDIR" "$OUT"
 echo "Built $OUT"
