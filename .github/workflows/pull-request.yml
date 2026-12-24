@@ -5,6 +5,7 @@ name: Pull request
 on:
   pull_request:
     paths:
+      - ai-assistant/**
       - patches/**
       - ci/**
       - .github/workflows/pull-request.yml

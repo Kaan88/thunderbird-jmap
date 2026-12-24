@@ -128,7 +128,7 @@ case "$stage" in
       echo "== $1"
       if mach "${@:2}" >"$log" 2>&1; then
         echo passed
-      elif [[ "$1" != calendar-jmap ]] && retry "$log" "${@:2}"; then
+      elif [[ "$1" != calendar-jmap && "$1" != browser-jmap ]] && retry "$log" "${@:2}"; then
         echo "passed on the second try"
       else
         echo FAILED
@@ -155,6 +155,13 @@ case "$stage" in
       comm/mail/components/accountcreation/test/browser/browser_accountHubEmailJmapSignIn.js \
       comm/mail/components/jmapfiles/test/browser/browser_jmapFilesTab.js \
       comm/mail/components/jmapserver/test/browser/browser_jmapServerTab.js
+    run browser-jmap mochitest --headless \
+      comm/calendar/test/browser/browser_jmapDragCopy.js \
+      comm/mail/test/browser/account/browser_jmapSettings.js \
+      comm/mail/test/browser/composition/browser_jmapAttachment.js \
+      comm/mail/components/jmapserver/test/browser/browser_jmapServerSettings.js
+    echo "== ai-assistant"
+    node --test "$repo"/ai-assistant/test/*.test.mjs | tee "$work/test-ai-assistant.log" || failed=1
     if [ "${#flaky[@]}" -gt 0 ]; then
       echo "Passed only on the second try: ${flaky[*]}"
       echo "flaky=${flaky[*]}" >>"${GITHUB_OUTPUT:-/dev/null}"
