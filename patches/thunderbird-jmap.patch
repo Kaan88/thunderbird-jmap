@@ -14226,6 +14226,48 @@ index eadee419..b984d897 100644
    <link rel="localization" href="toolkit/main-window/findbar.ftl" />
    <link rel="localization" href="toolkit/global/textActions.ftl" />
    <link rel="localization" href="calendar/calendar.ftl" />
+diff --git a/mail/base/content/mailContext.inc.xhtml b/mail/base/content/mailContext.inc.xhtml
+index 403737cb..1c992a54 100644
+--- a/mail/base/content/mailContext.inc.xhtml
++++ b/mail/base/content/mailContext.inc.xhtml
+@@ -191,6 +191,8 @@
+               accesskey="&contextEditMsgAsNew.accesskey;"/>
+     <menuseparator/>
+ 
++    <menuitem id="mailContext-jmapAlwaysMove" hidden="true"
++              data-l10n-id="mail-context-jmap-always-move"/>
+     <menuitem id="mailContext-moveToFolderAgain"
+               data-l10n-id="menu-move-again"
+               class="menuitem-iconic"/>
+diff --git a/mail/base/content/mailContext.js b/mail/base/content/mailContext.js
+index a6b9a2cb..eb5acdf4 100644
+--- a/mail/base/content/mailContext.js
++++ b/mail/base/content/mailContext.js
+@@ -431,6 +431,8 @@ var mailContextMenu = {
+     checkItem("mailContext-markFlagged", message?.isFlagged);
+ 
+     // Disable move if we can't delete message(s) from this folder.
++    setSingleSelection("mailContext-jmapAlwaysMove",
++      !onSpecialItem && message?.folder?.server?.type == "jmap" && !!message.author);
+     showItem("mailContext-moveMenu", canMove && !onSpecialItem);
+     showItem("mailContext-copyMenu", canCopy && !onSpecialItem);
+ 
+@@ -702,6 +704,15 @@ var mailContextMenu = {
+           false
+         );
+         break;
++      case "mailContext-jmapAlwaysMove": {
++        const hdr = gDBView.hdrForFirstSelectedMessage;
++        const [sender] = MailServices.headerParser.parseEncodedHeader(hdr.author);
++        const server = hdr.folder.server;
++        if (server.type == "jmap" && sender?.email) {
++          top.MsgAccountManager("am-jmap.xhtml", server, { sender: sender.email, key: server.key });
++        }
++        break;
++      }
+       case "mailContext-copyMessageLink":
+         navigator.clipboard.writeText(
+           MailUtils.constructMidUriSpec(
 diff --git a/mail/base/content/messenger-menubar.inc.xhtml b/mail/base/content/messenger-menubar.inc.xhtml
 index b1f936f8..5cf2883e 100644
 --- a/mail/base/content/messenger-menubar.inc.xhtml
@@ -44762,7 +44804,7 @@ index 171a6ce3..5cda9db7 100644
 +# $server - name of the default outgoing server
 +jmap-send-other-server-text = The account of { $email } can’t send messages, and no outgoing server was chosen for it. Send messages from { $email } through “{ $server }” from now on? You can change this in the account settings.
 diff --git a/mail/locales/en-US/messenger/messenger.ftl b/mail/locales/en-US/messenger/messenger.ftl
-index c67413e1..67cf2c1c 100644
+index c67413e1..d65d3d80 100644
 --- a/mail/locales/en-US/messenger/messenger.ftl
 +++ b/mail/locales/en-US/messenger/messenger.ftl
 @@ -645,6 +645,36 @@ spaces-pinned-button-menuitem-calendar2 =
@@ -44802,12 +44844,18 @@ index c67413e1..67cf2c1c 100644
  spaces-pinned-button-menuitem-chat2 =
      .label = { spaces-toolbar-button-chat2.title }
  
+@@ -916,3 +946,5 @@ tags-format-with-accesskey =
+ #   $name (String) - The default or user-defined name of the tag.
+ tags-format-without-accesskey =
+     .label = { $name }
++
++mail-context-jmap-always-move = Always move mail from this sender…
 diff --git a/mail/locales/en-US/messenger/preferences/am-jmap.ftl b/mail/locales/en-US/messenger/preferences/am-jmap.ftl
 new file mode 100644
-index 00000000..3d695405
+index 00000000..32dec76b
 --- /dev/null
 +++ b/mail/locales/en-US/messenger/preferences/am-jmap.ftl
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,175 @@
 +# This Source Code Form is subject to the terms of the Mozilla Public
 +# License, v. 2.0. If a copy of the MPL was not distributed with this
 +# file, You can obtain one at http://mozilla.org/MPL/2.0/.
@@ -44846,7 +44894,6 @@ index 00000000..3d695405
 +jmap-sieve-deactivate = Deactivate
 +jmap-sieve-delete = Delete
 +# Shown next to the script that the server generates itself.
-+jmap-sieve-managed = Made by the server from its mail rules and your vacation response. Both stop working while another script is active.
 +jmap-sieve-new = New script
 +jmap-sieve-name = Name:
 +jmap-sieve-validate-save = Validate and save
@@ -44904,6 +44951,86 @@ index 00000000..3d695405
 +# Variables:
 +#   $message (String) - Error details.
 +jmap-error = Error: { $message }
++
++jmap-rule-name = Rule name
++jmap-rule-instructions = Drag a rule or focus it and use Alt+Up or Alt+Down to reorder. Save the script to use your changes.
++jmap-rule-summary = If { $condition }, then { $actions }.
++jmap-rule-enabled = Enabled
++jmap-rule-new = Add rule
++jmap-rule-source = Edit as text
++jmap-rule-edit = Edit
++jmap-rule-copy-rule = Duplicate
++jmap-rule-delete = Delete
++jmap-rule-run = Run on Inbox
++jmap-rule-moved = { $name } moved to position { $position }.
++jmap-rule-invalid = Check the rule name, conditions, and actions.
++jmap-rule-unsaved = Save the script to use this rule.
++jmap-rule-test = Match
++jmap-rule-any = Any
++jmap-rule-all = All
++jmap-rule-field = Field
++jmap-rule-operator = Comparison
++jmap-rule-from = From
++jmap-rule-to = To
++jmap-rule-cc = Cc
++jmap-rule-subject = Subject
++jmap-rule-delivered-to = Delivered to
++jmap-rule-attachment = Attachment
++jmap-rule-size = Size
++jmap-rule-body = Body
++jmap-rule-header = Header
++jmap-rule-header-name = Header name
++jmap-rule-address-is = Address is
++jmap-rule-domain-is = Domain is
++jmap-rule-contains = Contains
++jmap-rule-not-contains = Does not contain
++jmap-rule-is = Equals
++jmap-rule-not-is = Does not equal
++jmap-rule-starts-with = Starts with
++jmap-rule-ends-with = Ends with
++jmap-rule-regex = Regular expression
++jmap-rule-matches = Matches pattern
++jmap-rule-greater-than = Greater than
++jmap-rule-less-than = Less than
++jmap-rule-has-any = Has an attachment
++jmap-rule-has-type = Has file extension
++jmap-rule-value = Value
++jmap-rule-action = Action
++jmap-rule-folder = Folder
++jmap-rule-choose = Choose a folder
++jmap-rule-move = Move to
++jmap-rule-copy = Copy to
++jmap-rule-forward = Forward to
++jmap-rule-keep-copy = Keep a copy
++jmap-rule-mark-read = Mark as read
++jmap-rule-star = Star
++jmap-rule-add-label = Add label
++jmap-rule-discard = Discard
++jmap-rule-reject = Reject
++jmap-rule-keep = Keep in Inbox
++jmap-rule-stop = Stop
++jmap-rule-remove = Remove
++jmap-rule-add-test = Add condition
++jmap-rule-add-action = Add action
++jmap-rule-stop-processing = Stop processing more rules
++jmap-rule-spam = Include junk
++jmap-rule-apply = Update rule
++jmap-rule-cancel = Cancel
++jmap-rule-no-matches = No matching messages in the Inbox.
++jmap-rule-confirm = Apply “{ $name }” to { $count } messages in the Inbox of { $account }?
++jmap-rule-applied = Updated { $count } messages.
++jmap-rule-not-applied = Couldn’t finish. Only address and subject tests with filing, read or star actions can run here. Check the Inbox before trying again.
++jmap-rule-stale = The script changed elsewhere. The list was refreshed. Open it again before editing.
++jmap-rule-managed = To keep your filters and out-of-office reply active together, include the managed script first.
++jmap-rule-check-save = No confirmation arrived. Check the refreshed list before saving again.
++jmap-rule-quick = Mail from { $sender }
++jmap-rule-quick-locked = The active script needs to be edited as text. It was left unchanged.
++jmap-rule-managed-description = Stalwart maintains this script for out-of-office replies, mail rules and sender lists.
++jmap-rule-or = or
++jmap-rule-and = and
++jmap-rule-values = Enter each alternative value on a separate line.
++jmap-rule-from-date = First day (UTC)
++jmap-rule-until-date = Last day (UTC)
 diff --git a/mail/modules/AttachmentInfo.sys.mjs b/mail/modules/AttachmentInfo.sys.mjs
 index a9003439..38b3f18e 100644
 --- a/mail/modules/AttachmentInfo.sys.mjs
@@ -44932,10 +45059,10 @@ index 8a6e5738..61eb9fa2 100644
  ["browser_offlineSettings.js"]
 diff --git a/mail/test/browser/account/browser_jmapSettings.js b/mail/test/browser/account/browser_jmapSettings.js
 new file mode 100644
-index 00000000..abea19bd
+index 00000000..53e4f903
 --- /dev/null
 +++ b/mail/test/browser/account/browser_jmapSettings.js
-@@ -0,0 +1,650 @@
+@@ -0,0 +1,694 @@
 +/* Any copyright is dedicated to the Public Domain.
 + * http://creativecommons.org/publicdomain/zero/1.0/ */
 +
@@ -45584,6 +45711,50 @@ index 00000000..abea19bd
 +      Assert.equal(panel.getAttribute("aria-labelledby"), button.id);
 +      Assert.equal(panel.hidden, button != connection);
 +    }
++  });
++});
++
++add_task(async function test_quick_move_and_conflicting_save() {
++  const [alice] = reset();
++  let state = "one";
++  const { call } = alice;
++  alice.call = async function (method, args) {
++    const result = await call.call(this, method, args);
++    if (method == "SieveScript/get") {
++      result.args.state = state;
++    } else if (method == "Mailbox/get") {
++      result.args.list = [{ id: "box", name: "Orders" }];
++    }
++    return result;
++  };
++  await open_advanced_settings(async tab => {
++    const doc = await show(tab, 0);
++    await ready(doc);
++    await doc.defaultView.prepareMoveRule("store@example.org");
++    const cards = doc.getElementById("jmapCards");
++    Assert.ok(BrowserTestUtils.isVisible(cards));
++    const field = cards.querySelector("textarea");
++    Assert.equal(field.value, "store@example.org");
++    const folder = cards.querySelector('option[value="box"]');
++    Assert.equal(folder.textContent, "Orders");
++    folder.selected = true;
++    cards.querySelector('[data-l10n-id="jmap-rule-apply"]').click();
++    Assert.equal(cards.querySelectorAll("li").length, 1);
++    cards.querySelector('[data-l10n-id="jmap-rule-copy-rule"]').click();
++    cards.querySelector('[data-l10n-id="jmap-rule-apply"]').click();
++    const [one, two] = cards.querySelectorAll("li");
++    Assert.ok(two);
++    one.focus();
++    EventUtils.synthesizeKey("KEY_ArrowDown", { altKey: true }, doc.defaultView);
++    Assert.equal(doc.activeElement, cards.querySelectorAll("li")[1]);
++    state = "two";
++    doc.getElementById("jmapSieveSave").click();
++    await wait(
++      () => doc.getElementById("jmapSieveStatus").dataset.l10nId == "jmap-rule-stale",
++      "conflict shown"
++    );
++    Assert.equal(alice.sets("SieveScript/set").length, 0);
++    Assert.equal(alice.sets("SieveScript/validate").length, 1);
 +  });
 +});
 diff --git a/mail/test/browser/composition/browser4.toml b/mail/test/browser/composition/browser4.toml
@@ -49849,6 +50020,43 @@ index ad8a63c3..be2b76ad 100644
          }
          treeitem.id = accountKey;
          // Load the 'open' state of the account from XULStore.json.
+diff --git a/mailnews/base/prefs/content/accountUtils.js b/mailnews/base/prefs/content/accountUtils.js
+index 4033c95f..8bba2b99 100644
+--- a/mailnews/base/prefs/content/accountUtils.js
++++ b/mailnews/base/prefs/content/accountUtils.js
+@@ -121,7 +121,7 @@ function showCalendarWizard() {
+  *   'am-smtp.xhtml'
+  * @param {nsIMsgIncomingServer} [server] - The server of the account to select.
+  */
+-async function MsgAccountManager(selectPage, server) {
++async function MsgAccountManager(selectPage, server, jmapAction = null) {
+   const win = Services.wm.getMostRecentWindow("mail:3pane");
+   if (!win) {
+     // No window available, so force open a new one.
+@@ -130,6 +130,7 @@ async function MsgAccountManager(selectPage, server) {
+       {
+         url: "about:accountsettings",
+         onLoad(event, browser) {
++          browser.contentDocument.documentElement.jmapAction = jmapAction;
+           browser.contentDocument.documentElement.server = server;
+           browser.contentDocument.documentElement.selectPage = selectPage;
+           browser.contentDocument.getElementById("accounttree").focus();
+@@ -155,6 +156,7 @@ async function MsgAccountManager(selectPage, server) {
+   for (const tabInfo of tabmail.tabInfo) {
+     const tab = tabmail.getTabForBrowser(tabInfo.browser);
+     if (tab?.urlbar?.value == "about:accountsettings") {
++      tab.browser.contentDocument.documentElement.jmapAction = jmapAction;
+       tab.browser.contentDocument.documentElement.server = server;
+       tab.browser.contentDocument.documentElement.selectPage = selectPage;
+       tab.browser.contentWindow.onLoad();
+@@ -167,6 +169,7 @@ async function MsgAccountManager(selectPage, server) {
+   tabmail.openTab("contentTab", {
+     url: "about:accountsettings",
+     onLoad(event, browser) {
++      browser.contentDocument.documentElement.jmapAction = jmapAction;
+       browser.contentDocument.documentElement.server = server;
+       browser.contentDocument.documentElement.selectPage = selectPage;
+       browser.contentDocument.getElementById("accounttree").focus();
 diff --git a/mailnews/base/prefs/content/am-jmap-pages.js b/mailnews/base/prefs/content/am-jmap-pages.js
 new file mode 100644
 index 00000000..2276cf25
@@ -49934,6 +50142,446 @@ index 00000000..2276cf25
 +  JmapPages.showStalwart(supported);
 +  await updatePageTitle(view, supported);
 +}
+diff --git a/mailnews/base/prefs/content/am-jmap-rules.js b/mailnews/base/prefs/content/am-jmap-rules.js
+new file mode 100644
+index 00000000..03d4d725
+--- /dev/null
++++ b/mailnews/base/prefs/content/am-jmap-rules.js
+@@ -0,0 +1,434 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++/* import-globals-from am-jmap.js */
++/* import-globals-from am-jmap-sieve.js */
++
++const { JmapFilters } = ChromeUtils.importESModule("resource:///modules/jmap/JmapFilters.sys.mjs");
++
++const ruleUI = {
++  node(tag, label, attrs) {
++    const element = document.createElement(tag);
++    if (label)
++      document.l10n.setAttributes(element, "jmap-rule-" + label.replaceAll("_", "-"), attrs);
++    return element;
++  },
++  button(label, doIt) {
++    const b = this.node("button", label);
++    b.type = "button";
++    b.addEventListener("click", doIt);
++    return b;
++  },
++  field(parent, label, input) {
++    const group = this.node("label");
++    group.append(this.node("span", label), input);
++    parent.append(group);
++    return input;
++  },
++  input(parent, label, value, type = "text") {
++    const element = this.node("input");
++    element.type = type;
++    if (type == "checkbox") element.checked = !!value;
++    else element.value = value ?? "";
++    return this.field(parent, label, element);
++  },
++  menu(parent, label, choices, selected) {
++    const menu = this.node("select");
++    for (const key of choices) {
++      const option = this.node("option", key);
++      option.value = key;
++      menu.append(option);
++    }
++    if (choices.includes(selected)) menu.value = selected;
++    return this.field(parent, label, menu);
++  },
++
++  async open(editor, client, accountId, text) {
++    const model = JmapFilters.open(text);
++    const visual = document.getElementById("jmapCards");
++    visual.hidden = true;
++    document.getElementById("jmapRaw").hidden = false;
++    if (!model) return;
++    const ext =
++      client.accounts?.[accountId]?.accountCapabilities?.[CAP.Sieve]?.sieveExtensions ??
++      client.capabilities?.[CAP.Sieve]?.sieveExtensions ??
++      [];
++    const mailKey = accountKey(client, CAP.Mail);
++    const { list = [] } = await jmapCall(
++      gView.server,
++      "Mailbox/get",
++      { ids: null, properties: ["name", "role", "parentId"] },
++      CAP.Mail,
++      mailKey
++    );
++    if (editor != gEditor) return;
++    const boxes = new Map(list.map(m => [m.id, m]));
++    const paths = new Map();
++    for (const box of list) {
++      const seen = new Set();
++      let current = box;
++      const names = [];
++      while (current && !seen.has(current.id)) {
++        seen.add(current.id);
++        names.unshift(current.role == "inbox" ? "INBOX" : current.name);
++        current = boxes.get(current.parentId);
++      }
++      paths.set(box.id, names.join("/"));
++    }
++    Object.assign(editor, {
++      model,
++      ext,
++      paths,
++      mailKey,
++      inbox: list.find(m => m.role == "inbox")?.id,
++      stalwart: !!client.supportsAccount?.("urn:stalwart:jmap", accountId),
++    });
++    this.render(editor);
++  },
++
++  async summary(node, rule) {
++    const word = key => document.l10n.formatValue("jmap-rule-" + key.replaceAll("_", "-"));
++    const conditions = await Promise.all(
++      rule.conditions.map(async c =>
++        [
++          c.headerName ?? (await word(c.field)),
++          c.field == "all" ? "" : await word(c.comparator),
++          String(c.value),
++        ]
++          .filter(Boolean)
++          .join(" ")
++      )
++    );
++    const actions = await Promise.all(
++      rule.actions.map(async a => [await word(a.type), a.value].filter(Boolean).join(" "))
++    );
++    const join = await word(rule.matchType == "any" ? "or" : "and");
++    document.l10n.setAttributes(node, "jmap-rule-summary", {
++      condition: conditions.join(" " + join + " "),
++      actions: actions.join(", "),
++    });
++  },
++
++  render(editor, focus = -1) {
++    const visual = document.getElementById("jmapCards");
++    visual.hidden = false;
++    document.getElementById("jmapRaw").hidden = true;
++    document.getElementById("jmapSieveSave").disabled = !!editor.stale;
++    const cards = this.node("ol");
++    const rules = editor.model.meta.rules;
++    let dragged;
++    const move = (from, to) => {
++      if (from == to || to < 0 || to >= rules.length) return;
++      const [rule] = rules.splice(from, 1);
++      rules.splice(to, 0, rule);
++      this.render(editor, to);
++      setStatus("jmapSieveStatus", "jmap-rule-moved", { name: rule.name, position: to + 1 });
++    };
++    for (const [i, rule] of rules.entries()) {
++      const li = this.node("li");
++      li.draggable = true;
++      li.tabIndex = 0;
++      li.addEventListener("dragstart", event => {
++        dragged = i;
++        event.dataTransfer.setData("application/x-jmap-rule", String(i));
++      });
++      li.addEventListener("dragend", () => {
++        dragged = undefined;
++      });
++      li.addEventListener("dragover", event => {
++        if (dragged != null) event.preventDefault();
++      });
++      li.addEventListener("drop", event => {
++        event.preventDefault();
++        if (dragged != null) move(dragged, i);
++      });
++      li.addEventListener("keydown", event => {
++        if (event.altKey && ["ArrowUp", "ArrowDown"].includes(event.key)) {
++          event.preventDefault();
++          move(i, i + (event.key == "ArrowUp" ? -1 : 1));
++        }
++      });
++      const name = this.node("strong");
++      name.textContent = rule.name;
++      const summary = this.node("p");
++      this.summary(summary, rule);
++      li.append(name, summary);
++      const enabled = this.input(li, "enabled", rule.enabled, "checkbox");
++      enabled.addEventListener("change", () => {
++        rule.enabled = enabled.checked;
++      });
++      li.append(
++        this.button("edit", () => this.edit(editor, rule, i)),
++        this.button("copy-rule", () =>
++          this.edit(
++            editor,
++            { ...structuredClone(rule), id: "bw-" + crypto.randomUUID() },
++            rules.length
++          )
++        ),
++        this.button("delete", () => {
++          rules.splice(i, 1);
++          this.render(editor, Math.min(i, rules.length - 1));
++        }),
++        this.button("run", () => this.run(editor, rule))
++      );
++      cards.append(li);
++    }
++    visual.replaceChildren(
++      this.node("p", "instructions"),
++      cards,
++      this.button("new", () => this.edit(editor, JmapFilters.moveFrom("", ""), rules.length)),
++      this.button("source", () => {
++        try {
++          const text = this.text(editor);
++          const input = document.getElementById("jmapSieveEditor");
++          input.value = text;
++          visual.hidden = true;
++          document.getElementById("jmapRaw").hidden = false;
++          editor.model = null;
++          input.focus();
++        } catch {
++          setStatus("jmapSieveStatus", "jmap-rule-invalid", null, true);
++        }
++      })
++    );
++    cards.children[focus]?.focus();
++  },
++
++  text(editor) {
++    return editor.model
++      ? JmapFilters.generate(editor.model, editor.ext, editor.stalwart)
++      : document.getElementById("jmapSieveEditor").value;
++  },
++
++  edit(editor, rule, index) {
++    const form = this.node("div");
++    const name = this.input(form, "name", rule.name);
++    form.append(this.node("p", "values"));
++    const mode = this.menu(form, "test", ["any", "all"], rule.matchType);
++    const conditions = this.node("div"),
++      actions = this.node("div");
++    const readers = new Map();
++    const add = (parent, original) => {
++      const row = this.node("div");
++      row.className = "row";
++      const remove = this.button("remove", () => {
++        readers.delete(row);
++        row.remove();
++      });
++      parent.append(row);
++      const detail = this.node("span");
++      if (parent == conditions) {
++        const field = this.menu(row, "field", Object.keys(JmapFilters.fields), original.field);
++        const render = () => {
++          detail.replaceChildren();
++          const cmp = this.menu(
++            detail,
++            "operator",
++            JmapFilters.fields[field.value],
++            original.comparator
++          );
++          const header =
++            field.value == "header" && this.input(detail, "header-name", original.headerName);
++          const input = this.field(detail, "value", this.node("textarea"));
++          input.value = [original.value ?? ""].flat().join("\n");
++          const hide = () => {
++            input.parentElement.hidden = field.value == "all" || cmp.value == "has_any";
++          };
++          hide();
++          cmp.addEventListener("change", hide);
++          readers.set(row, () => {
++            const values = input.value.split("\n").filter(Boolean);
++            if (!input.parentElement.hidden && !values.length) throw new Error("missing value");
++            const c = {
++              ...original,
++              field: field.value,
++              comparator: cmp.value,
++              value: values.length > 1 ? values : (values[0] ?? ""),
++            };
++            if (header) c.headerName = header.value;
++            else delete c.headerName;
++            return c;
++          });
++        };
++        field.addEventListener("change", render);
++        render();
++      } else {
++        const type = this.menu(
++          row,
++          "action",
++          JmapFilters.actions.filter(
++            a => a != "reject" || editor.ext.includes(a) || a == original.type
++          ),
++          original.type
++        );
++        const render = () => {
++          detail.replaceChildren();
++          const folder = ["move", "copy"].includes(type.value);
++          let input, keep;
++          if (folder) {
++            input = this.field(detail, "folder", this.node("select"));
++            input.append(this.node("option", "choose"));
++            input.firstChild.value = "";
++            for (const [id, path] of editor.paths) {
++              const option = this.node("option");
++              option.value = id;
++              option.textContent = path;
++              option.selected = original.mailboxId
++                ? original.mailboxId == id
++                : original.value == path;
++              input.append(option);
++            }
++          } else if (["forward", "reject", "add_label"].includes(type.value)) {
++            input = this.input(detail, "value", original.value);
++            if (type.value == "forward")
++              keep = this.input(detail, "keep-copy", original.keepCopy, "checkbox");
++          }
++          readers.set(row, () => {
++            const a = { ...original, type: type.value };
++            if (input && !input.value.trim()) throw new Error("missing value");
++            if (folder) {
++              a.mailboxId = input.value;
++              a.value = editor.paths.get(input.value);
++            } else {
++              delete a.mailboxId;
++              if (input) a.value = input.value;
++              else delete a.value;
++            }
++            if (keep) a.keepCopy = keep.checked;
++            else delete a.keepCopy;
++            return a;
++          });
++        };
++        type.addEventListener("change", render);
++        render();
++      }
++      row.append(detail, remove);
++    };
++    for (const condition of rule.conditions) add(conditions, condition);
++    for (const action of rule.actions) add(actions, action);
++    form.append(
++      conditions,
++      this.button("add-test", () => add(conditions, {})),
++      actions,
++      this.button("add-action", () => add(actions, {}))
++    );
++    const from = this.input(form, "from-date", rule.activeFrom?.slice(0, 10), "date");
++    const until = this.input(form, "until-date", rule.activeUntil?.slice(0, 10), "date");
++    const stop = this.input(form, "stop-processing", rule.stopProcessing, "checkbox");
++    const spam = this.input(form, "spam", rule.includeSpam, "checkbox");
++    const read = box => Array.from(box.children, row => readers.get(row)());
++    form.append(
++      this.button("apply", () => {
++        try {
++          const edited = {
++            ...rule,
++            name: name.value.trim(),
++            conditions: read(conditions),
++            actions: read(actions),
++            matchType: mode.value,
++            stopProcessing: stop.checked,
++            includeSpam: spam.checked,
++          };
++          for (const [input, prop, clock] of [
++            [from, "activeFrom", "T00:00:00Z"],
++            [until, "activeUntil", "T23:59:59Z"],
++          ]) {
++            if (input.value && input.value != rule[prop]?.slice(0, 10))
++              edited[prop] = input.value + clock;
++            if (!input.value) delete edited[prop];
++          }
++          if (
++            edited.activeFrom &&
++            edited.activeUntil &&
++            Date.parse(edited.activeFrom) > Date.parse(edited.activeUntil)
++          )
++            throw new Error("invalid period");
++          JmapFilters.generate(
++            { meta: { version: 1, rules: [{ ...edited, enabled: true }] }, before: "", after: "" },
++            editor.ext,
++            editor.stalwart
++          );
++          editor.model.meta.rules[index] = edited;
++          this.render(editor, index);
++          setStatus("jmapSieveStatus", "jmap-rule-unsaved");
++        } catch {
++          setStatus("jmapSieveStatus", "jmap-rule-invalid", null, true);
++        }
++      }),
++      this.button("cancel", () => this.render(editor, index))
++    );
++    document.getElementById("jmapCards").replaceChildren(form);
++    document.getElementById("jmapSieveSave").disabled = true;
++    name.focus();
++  },
++
++  async run(editor, rule) {
++    const view = gView;
++    const call = (method, args) => jmapCall(view.server, method, args, CAP.Mail, editor.mailKey);
++    const current = () =>
++      view == gView && editor == gEditor && editor.model?.meta.rules.includes(rule);
++    try {
++      if (!editor.inbox) throw new Error("no inbox");
++      const snapshot = structuredClone(rule);
++      const readLimit = 100;
++      const seen = new Set();
++      JmapFilters.plan(snapshot, [], editor.inbox);
++      const read = () => call("Email/get", { ids: [] });
++      let { state } = await read();
++      if (!state) throw new Error("missing state");
++      const update = {};
++      for (let position = 0; current();) {
++        const { ids } = await call("Email/query", {
++          filter: { inMailbox: editor.inbox },
++          position,
++          limit: readLimit,
++        });
++        if (!ids.length) break;
++        for (const id of ids) {
++          if (seen.has(id)) throw new Error("stale");
++          seen.add(id);
++        }
++        const page = await call("Email/get", {
++          ids,
++          properties: ["subject", "from", "to", "cc", "mailboxIds"],
++        });
++        if (page.state != state || page.list.length != ids.length) throw new Error("stale");
++        Object.assign(update, JmapFilters.plan(snapshot, page.list, editor.inbox));
++        position += ids.length;
++      }
++      const ids = Object.keys(update);
++      if (!current()) return;
++      if (!ids.length) {
++        setStatus("jmapSieveStatus", "jmap-rule-no-matches");
++        return;
++      }
++      const message = await document.l10n.formatValue("jmap-rule-confirm", {
++        name: snapshot.name,
++        count: ids.length,
++        account: view.server.prettyName,
++      });
++      if (
++        !current() ||
++        JSON.stringify(snapshot) != JSON.stringify(rule) ||
++        !Services.prompt.confirm(window, view.server.prettyName, message)
++      )
++        return;
++      for (let i = 0; i < ids.length; i += 100) {
++        if (!current()) return;
++        const batch = ids.slice(i, i + 100);
++        const result = await call("Email/set", {
++          ifInState: state,
++          update: Object.fromEntries(batch.map(id => [id, update[id]])),
++        });
++        state = result.newState;
++        if (!state || !batch.every(id => Object.hasOwn(result.updated ?? {}, id)))
++          throw new Error("not applied");
++      }
++      if (current()) setStatus("jmapSieveStatus", "jmap-rule-applied", { count: ids.length });
++    } catch {
++      if (current()) setStatus("jmapSieveStatus", "jmap-rule-not-applied", null, true);
++    }
++  },
++};
 diff --git a/mailnews/base/prefs/content/am-jmap-server.js b/mailnews/base/prefs/content/am-jmap-server.js
 new file mode 100644
 index 00000000..8492eeef
@@ -50136,15 +50784,16 @@ index 00000000..8492eeef
 +};
 diff --git a/mailnews/base/prefs/content/am-jmap-sieve.js b/mailnews/base/prefs/content/am-jmap-sieve.js
 new file mode 100644
-index 00000000..27d6f16a
+index 00000000..428613ef
 --- /dev/null
 +++ b/mailnews/base/prefs/content/am-jmap-sieve.js
-@@ -0,0 +1,367 @@
+@@ -0,0 +1,472 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 +
 +/* import-globals-from am-jmap.js */
++/* import-globals-from am-jmap-rules.js */
 +
 +/**
 + * The open Sieve editor, if any. `script` is null for a new script.
@@ -50158,7 +50807,6 @@ index 00000000..27d6f16a
 + * response. It can't be edited or deleted.
 + */
 +const MANAGED_SCRIPT = "managed";
-+
 +
 +// Sieve scripts (RFC 9661).
 +
@@ -50178,7 +50826,7 @@ index 00000000..27d6f16a
 +    }
 +    await savesDone(`sieve ${view.server.key}`);
 +    const account = await currentAccountKey(view.server, CAP.Sieve);
-+    const { list } = await jmapCall(
++    const { list, state } = await jmapCall(
 +      view.server,
 +      "SieveScript/get",
 +      { ids: null },
@@ -50188,11 +50836,19 @@ index 00000000..27d6f16a
 +    if (view != gView) {
 +      return;
 +    }
++    view.scripts = list ?? [];
++    view.sieveState = state;
 +    view.sieveAccount = account;
 +    box.disabled = false;
 +    document.getElementById("jmapSieveNew").disabled = false;
 +    renderScripts(list ?? []);
 +    setStatus("jmapSieveStatus", null);
++    const root = parent.document.documentElement;
++    if (root.jmapAction?.sender && root.jmapAction.key == view.server.key) {
++      const { sender } = root.jmapAction;
++      root.jmapAction = null;
++      await prepareMoveRule(sender);
++    }
 +  } catch (e) {
 +    if (view == gView) {
 +      setErrorStatus("jmapSieveStatus", e);
@@ -50224,8 +50880,8 @@ index 00000000..27d6f16a
 +      : mk("jmap-sieve-activate", () => setActive(script.id));
 +    if (script.name == MANAGED_SCRIPT) {
 +      const note = document.createElement("small");
-+      document.l10n.setAttributes(note, "jmap-sieve-managed");
-+      row.append(name, toggle, note);
++      document.l10n.setAttributes(note, "jmap-rule-managed-description");
++      row.append(name, note);
 +    } else {
 +      row.append(
 +        name,
@@ -50239,13 +50895,7 @@ index 00000000..27d6f16a
 +}
 +
 +async function sieveSet(view, args, account = view.sieveAccount) {
-+  const result = await jmapCall(
-+    view.server,
-+    "SieveScript/set",
-+    args,
-+    CAP.Sieve,
-+    account
-+  );
++  const result = await jmapCall(view.server, "SieveScript/set", args, CAP.Sieve, account);
 +  for (const key of ["notCreated", "notUpdated", "notDestroyed"]) {
 +    const errs = result?.[key];
 +    if (errs && Object.keys(errs).length) {
@@ -50256,21 +50906,56 @@ index 00000000..27d6f16a
 +  return result;
 +}
 +
++// Stalwart activates its own script on the next managed write unless
++// the active script runs it. Never rewrite a hand-edited script to do it.
++async function checkManaged(view, id = null) {
++  const client = await connect(view.server);
++  const accountId = checkAccount(client, CAP.Sieve, view.sieveAccount);
++  if (!client.supportsAccount?.("urn:stalwart:jmap", accountId)) {
++    return null;
++  }
++  const { list, state } = await jmapCall(
++    view.server,
++    "SieveScript/get",
++    { ids: null },
++    CAP.Sieve,
++    view.sieveAccount
++  );
++  const script = list.find(s => (id ? s.id == id : s.isActive));
++  if (id && !script) {
++    throw new Error(await document.l10n.formatValue("jmap-rule-stale"));
++  }
++  if (script && script.name != MANAGED_SCRIPT) {
++    const { blob } = await client.download(script.blobId, { accountId, type: "application/sieve" });
++    if (!JmapFilters.includesManaged(await blob.text())) {
++      throw new Error(await document.l10n.formatValue("jmap-rule-managed"));
++    }
++  }
++  return state;
++}
++
 +async function setActive(id) {
 +  const view = gView;
 +  try {
-+    await saveInOrder(`sieve ${view.server.key}`, () =>
-+      sieveSet(
-+        view,
-+        id
-+          ? { onSuccessActivateScript: id }
-+          : { onSuccessDeactivateScript: true }
-+      )
-+    );
++    await saveInOrder("sieve " + view.server.key, async () => {
++      const managed = view.scripts.find(s => s.name == MANAGED_SCRIPT);
++      const target = id || managed?.id;
++      const state = target ? await checkManaged(view, target) : view.sieveState;
++      const args = target
++        ? { onSuccessActivateScript: target }
++        : { onSuccessDeactivateScript: true };
++      if (state) {
++        args.ifInState = state;
++      }
++      await sieveSet(view, args);
++    });
 +    if (view == gView) {
 +      await loadSieve();
 +    }
 +  } catch (e) {
++    if (view == gView) {
++      await loadSieve();
++    }
 +    reportFailedSave(view, "jmapSieveStatus", e);
 +  }
 +}
@@ -50284,13 +50969,7 @@ index 00000000..27d6f16a
 + */
 +async function destroyScript(view, id) {
 +  const read = () =>
-+    jmapCall(
-+      view.server,
-+      "SieveScript/get",
-+      { ids: null },
-+      CAP.Sieve,
-+      view.sieveAccount
-+    );
++    jmapCall(view.server, "SieveScript/get", { ids: null }, CAP.Sieve, view.sieveAccount);
 +  for (let attempt = 1; ; attempt++) {
 +    const { list = [], state } = await read();
 +    const current = list.find(s => s.id == id);
@@ -50298,13 +50977,15 @@ index 00000000..27d6f16a
 +      return;
 +    }
 +    if (!current.isActive) {
-+      await sieveSet(view, { destroy: [id] });
++      await sieveSet(view, { ...(state ? { ifInState: state } : {}), destroy: [id] });
 +      return;
 +    }
 +    try {
 +      await sieveSet(view, {
 +        ...(state ? { ifInState: state } : {}),
-+        onSuccessDeactivateScript: true,
++        ...(list.some(s => s.name == MANAGED_SCRIPT)
++          ? { onSuccessActivateScript: list.find(s => s.name == MANAGED_SCRIPT).id }
++          : { onSuccessDeactivateScript: true }),
 +      });
 +      break;
 +    } catch (e) {
@@ -50352,9 +51033,7 @@ index 00000000..27d6f16a
 +    return;
 +  }
 +  try {
-+    await saveInOrder(`sieve ${view.server.key}`, () =>
-+      destroyScript(view, script.id)
-+    );
++    await saveInOrder(`sieve ${view.server.key}`, () => destroyScript(view, script.id));
 +    if (view == gView) {
 +      if (gEditor?.script?.id == script.id) {
 +        closeEditor();
@@ -50368,13 +51047,16 @@ index 00000000..27d6f16a
 +
 +function closeEditor() {
 +  gEditor = null;
++  document.getElementById("jmapCards").replaceChildren();
++  document.getElementById("jmapCards").hidden = true;
++  document.getElementById("jmapRaw").hidden = false;
 +  document.getElementById("jmapSieveEditBox").hidden = true;
 +  document.getElementById("jmapSieveEditor").value = "";
 +}
 +
 +/** Whether the script can be changed and saved. */
 +function setEditorEnabled(enabled) {
-+  for (const id of ["jmapSieveName", "jmapSieveEditor", "jmapSieveSave"]) {
++  for (const id of ["jmapSieveName", "jmapSieveEditor", "jmapSieveSave", "jmapCards"]) {
 +    document.getElementById(id).disabled = !enabled;
 +  }
 +}
@@ -50386,31 +51068,40 @@ index 00000000..27d6f16a
 +    // account is signed in later.
 +    return;
 +  }
-+  const editor = { script, account: sieveAccount };
++  closeEditor();
++  const editor = { script, account: sieveAccount, state: gView.sieveState };
 +  gEditor = editor;
 +  document.getElementById("jmapSieveName").value = script?.name ?? "";
 +  const input = document.getElementById("jmapSieveEditor");
 +  input.value = "";
 +  document.getElementById("jmapSieveEditBox").hidden = false;
-+  setEditorEnabled(!script);
-+  if (!script) {
-+    setStatus("jmapSieveStatus", null);
-+    return;
-+  }
++  setEditorEnabled(false);
 +  setStatus("jmapSieveStatus", "jmap-loading");
 +  try {
 +    await savesDone(`sieve ${server.key}`);
 +    const client = await connect(server);
 +    const accountId = checkAccount(client, CAP.Sieve, editor.account);
++    if (gEditor != editor) return;
++    if (!script) {
++      await ruleUI.open(editor, client, accountId, "");
++      if (gEditor == editor) {
++        setEditorEnabled(true);
++        setStatus("jmapSieveStatus", null);
++      }
++      return;
++    }
 +    // The list can be older than the last save.
-+    const { list } = await jmapCall(
++    const { list, state } = await jmapCall(
 +      server,
 +      "SieveScript/get",
 +      { ids: [script.id] },
 +      CAP.Sieve,
 +      editor.account
 +    );
-+    const current = list?.find(s => s.id == script.id) ?? script;
++    const current = list?.find(s => s.id == script.id);
++    if (!current) throw new Error(await document.l10n.formatValue("jmap-rule-stale"));
++    editor.script = current;
++    editor.state = state;
 +    const { blob } = await client.download(current.blobId, {
 +      accountId,
 +      type: "application/sieve",
@@ -50422,6 +51113,8 @@ index 00000000..27d6f16a
 +    }
 +    document.getElementById("jmapSieveName").value = current.name ?? "";
 +    input.value = text;
++    await ruleUI.open(editor, client, accountId, text);
++    if (editor != gEditor) return;
 +    setEditorEnabled(true);
 +    setStatus("jmapSieveStatus", null);
 +  } catch (e) {
@@ -50456,20 +51149,49 @@ index 00000000..27d6f16a
 +  if (validation?.error) {
 +    return validation.error.description || validation.error.type;
 +  }
-+  await sieveSet(
-+    view,
-+    editor.script
-+      ? { update: { [editor.script.id]: { name, blobId } } }
-+      : { create: { new1: { name, blobId } } },
++  const { list, state } = await jmapCall(
++    view.server,
++    "SieveScript/get",
++    { ids: null },
++    CAP.Sieve,
 +    editor.account
 +  );
++  if (
++    (editor.state && state != editor.state) ||
++    (editor.script && !list.some(s => s.id == editor.script.id && s.blobId == editor.script.blobId))
++  ) {
++    throw Object.assign(new Error("stateMismatch"), { type: "stateMismatch" });
++  }
++  const active = list.find(s => s.isActive);
++  const activate = editor.model && !editor.script && (!active || active.name == MANAGED_SCRIPT);
++  if (
++    client.supportsAccount?.("urn:stalwart:jmap", accountId) &&
++    (activate || editor.script?.isActive || !active) &&
++    !JmapFilters.includesManaged(text)
++  ) {
++    return document.l10n.formatValue("jmap-rule-managed");
++  }
++  const args = editor.script
++    ? { update: { [editor.script.id]: { name, blobId } } }
++    : { create: { new1: { name, blobId } } };
++  if (state) args.ifInState = state;
++  if (activate) args.onSuccessActivateScript = "#new1";
++  editor.sending = true;
++  await sieveSet(view, args, editor.account);
++  editor.sending = false;
 +  return null;
 +}
 +
 +async function saveScript() {
 +  const view = gView;
 +  const editor = gEditor;
-+  const text = document.getElementById("jmapSieveEditor").value;
++  let text;
++  try {
++    text = ruleUI.text(editor);
++  } catch {
++    setStatus("jmapSieveStatus", "jmap-rule-invalid", null, true);
++    return;
++  }
 +  const name = document.getElementById("jmapSieveName").value.trim() || null;
 +  setEditorEnabled(false);
 +  setStatus("jmapSieveStatus", "jmap-saving");
@@ -50481,12 +51203,7 @@ index 00000000..27d6f16a
 +      if (view != gView) {
 +        throw new Error(invalid);
 +      }
-+      setStatus(
-+        "jmapSieveStatus",
-+        "jmap-sieve-invalid",
-+        { message: invalid },
-+        true
-+      );
++      setStatus("jmapSieveStatus", "jmap-sieve-invalid", { message: invalid }, true);
 +      return;
 +    }
 +    if (view != gView) {
@@ -50500,11 +51217,47 @@ index 00000000..27d6f16a
 +      setStatus("jmapSieveStatus", "jmap-saved");
 +    }
 +  } catch (e) {
-+    reportFailedSave(view, "jmapSieveStatus", e);
++    if (editor == gEditor && (editor.sending || e.type == "stateMismatch")) {
++      await loadSieve();
++      if (editor == gEditor) {
++        setStatus(
++          "jmapSieveStatus",
++          e.type == "stateMismatch" ? "jmap-rule-stale" : "jmap-rule-check-save",
++          null,
++          true
++        );
++        editor.sending = false;
++        editor.stale = true;
++      }
++    } else {
++      reportFailedSave(view, "jmapSieveStatus", e);
++    }
 +  } finally {
 +    if (editor == gEditor) {
 +      setEditorEnabled(true);
++      if (editor.stale) document.getElementById("jmapSieveSave").disabled = true;
 +    }
++  }
++}
++
++async function prepareMoveRule(sender) {
++  const view = gView;
++  JmapPages.select(document.getElementById("jmapTabFilters"));
++  if (!gEditor) {
++    const active = view.scripts.find(s => s.isActive && s.name != MANAGED_SCRIPT);
++    await editScript(active ?? null);
++  }
++  const editor = gEditor;
++  if (view != gView || !editor?.model || editor.account != view.sieveAccount) {
++    if (view == gView) setStatus("jmapSieveStatus", "jmap-rule-quick-locked", null, true);
++    return;
++  }
++  const name = await document.l10n.formatValue("jmap-rule-quick", { sender });
++  if (editor == gEditor) {
++    if (!editor.script) {
++      document.getElementById("jmapSieveName").value = name;
++    }
++    ruleUI.edit(editor, JmapFilters.moveFrom(sender, name), editor.model.meta.rules.length);
 +  }
 +}
 diff --git a/mailnews/base/prefs/content/am-jmap-signin.js b/mailnews/base/prefs/content/am-jmap-signin.js
@@ -50832,10 +51585,10 @@ index 00000000..eee54dea
 +}
 diff --git a/mailnews/base/prefs/content/am-jmap-vacation.js b/mailnews/base/prefs/content/am-jmap-vacation.js
 new file mode 100644
-index 00000000..621ca2b1
+index 00000000..f3833497
 --- /dev/null
 +++ b/mailnews/base/prefs/content/am-jmap-vacation.js
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,105 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -50915,19 +51668,20 @@ index 00000000..621ca2b1
 +      subject: document.getElementById("jmapVacationSubject").value || null,
 +      textBody: document.getElementById("jmapVacationText").value || null,
 +      htmlBody: html || null,
-+      fromDate: fromLocalInput(
-+        document.getElementById("jmapVacationFrom").value
-+      ),
++      fromDate: fromLocalInput(document.getElementById("jmapVacationFrom").value),
 +      toDate: fromLocalInput(document.getElementById("jmapVacationTo").value),
 +    };
-+    const result = await saveInOrder(`vacation ${view.server.key}`, () =>
-+      jmapCall(
-+        view.server,
-+        "VacationResponse/set",
-+        { update: { singleton: patch } },
-+        CAP.Vacation,
-+        view.vacationAccount
-+      )
++    const result = await saveInOrder("vacation " + view.server.key, () =>
++      saveInOrder("sieve " + view.server.key, async () => {
++        await checkManaged(view);
++        return jmapCall(
++          view.server,
++          "VacationResponse/set",
++          { update: { singleton: patch } },
++          CAP.Vacation,
++          view.vacationAccount
++        );
++      })
 +    );
 +    const err = result?.notUpdated?.singleton;
 +    if (err) {
@@ -51465,10 +52219,10 @@ index 00000000..9800ca38
 +});
 diff --git a/mailnews/base/prefs/content/am-jmap.xhtml b/mailnews/base/prefs/content/am-jmap.xhtml
 new file mode 100644
-index 00000000..32a71d53
+index 00000000..fd20e3d7
 --- /dev/null
 +++ b/mailnews/base/prefs/content/am-jmap.xhtml
-@@ -0,0 +1,242 @@
+@@ -0,0 +1,254 @@
 +<?xml version="1.0"?>
 +
 +<!-- This Source Code Form is subject to the terms of the Mozilla Public
@@ -51502,7 +52256,16 @@ index 00000000..32a71d53
 +    <script defer="defer" src="chrome://messenger/content/am-jmap-sieve.js"></script>
 +    <script defer="defer" src="chrome://messenger/content/am-jmap-server.js"></script>
 +    <script defer="defer" src="chrome://messenger/content/am-jmap.js"></script>
++    <script defer="defer" src="chrome://messenger/content/am-jmap-rules.js"></script>
 +    <style>
++      #jmapCards { border: none; padding: 0; }
++      #jmapCards ol { padding: 0; }
++      #jmapCards li { border: 1px solid var(--in-content-box-border-color, GrayText); border-radius: 6px; padding: 1em; margin-block: .6em; }
++      #jmapCards li strong, #jmapCards li p { flex-basis: 100%; margin: 0; }
++      #jmapCards li:focus-visible { outline: 2px solid AccentColor; }
++      #jmapCards label { display: inline-flex; align-items: center; flex-wrap: wrap; gap: .5em; margin: .25em; max-inline-size: 100%; }
++      #jmapCards select { max-inline-size: 100%; }
++      #jmapCards textarea { min-height: 2.5em; }
 +      fieldset { margin-block: 1em; }
 +      fieldset[disabled] { opacity: 0.6; }
 +      .row { display: flex; gap: 0.5em; align-items: center; margin-block: 0.3em; }
@@ -51599,8 +52362,11 @@ index 00000000..32a71d53
 +              <label for="jmapSieveName" data-l10n-id="jmap-sieve-name"></label>
 +              <input id="jmapSieveName" type="text" />
 +            </div>
-+            <label for="jmapSieveEditor" data-l10n-id="jmap-script-source"></label>
-+            <textarea id="jmapSieveEditor" spellcheck="false"></textarea>
++            <fieldset id="jmapCards" hidden="hidden"></fieldset>
++            <div id="jmapRaw">
++              <label for="jmapSieveEditor" data-l10n-id="jmap-script-source"></label>
++              <textarea id="jmapSieveEditor" spellcheck="false"></textarea>
++            </div>
 +            <div class="row">
 +              <button id="jmapSieveSave" data-l10n-id="jmap-sieve-validate-save"></button>
 +              <button id="jmapSieveCancel" data-l10n-id="jmap-cancel"></button>
@@ -52697,14 +53463,15 @@ index e766e764..c04ce134 100644
      if (this.listener) {
        this.listener.onQueryCompleted(aCollection);
 diff --git a/mailnews/jar.mn b/mailnews/jar.mn
-index 5661ae5f..51b1a6c0 100644
+index 5661ae5f..5dd21134 100644
 --- a/mailnews/jar.mn
 +++ b/mailnews/jar.mn
-@@ -30,6 +30,13 @@ messenger.jar:
+@@ -30,6 +30,14 @@ messenger.jar:
      content/messenger/am-copies.js                                             (base/prefs/content/am-copies.js)
      content/messenger/am-junk.xhtml                                            (base/prefs/content/am-junk.xhtml)
      content/messenger/am-junk.js                                               (base/prefs/content/am-junk.js)
 +    content/messenger/am-jmap-pages.js                                         (base/prefs/content/am-jmap-pages.js)
++    content/messenger/am-jmap-rules.js                                         (base/prefs/content/am-jmap-rules.js)
 +    content/messenger/am-jmap-signin.js                                        (base/prefs/content/am-jmap-signin.js)
 +    content/messenger/am-jmap-vacation.js                                      (base/prefs/content/am-jmap-vacation.js)
 +    content/messenger/am-jmap-sieve.js                                         (base/prefs/content/am-jmap-sieve.js)
@@ -56337,6 +57104,469 @@ index 00000000..124637b0
 +export function isJmapMethodError(error, type) {
 +  return error instanceof JmapMethodError && error.is(type);
 +}
+diff --git a/mailnews/protocols/jmap/modules/JmapFilters.sys.mjs b/mailnews/protocols/jmap/modules/JmapFilters.sys.mjs
+new file mode 100644
+index 00000000..e2684293
+--- /dev/null
++++ b/mailnews/protocols/jmap/modules/JmapFilters.sys.mjs
+@@ -0,0 +1,457 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++// Bulwark's interchange format. Only replace blocks that can be accounted
++// for by the metadata. Everything else stays in the text editor or is
++// retained verbatim, including the host's Server rules region.
++const BEGIN = "/* @metadata:begin";
++const END = "@metadata:end */";
++const textTests = [
++  "contains",
++  "not_contains",
++  "is",
++  "not_is",
++  "starts_with",
++  "ends_with",
++  "matches",
++  "regex",
++];
++const addressTests = [...textTests, "address_is", "domain_is"];
++const fields = {
++  from: addressTests,
++  to: addressTests,
++  cc: addressTests,
++  subject: textTests,
++  header: textTests,
++  body: textTests,
++  delivered_to: ["contains", "address_is", "domain_is"],
++  size: ["greater_than", "less_than"],
++  attachment: ["has_any", "has_type"],
++  all: ["any"],
++};
++const actions = [
++  "move",
++  "copy",
++  "forward",
++  "mark_read",
++  "star",
++  "add_label",
++  "discard",
++  "reject",
++  "keep",
++  "stop",
++];
++const flagActions = new Set(["mark_read", "star", "add_label"]);
++const quote = value => {
++  if (typeof value != "string" || /[\0\r\n]/.test(value)) {
++    throw new Error("invalid value");
++  }
++  return '"' + value.replace(/["\\]/g, "\\$&") + '"';
++};
++const list = value => (Array.isArray(value) ? value : [value]);
++const values = a => (a.length == 1 ? quote(a[0]) : "[" + a.map(quote).join(", ") + "]");
++const clean = name => name.replace(/\s+/g, " ").trim();
++
++function condition(c, needs) {
++  const { field, comparator: op } = c;
++  if (
++    !Object.hasOwn(fields, field) ||
++    !fields[field].includes(op) ||
++    !list(c.value).every(v => typeof v == "string")
++  ) {
++    throw new Error("invalid condition");
++  }
++  if (field == "all") return "true";
++  const items = list(c.value);
++  if (field == "size") {
++    if (!/^\d+[kmg]?$/i.test(items[0])) throw new Error("invalid size");
++    return "size " + (op == "greater_than" ? ":over " : ":under ") + items[0];
++  }
++  if (field == "attachment") {
++    needs.add("mime");
++    return op == "has_any"
++      ? 'header :mime :anychild :contains "Content-Disposition" "attachment"'
++      : 'header :mime :anychild :matches ["Content-Disposition", "Content-Type"] ' +
++          values(items.map(v => "*." + v.replace(/^[*.]+/, "") + "*"));
++  }
++  const header = field == "header" ? c.headerName : field[0].toUpperCase() + field.slice(1);
++  if (!header || !/^[\w-]+$/.test(header)) throw new Error("invalid header");
++  if (op == "regex") needs.add("regex");
++  if (field == "body") needs.add("body");
++  if (field == "delivered_to") needs.add("envelope");
++  const address = op == "address_is" || op == "domain_is";
++  const match =
++    op == "domain_is"
++      ? ":domain :is"
++      : address || op.endsWith("is")
++        ? ":is"
++        : op.includes("contains")
++          ? ":contains"
++          : op == "regex"
++            ? ":regex"
++            : ":matches";
++  const verb =
++    field == "body"
++      ? "body"
++      : field == "delivered_to"
++        ? "envelope"
++        : address
++          ? "address"
++          : "header";
++  const target = field == "body" ? "" : quote(field == "delivered_to" ? "to" : header) + " ";
++  const args = items.map(v => (op == "starts_with" ? v + "*" : op == "ends_with" ? "*" + v : v));
++  return (op.startsWith("not_") ? "not " : "") + verb + " " + match + " " + target + values(args);
++}
++
++function action(a, extensions, needs) {
++  if (flagActions.has(a.type)) {
++    needs.add("imap4flags");
++    const flag =
++      a.type == "mark_read" ? "\\Seen" : a.type == "star" ? "\\Flagged" : "$label:" + a.value;
++    return "addflag " + quote(flag) + ";";
++  }
++  switch (a.type) {
++    case "copy":
++    case "move": {
++      needs.add("fileinto");
++      let options = "";
++      if (a.type == "copy") {
++        needs.add("copy");
++        options += ":copy ";
++      }
++      if (a.mailboxId && extensions.includes("mailboxid")) {
++        needs.add("mailbox");
++        needs.add("mailboxid");
++        options += ":mailboxid " + quote(a.mailboxId) + " ";
++      }
++      return "fileinto " + options + quote(a.value) + ";";
++    }
++    case "forward":
++      if (a.keepCopy) needs.add("copy");
++      return "redirect " + (a.keepCopy ? ":copy " : "") + quote(a.value) + ";";
++    case "reject":
++      needs.add("reject");
++      return "reject " + quote(a.value) + ";";
++    case "keep":
++      needs.add("fileinto");
++      return 'fileinto "INBOX";';
++    case "discard":
++    case "stop":
++      return a.type + ";";
++    default:
++      throw new Error("unsupported action");
++  }
++}
++
++function boundary(value, start) {
++  if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(value)) {
++    throw new Error("invalid period");
++  }
++  const iso = new Date(value).toISOString();
++  const date = quote(iso.slice(0, 10)),
++    time = quote(iso.slice(11, 19));
++  const now = 'currentdate :zone "+0000" ';
++  const cmp = start ? "g" : "l";
++  return (
++    "anyof(" +
++    now +
++    ':value "' +
++    cmp +
++    't" "date" ' +
++    date +
++    ", allof(" +
++    now +
++    ':is "date" ' +
++    date +
++    ", " +
++    now +
++    ':value "' +
++    cmp +
++    'e" "time" ' +
++    time +
++    "))"
++  );
++}
++
++function block(rule, extensions, needs = new Set()) {
++  if (
++    !rule.id ||
++    typeof rule.id != "string" ||
++    typeof rule.enabled != "boolean" ||
++    typeof rule.stopProcessing != "boolean" ||
++    !["all", "any"].includes(rule.matchType) ||
++    !rule.conditions?.length ||
++    !rule.actions?.length ||
++    !clean(rule.name)
++  ) {
++    throw new Error("invalid rule");
++  }
++  const tests = rule.conditions.map(c => condition(c, needs));
++  const guarded =
++    rule.includeSpam !== true &&
++    extensions.includes("spamtestplus") &&
++    extensions.includes("relational") &&
++    rule.actions.some(a => ["move", "copy"].includes(a.type));
++  if (tests.length > 1 && rule.matchType == "any")
++    tests.splice(0, tests.length, "anyof(" + tests.join(", ") + ")");
++  if (guarded) {
++    for (const ext of ["spamtestplus", "relational", "comparator-i;ascii-numeric"]) needs.add(ext);
++    tests.push('not spamtest :percent :value "ge" :comparator "i;ascii-numeric" "50"');
++  }
++  let test = tests.length == 1 ? tests[0] : "allof(" + tests.join(", ") + ")";
++  const dates = [];
++  if ("activeFrom" in rule) dates.push(boundary(rule.activeFrom, true));
++  if ("activeUntil" in rule) dates.push(boundary(rule.activeUntil, false));
++  if (dates.length) {
++    needs.add("date");
++    needs.add("relational");
++    test = "allof(" + [...dates, test].join(", ") + ")";
++  }
++  // Flags must already be set when a copy is filed.
++  const ordered = rule.actions
++    .slice()
++    .sort((a, b) => Number(flagActions.has(b.type)) - Number(flagActions.has(a.type)));
++  const lines = ordered.map(a => action(a, extensions, needs));
++  if (rule.stopProcessing && !lines.includes("stop;")) lines.push("stop;");
++  return "# Rule: " + clean(rule.name) + "\nif " + test + " {\n    " + lines.join("\n    ") + "\n}";
++}
++
++// Find complete top-level statements. Strings, comments and multi-line
++// literals may themselves contain braces or convincing-looking markers.
++function scan(text) {
++  const pattern =
++    /"(?:\\[^\r\n]|[^"\\])*"|\/\*[\s\S]*?\*\/|#[^\r\n]*|text:[ \t]*(?:#[^\r\n]*)?\r?\n[\s\S]*?^\.\r?$|[{};]|[a-z_][\w-]*|\S/gim;
++  let depth = 0,
++    start = -1,
++    marker = -1,
++    server = false;
++  const result = [];
++  for (const m of text.matchAll(pattern)) {
++    const token = m[0];
++    if (token.startsWith("#")) {
++      if (!depth && start < 0) {
++        const line = token.trim();
++        if (line == "# --- Server rules (managed outside Bulwark) ---") server = true;
++        if (line == "# --- End of server rules ---") server = false;
++        if (!server && /^#\s*Rule:/.test(line)) marker = m.index;
++      }
++      continue;
++    }
++    if (token.startsWith("/*")) continue;
++    if (start < 0) start = m.index;
++    if (token == "{") depth++;
++    if (token == "}" && --depth < 0) throw new Error("invalid script");
++    if (!depth && (token == ";" || token == "}")) {
++      const end = m.index + 1;
++      result.push({ start, end, marker, server, source: text.slice(start, end) });
++      start = marker = -1;
++    }
++  }
++  if (depth || start >= 0 || server || marker >= 0) throw new Error("incomplete script");
++  return result;
++}
++
++function includesManaged(text) {
++  try {
++    const first = scan(text).find(s => !/^require\b/i.test(s.source));
++    return /^include\s+(?::(?:optional|personal|once)\s+)*"managed"\s*;$/i.test(first?.source);
++  } catch {
++    return false;
++  }
++}
++
++function open(script) {
++  if (!script) return { meta: { version: 1, rules: [] }, before: "", after: "" };
++  try {
++    if (!script.startsWith(BEGIN) || !script.includes(END)) return null;
++    const end = script.indexOf(END);
++    const meta = JSON.parse(script.slice(BEGIN.length, end));
++    if (
++      ![1, 2].includes(meta.version) ||
++      !Array.isArray(meta.rules) ||
++      new Set(meta.rules.map(r => r.id)).size != meta.rules.length
++    )
++      return null;
++    for (const extra of [meta.vacationAudience, meta.vacationForward]) {
++      if (extra === undefined) continue;
++      if (!extra || typeof extra != "object" || Array.isArray(extra)) return null;
++      if ("activeFrom" in extra) boundary(extra.activeFrom, true);
++      if ("activeUntil" in extra) boundary(extra.activeUntil, false);
++    }
++    if (
++      meta.vacationForward &&
++      (typeof meta.vacationForward.enabled != "boolean" ||
++        typeof meta.vacationForward.keepCopy != "boolean" ||
++        typeof meta.vacationForward.to != "string")
++    )
++      return null;
++    if (
++      meta.vacationAudience &&
++      (!["internal", "external"].includes(meta.vacationAudience.only) ||
++        !Array.isArray(meta.vacationAudience.domains) ||
++        !meta.vacationAudience.domains.length ||
++        !meta.vacationAudience.domains.every(
++          domain => typeof domain == "string" && /^[a-z0-9.-]+$/i.test(domain)
++        ))
++    )
++      return null;
++    const body = script.slice(end + END.length);
++    const statements = scan(body);
++    const rules = meta.rules.filter(r => r.enabled);
++    const normalize = s => s.replace(/\r\n/g, "\n").trim();
++    const marked = statements.filter(s => s.marker >= 0);
++    if (marked.length != rules.length) return null;
++    // Recognize both path and mailbox-id generators, with and without
++    // spam protection. Never discard hand edits under a Rule marker.
++    const formats = [
++      [],
++      ["mailboxid"],
++      ["spamtestplus", "relational"],
++      ["mailboxid", "spamtestplus", "relational"],
++    ];
++    for (const rule of meta.rules) block(rule, []);
++    for (const [i, statement] of marked.entries()) {
++      const actual = normalize(body.slice(statement.marker, statement.end));
++      if (!formats.some(ext => block(rules[i], ext) == actual)) return null;
++    }
++    const at = marked[0]?.marker ?? body.length;
++    let after = body.slice(at);
++    for (const row of marked.reverse()) {
++      after = after.slice(0, row.marker - at) + after.slice(row.end - at);
++    }
++    return { meta, before: body.slice(0, at), after: after.replace(/^(?:[ \t]*\r?\n)+/, "") };
++  } catch {
++    return null;
++  }
++}
++
++function generate({ meta, before, after, gaps = [] }, extensions, stalwart) {
++  const needs = new Set();
++  const rules = meta.rules.filter(r => r.enabled).map(r => block(r, extensions, needs));
++  if (
++    meta.rules.some(
++      r =>
++        r.activeFrom ||
++        r.activeUntil ||
++        r.conditions.some(c => c.field == "delivered_to" || c.comparator == "regex")
++    )
++  ) {
++    meta.version = 2;
++  }
++  // Retain existing declarations, as external code can depend on them.
++  const statements = scan(before);
++  let pos = 0;
++  for (const row of statements) {
++    if (!/^require\b/i.test(row.source)) break;
++    pos = row.end;
++    for (const match of row.source.matchAll(/"([^"]+)"/g)) needs.delete(match[1]);
++  }
++  const include = stalwart && !includesManaged(before);
++  if (include) {
++    if (!extensions.includes("include") || /include\b[^;]*"managed"/i.test(before + after))
++      throw new Error("unsafe include");
++    if (!statements.some(r => /^require\b[^;]*"include"/.test(r.source))) needs.add("include");
++  }
++  const extra = needs.size ? "\nrequire [" + [...needs].sort().map(quote).join(", ") + "];" : "";
++  const managed = include ? '\ninclude :personal :optional "managed";' : "";
++  const body = before.slice(0, pos) + extra + managed + before.slice(pos);
++  const metadata = JSON.stringify(meta).replaceAll("*/", "*\\/");
++  return (
++    BEGIN +
++    "\n" +
++    metadata +
++    "\n" +
++    END +
++    "\n\n" +
++    body.trim() +
++    "\n\n" +
++    rules.join("\n\n") +
++    "\n" +
++    after
++  );
++}
++
++function moveFrom(address, name) {
++  return {
++    id: "bw-" + crypto.randomUUID(),
++    name,
++    enabled: true,
++    matchType: "all",
++    conditions: [{ field: "from", comparator: "address_is", value: address }],
++    actions: [{ type: "move" }],
++    stopProcessing: true,
++  };
++}
++
++// For existing messages only local, non-sending actions are supported.
++// Do not approximate a test with a different JMAP search operator.
++function plan(rule, emails, inbox) {
++  const patch = {};
++  const path = id => id.replaceAll("~", "~0").replaceAll("/", "~1");
++  for (const a of rule.actions) {
++    switch (a.type) {
++      case "move":
++      case "copy":
++        if (!a.mailboxId || a.mailboxId == inbox) throw new Error("unsupported mailbox");
++        if (a.type == "move") patch["mailboxIds/" + path(inbox)] = null;
++        patch["mailboxIds/" + path(a.mailboxId)] = true;
++        break;
++      case "mark_read":
++        patch["keywords/$seen"] = true;
++        break;
++      case "star":
++        patch["keywords/$flagged"] = true;
++        break;
++      case "stop":
++        break;
++      default:
++        throw new Error("unsupported action");
++    }
++  }
++  if (
++    !rule.conditions.length ||
++    !Object.keys(patch).length ||
++    !rule.conditions.every(
++      c =>
++        c.field == "all" ||
++        (["from", "to", "cc"].includes(c.field) &&
++          ["address_is", "domain_is"].includes(c.comparator)) ||
++        (c.field == "subject" &&
++          ["contains", "is", "not_is", "not_contains", "starts_with", "ends_with"].includes(
++            c.comparator
++          ))
++    )
++  ) {
++    throw new Error("unsupported test");
++  }
++  const matches = (email, c) => {
++    if (c.field == "all") return true;
++    const keys = list(c.value).map(v => v.toLowerCase());
++    if (c.field == "subject") {
++      const s = (email.subject ?? "").toLowerCase();
++      const test = { contains: "includes", starts_with: "startsWith", ends_with: "endsWith" }[
++        c.comparator.replace(/^not_/, "")
++      ];
++      const ok = keys.some(k => (test ? s[test](k) : s == k));
++      return c.comparator.startsWith("not_") ? !ok : ok;
++    }
++    return email[c.field]?.some(a =>
++      keys.includes(
++        (c.comparator == "domain_is" ? a.email.split("@").at(-1) : a.email).toLowerCase()
++      )
++    );
++  };
++  const result = {};
++  for (const email of emails) {
++    if (
++      email.mailboxIds?.[inbox] &&
++      rule.conditions[rule.matchType == "any" ? "some" : "every"](c => matches(email, c))
++    ) {
++      result[email.id] = patch;
++    }
++  }
++  return result;
++}
++
++export const JmapFilters = { fields, actions, open, generate, includesManaged, moveFrom, plan };
 diff --git a/mailnews/protocols/jmap/modules/JmapFolderStore.sys.mjs b/mailnews/protocols/jmap/modules/JmapFolderStore.sys.mjs
 new file mode 100644
 index 00000000..73edfad3
@@ -67170,10 +68400,10 @@ index 00000000..6ee29381
 +}
 diff --git a/mailnews/protocols/jmap/moz.build b/mailnews/protocols/jmap/moz.build
 new file mode 100644
-index 00000000..ed5e89fe
+index 00000000..2f29a1fd
 --- /dev/null
 +++ b/mailnews/protocols/jmap/moz.build
-@@ -0,0 +1,37 @@
+@@ -0,0 +1,38 @@
 +# This Source Code Form is subject to the terms of the Mozilla Public
 +# License, v. 2.0. If a copy of the MPL was not distributed with this
 +# file, You can obtain one at http://mozilla.org/MPL/2.0/.
@@ -67190,6 +68420,7 @@ index 00000000..ed5e89fe
 +    "modules/JmapClient.sys.mjs",
 +    "modules/JmapConstants.sys.mjs",
 +    "modules/JmapErrors.sys.mjs",
++    "modules/JmapFilters.sys.mjs",
 +    "modules/JmapFolderStore.sys.mjs",
 +    "modules/JmapIdentities.sys.mjs",
 +    "modules/JmapMailboxSync.sys.mjs",
@@ -77052,10 +78283,10 @@ index 00000000..87253b13
 +});
 diff --git a/mailnews/protocols/jmap/test/live/test_live_settings_push.js b/mailnews/protocols/jmap/test/live/test_live_settings_push.js
 new file mode 100644
-index 00000000..c87d51cb
+index 00000000..4a615405
 --- /dev/null
 +++ b/mailnews/protocols/jmap/test/live/test_live_settings_push.js
-@@ -0,0 +1,155 @@
+@@ -0,0 +1,201 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -77210,6 +78441,52 @@ index 00000000..c87d51cb
 +    types.some(t => ["Email", "Mailbox", "Thread", "EmailDelivery"].includes(t)),
 +    "StateChange reports a mail type"
 +  );
++});
++
++add_live_task(async function test_filters_and_vacation_in_both_orders() {
++  const { JmapFilters } = ChromeUtils.importESModule(
++    "resource:///modules/jmap/JmapFilters.sys.mjs"
++  );
++  const client = await jsClient(alice.server);
++  const accountId = client.getAccountId(JmapCapability.Sieve);
++  const extensions =
++    client.accounts[accountId].accountCapabilities[JmapCapability.Sieve].sieveExtensions;
++  const model = JmapFilters.open("");
++  const rule = JmapFilters.moveFrom("orders@example.org", "Orders");
++  rule.actions[0].value = "INBOX";
++  model.meta.rules.push(rule);
++  const source = JmapFilters.generate(model, extensions, true);
++  const { blobId } = await client.upload(source, "application/sieve", { accountId });
++  const call = (method, args) => callMethod(alice.server, method, args);
++  const setAway = isEnabled =>
++    call("VacationResponse/set", {
++      update: { singleton: { isEnabled, textBody: "Away for the day." } },
++    });
++  Assert.ok(!(await call("SieveScript/validate", { blobId })).error);
++  for (const first of [true, false]) {
++    let id;
++    try {
++      if (first) await setAway(true);
++      const result = await call("SieveScript/set", {
++        create: { test: { name: "orders-" + RUN_ID, blobId } },
++        onSuccessActivateScript: "#test",
++      });
++      id = result.created?.test?.id;
++      Assert.ok(id);
++      if (!first) await setAway(true);
++      const scripts = await call("SieveScript/get", { ids: null });
++      Assert.equal(scripts.list.find(s => s.isActive)?.id, id);
++      Assert.ok(scripts.list.some(s => s.name == "managed"));
++      const away = await call("VacationResponse/get", { ids: ["singleton"] });
++      Assert.ok(away.list[0].isEnabled);
++    } finally {
++      await setAway(false);
++      if (id) {
++        await call("SieveScript/set", { onSuccessDeactivateScript: true });
++        await call("SieveScript/set", { destroy: [id] });
++      }
++    }
++  }
 +});
 diff --git a/mailnews/protocols/jmap/test/live/xpcshell.toml b/mailnews/protocols/jmap/test/live/xpcshell.toml
 new file mode 100644
@@ -85730,6 +87007,77 @@ index 00000000..41d6b9a2
 +  );
 +  Assert.equal(transport.requests.length, 0, "no credentials were sent");
 +});
+diff --git a/mailnews/protocols/jmap/test/unit/test_jmap_sieve_rules.js b/mailnews/protocols/jmap/test/unit/test_jmap_sieve_rules.js
+new file mode 100644
+index 00000000..99926c8c
+--- /dev/null
++++ b/mailnews/protocols/jmap/test/unit/test_jmap_sieve_rules.js
+@@ -0,0 +1,65 @@
++/* Any copyright is dedicated to the Public Domain.
++ * http://creativecommons.org/publicdomain/zero/1.0/ */
++
++const { JmapFilters } = ChromeUtils.importESModule("resource:///modules/jmap/JmapFilters.sys.mjs");
++
++add_task(function test_sieve_round_trip() {
++  const extensions = ["include", "mailboxid", "relational", "spamtestplus"];
++  const rule = {
++    id: "order",
++    name: "Receipts",
++    enabled: true,
++    matchType: "any",
++    conditions: [
++      { field: "from", comparator: "address_is", value: ["store@example.org", "shop@example.org"] },
++    ],
++    actions: [{ type: "move", value: "Receipts", mailboxId: "box" }, { type: "star" }],
++    stopProcessing: true,
++  };
++  const external = "# My own rules\nif true { keep; } else { discard; }\n";
++  const server =
++    "# --- Server rules (managed outside Bulwark) ---\nif false { stop; }\n# --- End of server rules ---\n";
++  const original = { version: 1, mine: { keep: "*/", b: 1, a: 0 }, rules: [rule] };
++  const raw =
++    "/* @metadata:begin\n" +
++    JSON.stringify(original).replaceAll("*/", "*\\/") +
++    '\n@metadata:end */\nrequire ["fileinto", "imap4flags"];\n' +
++    server +
++    '# Rule: Receipts\nif address :is "From" ["store@example.org", "shop@example.org"] {\n' +
++    '    addflag "\\\\Flagged";\n    fileinto "Receipts";\n    stop;\n}\n' +
++    external;
++  const opened = JmapFilters.open(raw);
++  Assert.deepEqual(opened.meta, original);
++  const saved = JmapFilters.generate(opened, extensions, true);
++  Assert.ok(saved.includes(external));
++  Assert.ok(saved.includes(server));
++  Assert.ok(saved.indexOf("addflag") < saved.indexOf("fileinto :mailboxid"));
++  Assert.ok(saved.includes("spamtest :percent"));
++  Assert.ok(JmapFilters.includesManaged(saved));
++  Assert.ok(!JmapFilters.includesManaged('# include :personal "managed";'));
++  Assert.ok(!JmapFilters.includesManaged('if false { include "managed"; }'));
++  Assert.ok(saved.includes('"mine":{"keep":"*\\/","b":1,"a":0},"rules"'));
++  const again = JmapFilters.open(saved);
++  Assert.equal(JmapFilters.generate(again, extensions, true), saved);
++  again.meta.rules[0].enabled = false;
++  Assert.ok(!JmapFilters.generate(again, extensions, true).includes("# Rule:"));
++  Assert.strictEqual(JmapFilters.open(raw.replace("stop;\n}", "discard;\n}")), null);
++  Assert.strictEqual(JmapFilters.open(raw.replace('"enabled":true', '"enabled":1')), null);
++  Assert.strictEqual(JmapFilters.open(raw.replace('"version":1', '"version":10')), null);
++  Assert.strictEqual(JmapFilters.open('require "fileinto"; keep;'), null);
++  Assert.strictEqual(JmapFilters.open(raw.replace('"field":"from"', '"field":"unknown"')), null);
++});
++
++add_task(function test_scan_action_and_folder() {
++  const rule = JmapFilters.moveFrom("sender@example.org", "Invoices");
++  rule.actions[0] = { type: "move", mailboxId: "a/b", value: "Orders" };
++  const email = {
++    id: "e1",
++    mailboxIds: { inbox: true, other: true },
++    from: [{ email: "sender@example.org" }],
++  };
++  const plan = JmapFilters.plan(rule, [email, { ...email, id: "e2", from: [] }], "inbox");
++  Assert.deepEqual(plan, { e1: { "mailboxIds/inbox": null, "mailboxIds/a~1b": true } });
++  rule.actions[0].type = "forward";
++  Assert.throws(() => JmapFilters.plan(rule, [email], "inbox"), /unsupported/);
++});
 diff --git a/mailnews/protocols/jmap/test/unit/test_jmap_signin_rules.js b/mailnews/protocols/jmap/test/unit/test_jmap_signin_rules.js
 new file mode 100644
 index 00000000..e2e8bde7
@@ -88270,10 +89618,10 @@ index 00000000..6c0e254a
 +});
 diff --git a/mailnews/protocols/jmap/test/unit/xpcshell.toml b/mailnews/protocols/jmap/test/unit/xpcshell.toml
 new file mode 100644
-index 00000000..84537f34
+index 00000000..05049f47
 --- /dev/null
 +++ b/mailnews/protocols/jmap/test/unit/xpcshell.toml
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,58 @@
 +[DEFAULT]
 +head = "head.js"
 +
@@ -88294,6 +89642,8 @@ index 00000000..84537f34
 +["test_jmap_mutations.js"]
 +
 +["test_jmap_search.js"]
++
++["test_jmap_sieve_rules.js"]
 +
 +["test_jmap_signin_rules.js"]
 +
