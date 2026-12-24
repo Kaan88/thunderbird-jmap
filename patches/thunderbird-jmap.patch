@@ -3352,10 +3352,10 @@ index 00000000..7bbe873f
 +};
 diff --git a/calendar/providers/jmap/JmapEventRecords.sys.mjs b/calendar/providers/jmap/JmapEventRecords.sys.mjs
 new file mode 100644
-index 00000000..f013c7ef
+index 00000000..2e04e93d
 --- /dev/null
 +++ b/calendar/providers/jmap/JmapEventRecords.sys.mjs
-@@ -0,0 +1,309 @@
+@@ -0,0 +1,313 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -3500,13 +3500,17 @@ index 00000000..f013c7ef
 +  }
 +
 +  finish(record, js = null, removed = false) {
-+    const { args } = record.pending;
++    const { args, kind } = record.pending;
 +    if (js && args.sendSchedulingMessages) {
 +      record.notice = "invited";
 +    }
 +    record.pending = null;
 +    if (removed) {
-+      delete record.cancel;
++      // A failed attachment also leaves the event absent. That does
++      // not undo a cancellation made while waiting for its reply.
++      if (kind == "destroy" || kind == "detach") {
++        delete record.cancel;
++      }
 +      this.absent(record);
 +    } else if (js) {
 +      this.live(record, js);
@@ -9842,10 +9846,10 @@ index 00000000..c9d023b6
 +});
 diff --git a/calendar/providers/jmap/test/test_jmapCalendarRandom.js b/calendar/providers/jmap/test/test_jmapCalendarRandom.js
 new file mode 100644
-index 00000000..b3a4b846
+index 00000000..9c1c2dfe
 --- /dev/null
 +++ b/calendar/providers/jmap/test/test_jmapCalendarRandom.js
-@@ -0,0 +1,2337 @@
+@@ -0,0 +1,2348 @@
 +/* Any copyright is dedicated to the Public Domain.
 + * http://creativecommons.org/publicdomain/zero/1.0/ */
 +
@@ -11496,6 +11500,17 @@ index 00000000..b3a4b846
 +const ONCE_FAILED = {
 +  // A failed move must not delete the source before the destination exists.
 +  move_before_the_destination_answers: [{ t: "account", seed: 80 }],
++  // Seed 10311
++  cancelling_an_unanswered_reattachment_does_not_put_it_back: [
++    { t: "add", n: 2, uid: "u2", series: false, guests: false, silent: false, day: 10 },
++    { t: "edit", uid: "u2", what: "loc", value: 3 },
++    { t: "undo" },
++    { t: "o-share", uid: "u2" },
++    { t: "delete", uid: "u2" },
++    { t: "fail" },
++    { t: "undo" },
++    { t: "undo" },
++  ],
 +  // Seed 1070
 +  attaching_again_after_a_lost_answer_keeps_another_clients_note: [
 +    { t: "add", n: 1, uid: "u1", series: false, guests: false, silent: false, day: 10 },
