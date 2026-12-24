@@ -927,10 +927,10 @@ index 8dd64538..a3a63375 100644
 +jmap-calendar-sync-before-move = Sync “{ $title }” before moving it to another calendar.
 diff --git a/calendar/providers/jmap/CalJmapCalendar.sys.mjs b/calendar/providers/jmap/CalJmapCalendar.sys.mjs
 new file mode 100644
-index 00000000..2c8bb102
+index 00000000..cf30ef0d
 --- /dev/null
 +++ b/calendar/providers/jmap/CalJmapCalendar.sys.mjs
-@@ -0,0 +1,2119 @@
+@@ -0,0 +1,2124 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -1888,9 +1888,12 @@ index 00000000..2c8bb102
 +    record.ids = [...from.ids];
 +    record.notice = from.notice;
 +    record.moving = source.calendarId;
-+    record.added = from.base ?? toJSCalendar(stored);
++    // Compare the transaction's two snapshots, not the target against
++    // a more recent sync. That would undo other clients' changes too.
++    record.added = toJSCalendar(original);
 +    this.#records.save(record);
-+    const moved = await this.superCalendar.addItem(this.#bind(record, item.clone()));
++    const intended = this.#bind(record, item.clone());
++    await this.superCalendar.addItem(intended);
 +    // The destination owns any pending request now. Only remove the
 +    // source cache row, provided it hasn't been replaced during /set.
 +    if (!(await source.hasOtherEventNow(original))) {
@@ -1898,7 +1901,9 @@ index 00000000..2c8bb102
 +    }
 +    source.#records.absent(from);
 +    source.resetLog();
-+    return moved;
++    // The cache contains the merged item. Redo only owns our edit.
++    intended.calendar = this.superCalendar;
++    return this.#bind(record, intended);
 +  }
 +
 +  async onOfflineAdd(item) {
@@ -9867,10 +9872,10 @@ index 00000000..c9d023b6
 +});
 diff --git a/calendar/providers/jmap/test/test_jmapCalendarRandom.js b/calendar/providers/jmap/test/test_jmapCalendarRandom.js
 new file mode 100644
-index 00000000..62e9fef9
+index 00000000..b50fa70a
 --- /dev/null
 +++ b/calendar/providers/jmap/test/test_jmapCalendarRandom.js
-@@ -0,0 +1,2393 @@
+@@ -0,0 +1,2398 @@
 +/* Any copyright is dedicated to the Public Domain.
 + * http://creativecommons.org/publicdomain/zero/1.0/ */
 +
@@ -11311,10 +11316,15 @@ index 00000000..62e9fef9
 +      );
 +    };
 +    await placed(b, a, "cal2");
++    // A change made after the move is not part of that transaction.
++    // Undo must leave it in place, also when it has already been synced.
++    server.patch(id, { description: "Note from another client" });
++    await sync(b);
 +    const roundTrips = 1 + Math.floor(random() * 3);
 +    for (let i = 0; i < roundTrips; i++) {
 +      await manager.undo();
 +      await placed(a, b, "cal1");
++      check(get().description == "Note from another client", "Undo lost a later note");
 +      if (i + 1 < roundTrips) {
 +        await manager.redo();
 +        await placed(b, a, "cal2");
