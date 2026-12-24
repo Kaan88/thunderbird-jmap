@@ -73,7 +73,8 @@ jobs:
         if: always() && (steps.test.outcome == 'success' || steps.test.outcome == 'failure')
         run: ci/build-and-test.sh random "$THUNDERBIRD" "$RUNNER_TEMP/tb"
         env:
-          RANDOM_TO: "10000"
+          RANDOM_FROM: "1"
+          RANDOM_TO: "30000"
       - name: Upload the logs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

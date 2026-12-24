@@ -4,7 +4,7 @@
 #   ci/build-and-test.sh STAGE VERSION WORKDIR [ACCOUNTS.json]
 #
 # STAGE is source, patch, configure, build or test; run them in that order.
-# random, after build, runs the random calendar test with the seeds 1 to RANDOM_TO.
+# random, after build, runs the random calendar test with the seeds RANDOM_FROM (1) to RANDOM_TO.
 # WORKDIR must be outside any Git checkout and needs about 40 GB.
 # ACCOUNTS.json comes from ci/stalwart.py and is needed for `test`.
 set -euo pipefail
@@ -164,7 +164,7 @@ case "$stage" in
 
   random)
     failed=0
-    for ((from = 1; from <= ${RANDOM_TO:-10000}; from += 1000)); do
+    for ((from = ${RANDOM_FROM:-1}; from <= ${RANDOM_TO:-10000}; from += 1000)); do
       seeds="$from-$((from + 999))"
       log="$work/random-$seeds.log"
       code=0
