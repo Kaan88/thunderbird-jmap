@@ -35,7 +35,9 @@ lets a new build of the same Thunderbird version update the bundled AI assistant
 4. Run `./mach build` and `./mach package`. On Windows, use MozillaBuild.
 
 `ci/build-and-test.sh` does the same on Linux from the official source archive.
-`build-appimage.sh` packages a Linux build as an AppImage.
+`build-appimage.sh` packages a Linux build as an AppImage. For a release, start the `AppImage` workflow: it
+builds the code of the release tag with the same build ID, without crash reporter and updater, starts the
+result and syncs a test account. Then download its artifact and attach it to the release.
 
 ## Test
 
