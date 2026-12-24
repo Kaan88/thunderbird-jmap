@@ -31281,12 +31281,169 @@ index 00000000..c0266b9c
 +    content/messenger/jmapserver/jmapServerCharts.js    (content/jmapServerCharts.js)
 +    content/messenger/jmapserver/jmapServerTab.js       (content/jmapServerTab.js)
 +    content/messenger/jmapserver/server.svg             (content/server.svg)
+diff --git a/mail/components/jmapserver/modules/JmapPersonal.sys.mjs b/mail/components/jmapserver/modules/JmapPersonal.sys.mjs
+new file mode 100644
+index 00000000..20588c0d
+--- /dev/null
++++ b/mail/components/jmapserver/modules/JmapPersonal.sys.mjs
+@@ -0,0 +1,151 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++import { personalRequest } from "resource:///modules/jmapserver/JmapServerAdmin.sys.mjs";
++import { JmapAccountRegistry } from "resource:///modules/jmap/JmapAccountRegistry.sys.mjs";
++
++const permissions = new WeakMap();
++const mask = "MaskedEmail";
++
++export class JmapPersonal {
++  #server;
++  #client;
++  #id;
++  #key;
++  #send;
++
++  constructor(server, client, send = personalRequest) {
++    const id = client.getAccountId("urn:ietf:params:jmap:mail");
++    if (!id || !client.supportsAccount("urn:stalwart:jmap", id)) throw new Error("unavailable");
++    this.#server = server;
++    this.#client = client;
++    this.#id = id;
++    this.#key = JmapAccountRegistry.accountOf({ client, accountId: id });
++    this.#send = send;
++  }
++
++  async #request(calls) {
++    const check = async () => {
++      const client = await JmapAccountRegistry.cachedClient(this.#server.key);
++      if (
++        this.#client !== client ||
++        !this.#key ||
++        this.#key != JmapAccountRegistry.accountOf({ client, accountId: this.#id })
++      )
++        throw new Error("session");
++    };
++    await check();
++    const result = await this.#send(this.#server, this.#client, calls);
++    await check();
++    return result;
++  }
++
++  async access(type, verbs, scope = "settings") {
++    let pending = permissions.get(this.#client);
++    if (!pending) {
++      pending = this.#request(null);
++      permissions.set(this.#client, pending);
++      pending.catch(() => permissions.delete(this.#client));
++    }
++    const info = await pending;
++    if (!Array.isArray(info.permissions) || typeof info.edition != "string")
++      throw new Error("invalid");
++    if (verbs.every(verb => info.permissions.includes("sys" + type + verb))) return;
++    if (this.#server.authMethod == Ci.nsMsgAuthMethod.OAuth2) {
++      const scopes = this.#server.getStringValue("oauth2.scopes").split(/\s+/);
++      if (
++        !scopes.includes("urn:stalwart:oauth:scope:full") &&
++        !scopes.includes("urn:stalwart:oauth:scope:" + scope)
++      )
++        throw new Error("scope");
++    }
++    throw new Error("permission");
++  }
++
++  async #call(type, verb, args) {
++    const name = "x:" + type + "/" + verb;
++    const response = await this.#request([[name, { ...args, accountId: this.#id }, "user"]]);
++    const [method, result, tag] = response?.[0] ?? [];
++    if (method == "error" && result?.type == "forbidden") throw new Error("permission");
++    if (method != name || tag != "user" || result?.accountId !== this.#id)
++      throw new Error("invalid");
++    return result;
++  }
++
++  async page(type, position, limit = 50) {
++    const { ids } = await this.#call(type, "query", { position, limit });
++    if (!Array.isArray(ids) || ids.length > limit) throw new Error("invalid");
++    if (!ids.length) return [];
++    const { list } = await this.#call(type, "get", { ids });
++    if (
++      !Array.isArray(list) ||
++      list.length != ids.length ||
++      list.some(row => !ids.includes(row.id))
++    )
++      throw new Error("changed");
++    return ids.map(id => list.find(row => row.id == id));
++  }
++
++  async list(type, scope) {
++    await this.access(type, ["Query", "Get"], scope);
++    const result = new Map();
++    for (;;) {
++      const page = await this.page(type, result.size);
++      if (!page.length) return [...result.values()];
++      for (const row of page) {
++        if (!row?.id || result.has(row.id)) throw new Error("changed");
++        result.set(row.id, row);
++      }
++    }
++  }
++
++  async change(type, kind, id, data, scope) {
++    const verb = { create: "Create", update: "Update", destroy: "Destroy" }[kind];
++    await this.access(type, [verb], scope);
++    const args = kind == "destroy" ? { destroy: [id] } : { [kind]: { [id]: data } };
++    let result;
++    try {
++      result = await this.#call(type, "set", args);
++    } catch {
++      // Lost or malformed answer. The caller reads the list from scratch.
++      throw new Error("unknown");
++    }
++    if (result.notCreated?.[id] || result.notUpdated?.[id] || result.notDestroyed?.[id]) {
++      throw new Error("refused");
++    }
++    if (kind == "create" && result.created?.[id]?.id) return result.created[id];
++    if (kind == "update" && Object.hasOwn(result.updated ?? {}, id)) return;
++    if (kind == "destroy" && result.destroyed?.includes(id)) return;
++    throw new Error("unknown");
++  }
++
++  addresses() {
++    return this.list(mask);
++  }
++
++  saveAddress({ id, description, website, prefix, domain, until }) {
++    if (!description.trim()) throw new Error("invalid");
++    const data = { description: description.trim(), forDomain: null, url: null };
++    if (website) {
++      const url = new URL(/^https?:\/\//i.test(website) ? website : "https://" + website);
++      if (!["http:", "https:"].includes(url.protocol) || url.username || url.password)
++        throw new Error("invalid");
++      data.forDomain = url.hostname;
++      data.url = url.href;
++    }
++    if (id) return this.change(mask, "update", id, data);
++    data.enable = true;
++    if (prefix) {
++      if (!/^[a-z0-9][a-z0-9_]{0,63}$/.test(prefix)) throw new Error("invalid");
++      data.emailPrefix = prefix;
++    }
++    if (domain) data.emailDomain = domain;
++    if (until) {
++      const end = new Date(until + "T23:59:59Z");
++      if (!(end.getTime() > Date.now())) throw new Error("invalid");
++      data.expiresAt = end.toISOString();
++    }
++    return this.change(mask, "create", "address", data);
++  }
++}
 diff --git a/mail/components/jmapserver/modules/JmapServerAdmin.sys.mjs b/mail/components/jmapserver/modules/JmapServerAdmin.sys.mjs
 new file mode 100644
-index 00000000..c635f8cc
+index 00000000..2230499f
 --- /dev/null
 +++ b/mail/components/jmapserver/modules/JmapServerAdmin.sys.mjs
-@@ -0,0 +1,2707 @@
+@@ -0,0 +1,2731 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -32025,7 +32182,7 @@ index 00000000..c635f8cc
 +async function send(
 +  { server, client, via, ask = false },
 +  methodCalls,
-+  { signal, onSent } = {}
++  { signal, onSent, personal = false } = {}
 +) {
 +  if (server?.type != "jmap") {
 +    throw new JmapServerError("not-shown");
@@ -32045,6 +32202,14 @@ index 00000000..c635f8cc
 +    throw new JmapServerError("aborted");
 +  }
 +
++  // The account endpoint is only for the user's own session. Recheck
++  // after the password store or a token refresh finished.
++  const permissions = personal && methodCalls === null;
++  if (personal && (via != "signin" ||
++      (await lazy.JmapAccountRegistry.cachedClient(server.key)) !== client ||
++      adminEndpoint(server, client).url != url)) {
++    throw new JmapServerError("session");
++  }
 +  const controller = new AbortController();
 +  let timedOut = false;
 +  const timer = setTimeout(() => {
@@ -32060,14 +32225,15 @@ index 00000000..c635f8cc
 +    let response;
 +    try {
 +      onSent?.();
-+      response = await JmapServerAdmin._fetch(url, {
-+        method: "POST",
++      const endpoint = permissions ? new URL("/api/account", origin).href : url;
++      response = await JmapServerAdmin._fetch(endpoint, {
++        method: permissions ? "GET" : "POST",
 +        headers: {
 +          Accept: "application/json",
 +          "Content-Type": "application/json",
 +          ...auth,
 +        },
-+        body: JSON.stringify({ using: [CORE, CAP], methodCalls }),
++        body: permissions ? undefined : JSON.stringify({ using: [CORE, CAP], methodCalls }),
 +        signal: controller.signal,
 +        credentials: "omit",
 +        cache: "no-store",
@@ -32116,6 +32282,16 @@ index 00000000..c635f8cc
 +      data = null;
 +    }
 +  }
++  if (personal) {
++    // No server-provided error text for account settings. A rejected
++    // property can contain exactly what must never appear in an error.
++    if (status < 200 || status >= 300 || !isObject(data)) {
++      throw new JmapServerError("account", { status });
++    }
++    if (permissions) {
++      return data;
++    }
++  }
 +  if (status < 200 || status > 299) {
 +    const description = isObject(data) ? cleanText(data.detail) : "";
 +    const problem =
@@ -32142,6 +32318,11 @@ index 00000000..c635f8cc
 +    throw new JmapServerError("malformed", { status });
 +  }
 +  return data.methodResponses;
++}
++
++/** The signed-in account only. Never use the stored admin key. */
++export function personalRequest(server, client, calls) {
++  return send({ server, client, via: "signin" }, calls, { personal: true });
 +}
 +
 +/** The problems with which JMAP refuses a request as a whole. */
@@ -35069,10 +35250,10 @@ index 00000000..854caa86
 +};
 diff --git a/mail/components/jmapserver/moz.build b/mail/components/jmapserver/moz.build
 new file mode 100644
-index 00000000..6f9b48df
+index 00000000..3531a924
 --- /dev/null
 +++ b/mail/components/jmapserver/moz.build
-@@ -0,0 +1,16 @@
+@@ -0,0 +1,17 @@
 +# This Source Code Form is subject to the terms of the Mozilla Public
 +# License, v. 2.0. If a copy of the MPL was not distributed with this
 +# file, You can obtain one at http://mozilla.org/MPL/2.0/.
@@ -35081,6 +35262,7 @@ index 00000000..6f9b48df
 +    BUG_COMPONENT = ("Thunderbird", "General")
 +
 +EXTRA_JS_MODULES.jmapserver += [
++    "modules/JmapPersonal.sys.mjs",
 +    "modules/JmapServerAdmin.sys.mjs",
 +    "modules/JmapServerMetrics.sys.mjs",
 +]
@@ -38732,6 +38914,144 @@ index 00000000..8016d9e6
 +  }
 +  return out;
 +}
+diff --git a/mail/components/jmapserver/test/unit/test_jmapPersonal.js b/mail/components/jmapserver/test/unit/test_jmapPersonal.js
+new file mode 100644
+index 00000000..00dfb62a
+--- /dev/null
++++ b/mail/components/jmapserver/test/unit/test_jmapPersonal.js
+@@ -0,0 +1,132 @@
++/* Any copyright is dedicated to the Public Domain.
++ * http://creativecommons.org/publicdomain/zero/1.0/ */
++
++const { JmapPersonal } = ChromeUtils.importESModule(
++  "resource:///modules/jmapserver/JmapPersonal.sys.mjs"
++);
++const { JmapAccountRegistry } = ChromeUtils.importESModule(
++  "resource:///modules/jmap/JmapAccountRegistry.sys.mjs"
++);
++
++function session() {
++  return {
++    apiUrl: "https://test.invalid/api",
++    username: "user",
++    getAccountId: () => "one",
++    supportsAccount: (capability, id) => capability == "urn:stalwart:jmap" && id == "one",
++  };
++}
++
++const active = { client: null };
++const server = { key: "test", authMethod: Ci.nsMsgAuthMethod.passwordCleartext };
++add_setup(function () {
++  const { cachedClient } = JmapAccountRegistry;
++  JmapAccountRegistry.cachedClient = () => Promise.resolve(active.client);
++  registerCleanupFunction(() => {
++    JmapAccountRegistry.cachedClient = cachedClient;
++  });
++});
++
++add_task(async function test_masked_address() {
++  const client = (active.client = session());
++  const info = {
++    edition: "community",
++    permissions: ["Get", "Query", "Create", "Destroy", "Update"].map(v => "sysMaskedEmail" + v),
++  };
++  let reads = 0,
++    writes = 0,
++    lost = true;
++  const addresses = new Map();
++  const api = new JmapPersonal(server, client, async (requested, connected, calls) => {
++    Assert.equal(requested, server);
++    Assert.equal(connected, client);
++    if (!calls) {
++      reads++;
++      return info;
++    }
++    const [[method, args, tag]] = calls;
++    Assert.equal(args.accountId, "one");
++    const result = { accountId: "one" };
++    if (method == "x:MaskedEmail/query") {
++      result.ids = [...addresses.keys()].slice(args.position, args.position + args.limit);
++    } else if (method == "x:MaskedEmail/get") {
++      result.list = args.ids.map(id => addresses.get(id));
++    } else {
++      Assert.equal(method, "x:MaskedEmail/set");
++      writes++;
++      if (args.create) {
++        const row = args.create.address;
++        if (
++          row.description === "" ||
++          row.url === "" ||
++          row.forDomain === "" ||
++          row.emailPrefix?.startsWith("_")
++        ) {
++          result.notCreated = { address: { type: "invalidPatch" } };
++        } else {
++          Assert.equal(row.emailPrefix, "orders");
++          Assert.equal(row.emailDomain, "example.org");
++          Assert.equal(row.forDomain, "shop.invalid");
++          Assert.equal(row.expiresAt, "2099-11-03T23:59:59.000Z");
++          addresses.set("m", { ...row, id: "m", email: "orders123@example.org" });
++          if (lost) {
++            lost = false;
++            throw new Error("network");
++          }
++          result.created = { address: { id: "m" } };
++        }
++      } else if (args.update) {
++        if ("expiresAt" in args.update.m) result.notUpdated = { m: { type: "invalidPatch" } };
++        else {
++          Object.assign(addresses.get("m"), args.update.m);
++          result.updated = { m: null };
++        }
++      } else {
++        Assert.deepEqual(args.destroy, ["m"]);
++        addresses.delete("m");
++        result.destroyed = ["m"];
++      }
++    }
++    return [[method, result, tag]];
++  });
++  await Assert.rejects(
++    api.saveAddress({
++      description: "Orders",
++      prefix: "orders",
++      domain: "example.org",
++      website: "shop.invalid",
++      until: "2099-11-03",
++    }),
++    /unknown/
++  );
++  Assert.equal((await api.addresses())[0].description, "Orders");
++  Assert.equal(writes, 1);
++  await api.saveAddress({ id: "m", description: "Parcels", website: "" });
++  Assert.equal((await api.addresses())[0].url, null);
++  await api.change("MaskedEmail", "update", "m", { enable: false });
++  Assert.ok(!(await api.addresses())[0].enable);
++  await Assert.rejects(api.change("MaskedEmail", "update", "m", { expiresAt: null }), /refused/);
++  await api.change("MaskedEmail", "destroy", "m");
++  Assert.deepEqual(await api.addresses(), []);
++  Assert.equal(reads, 1);
++  active.client = session();
++  await Assert.rejects(api.addresses(), /session/);
++  await Assert.rejects(api.saveAddress({ description: "No" }), /unknown/);
++  Assert.equal(writes, 5, "no write to a different sign-in");
++});
++
++add_task(async function test_permission_and_account_boundaries() {
++  const client = (active.client = session());
++  const send = async (_server, _client, calls) => {
++    Assert.ok(!calls);
++    return { edition: "community", permissions: [] };
++  };
++  const api = new JmapPersonal(server, client, send);
++  await Assert.rejects(api.addresses(), /permission/);
++  const oauth = { ...server, authMethod: Ci.nsMsgAuthMethod.OAuth2, getStringValue: () => "" };
++  await Assert.rejects(new JmapPersonal(oauth, client, send).addresses(), /scope/);
++  Assert.throws(
++    () => new JmapPersonal(server, { ...client, supportsAccount: () => false }, send),
++    /unavailable/
++  );
++});
 diff --git a/mail/components/jmapserver/test/unit/test_jmapServerAdmin.js b/mail/components/jmapserver/test/unit/test_jmapServerAdmin.js
 new file mode 100644
 index 00000000..cbc4bde3
@@ -43726,10 +44046,10 @@ index 00000000..fcfd7dc5
 +});
 diff --git a/mail/components/jmapserver/test/unit/xpcshell.toml b/mail/components/jmapserver/test/unit/xpcshell.toml
 new file mode 100644
-index 00000000..fbfe0e2c
+index 00000000..99ada1e4
 --- /dev/null
 +++ b/mail/components/jmapserver/test/unit/xpcshell.toml
-@@ -0,0 +1,8 @@
+@@ -0,0 +1,10 @@
 +[DEFAULT]
 +head = "head.js"
 +
@@ -43738,6 +44058,8 @@ index 00000000..fbfe0e2c
 +["test_jmapServerMetrics.js"]
 +
 +["test_jmapServerPages.js"]
++
++["test_jmapPersonal.js"]
 diff --git a/mail/components/moz.build b/mail/components/moz.build
 index 566bbee8..c3ec6ee6 100644
 --- a/mail/components/moz.build
@@ -44852,10 +45174,10 @@ index c67413e1..d65d3d80 100644
 +mail-context-jmap-always-move = Always move mail from this sender…
 diff --git a/mail/locales/en-US/messenger/preferences/am-jmap.ftl b/mail/locales/en-US/messenger/preferences/am-jmap.ftl
 new file mode 100644
-index 00000000..32dec76b
+index 00000000..98d50333
 --- /dev/null
 +++ b/mail/locales/en-US/messenger/preferences/am-jmap.ftl
-@@ -0,0 +1,175 @@
+@@ -0,0 +1,210 @@
 +# This Source Code Form is subject to the terms of the Mozilla Public
 +# License, v. 2.0. If a copy of the MPL was not distributed with this
 +# file, You can obtain one at http://mozilla.org/MPL/2.0/.
@@ -45031,6 +45353,41 @@ index 00000000..32dec76b
 +jmap-rule-values = Enter each alternative value on a separate line.
 +jmap-rule-from-date = First day (UTC)
 +jmap-rule-until-date = Last day (UTC)
++
++jmap-page-masks = Masked addresses
++jmap-personal-masks = Masked addresses
++jmap-personal-receive = Use these addresses to receive mail. Sending requires a matching identity on the server. Using a different identity can reveal your real address.
++jmap-personal-loading = Loading…
++jmap-personal-saving = Saving…
++jmap-personal-saved = Saved.
++jmap-personal-session = Your sign-in changed. Reopen the account settings.
++jmap-personal-scope = Your OAuth sign-in lacks the required scope. Sign in again with access to these settings.
++jmap-personal-permission = This account lacks permission. Ask your administrator to allow access.
++jmap-personal-unknown = No confirmation arrived. Check the refreshed list before trying again.
++jmap-personal-invalid = Check the description, website, address prefix and end date.
++jmap-personal-refused = The server refused the change. Check the values and permissions.
++jmap-personal-unavailable = Couldn’t load these settings. Check your connection and reopen the page.
++jmap-personal-search = Search
++jmap-personal-description = Description
++jmap-personal-website = Website
++jmap-personal-domain = Domain
++jmap-personal-default = Server default
++jmap-personal-prefix = Optional prefix (lowercase letters, digits and underscores)
++jmap-personal-until = Optional last day (UTC)
++jmap-personal-expires = Expires { $date }
++jmap-personal-create = Create address
++jmap-personal-update = Save changes
++jmap-personal-cancel = Cancel
++jmap-personal-on = Enabled
++jmap-personal-off = Disabled
++jmap-personal-copy = Copy
++jmap-personal-copied = Copied.
++jmap-personal-edit = Edit
++jmap-personal-disable = Disable
++jmap-personal-enable = Enable
++jmap-personal-delete = Delete
++jmap-personal-delete-confirm = Delete { $address }? Mail sent to this address will be refused.
++jmap-personal-empty = No matches.
 diff --git a/mail/modules/AttachmentInfo.sys.mjs b/mail/modules/AttachmentInfo.sys.mjs
 index a9003439..38b3f18e 100644
 --- a/mail/modules/AttachmentInfo.sys.mjs
@@ -45059,10 +45416,10 @@ index 8a6e5738..61eb9fa2 100644
  ["browser_offlineSettings.js"]
 diff --git a/mail/test/browser/account/browser_jmapSettings.js b/mail/test/browser/account/browser_jmapSettings.js
 new file mode 100644
-index 00000000..53e4f903
+index 00000000..97532505
 --- /dev/null
 +++ b/mail/test/browser/account/browser_jmapSettings.js
-@@ -0,0 +1,694 @@
+@@ -0,0 +1,733 @@
 +/* Any copyright is dedicated to the Public Domain.
 + * http://creativecommons.org/publicdomain/zero/1.0/ */
 +
@@ -45756,6 +46113,45 @@ index 00000000..53e4f903
 +    Assert.equal(alice.sets("SieveScript/set").length, 0);
 +    Assert.equal(alice.sets("SieveScript/validate").length, 1);
 +  });
++});
++
++add_task(async function test_addresses_cannot_follow_an_account_switch() {
++  const [alice, bob] = reset();
++  alice.supportsAccount = bob.supportsAccount = cap => cap == "urn:stalwart:jmap";
++  alice.accounts = bob.accounts = { a1: { name: "user@example.org" } };
++  const { JmapPersonal } = ChromeUtils.importESModule(
++    "resource:///modules/jmapserver/JmapPersonal.sys.mjs"
++  );
++  const { addresses } = JmapPersonal.prototype;
++  const later = Promise.withResolvers();
++  let started = false;
++  JmapPersonal.prototype.addresses = async () => {
++    if (started) {
++      return [{ id: "b", email: "b@example.org", enable: true }];
++    }
++    started = true;
++    return later.promise;
++  };
++  try {
++    await open_advanced_settings(async tab => {
++      const doc = await show(tab, 0);
++      const button = doc.getElementById("jmapTabMasks");
++      const page = doc.getElementById("jmapPageMasks");
++      await wait(() => !button.hidden, "first account supports Stalwart");
++      button.click();
++      await wait(() => started, "reading masked addresses");
++      await show(tab, 1);
++      await wait(() => !button.hidden, "second account supports Stalwart");
++      button.click();
++      await wait(() => page.textContent.includes("b@example.org"), "second list");
++      later.resolve([{ id: "a", email: "a@example.org", enable: true }]);
++      await TestUtils.waitForTick();
++      Assert.ok(!page.textContent.includes("a@example.org"));
++      Assert.ok(page.textContent.includes("b@example.org"));
++    });
++  } finally {
++    JmapPersonal.prototype.addresses = addresses;
++  }
 +});
 diff --git a/mail/test/browser/composition/browser4.toml b/mail/test/browser/composition/browser4.toml
 index 42d26571..58ab3215 100644
@@ -50059,10 +50455,10 @@ index 4033c95f..8bba2b99 100644
        browser.contentDocument.getElementById("accounttree").focus();
 diff --git a/mailnews/base/prefs/content/am-jmap-pages.js b/mailnews/base/prefs/content/am-jmap-pages.js
 new file mode 100644
-index 00000000..2276cf25
+index 00000000..0b19fd0b
 --- /dev/null
 +++ b/mailnews/base/prefs/content/am-jmap-pages.js
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,96 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -50100,6 +50496,9 @@ index 00000000..2276cf25
 +      tab.setAttribute("aria-selected", tab == current);
 +      document.getElementById(tab.getAttribute("aria-controls")).hidden = tab != current;
 +    }
++    if (current.dataset.personal && !current.hidden) {
++      personalPages.show(current.dataset.personal);
++    }
 +  },
 +
 +  reset() {
@@ -50108,6 +50507,13 @@ index 00000000..2276cf25
 +  },
 +
 +  showStalwart(supported) {
++    for (const button of this.tabs.filter(tab => tab.dataset.personal)) {
++      button.hidden = !supported;
++      if (!supported) {
++        document.getElementById(button.getAttribute("aria-controls")).replaceChildren();
++        if (button.tabIndex == 0) this.select(this.tabs[0]);
++      }
++    }
 +    const server = document.getElementById("jmapTabServer");
 +    server.hidden = !supported;
 +    if (!supported && server.tabIndex == 0) {
@@ -50139,9 +50545,246 @@ index 00000000..2276cf25
 +  }
 +  const id = client?.getAccountId(CAP.Mail);
 +  const supported = !!id && !!client.supportsAccount?.("urn:stalwart:jmap", id);
++  if (supported) {
++    const { JmapPersonal } = ChromeUtils.importESModule(
++      "resource:///modules/jmapserver/JmapPersonal.sys.mjs"
++    );
++    view.personal = new JmapPersonal(view.server, client);
++    view.personalClient = client;
++  }
 +  JmapPages.showStalwart(supported);
 +  await updatePageTitle(view, supported);
 +}
+diff --git a/mailnews/base/prefs/content/am-jmap-personal.js b/mailnews/base/prefs/content/am-jmap-personal.js
+new file mode 100644
+index 00000000..6d8006b2
+--- /dev/null
++++ b/mailnews/base/prefs/content/am-jmap-personal.js
+@@ -0,0 +1,224 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++/* import-globals-from am-jmap.js */
++
++class PersonalPage {
++  constructor(view, name) {
++    this.view = view;
++    this.api = view.personal;
++    this.name = name;
++    this.root = document.getElementById("jmapPage" + name);
++    this.status = this.node("p", "loading");
++    this.status.setAttribute("role", "status");
++    this.body = this.node("fieldset");
++    this.root.replaceChildren(this.status, this.body);
++  }
++
++  get current() {
++    return this.view == gView && this.status.parentNode == this.root;
++  }
++
++  node(tag, id, args) {
++    const n = document.createElement(tag);
++    if (id) document.l10n.setAttributes(n, "jmap-personal-" + id, args);
++    return n;
++  }
++
++  field(label, input) {
++    const wrapper = this.node("label");
++    wrapper.append(this.node("span", label), input);
++    this.body.append(wrapper);
++    return input;
++  }
++
++  input(label, type = "text") {
++    const n = this.node("input");
++    n.type = type;
++    return this.field(label, n);
++  }
++
++  button(label, run) {
++    const button = this.node("button", label);
++    button.type = "button";
++    button.addEventListener("click", async () => {
++      if (!this.current || this.body.disabled) return;
++      try {
++        await run();
++      } catch (e) {
++        this.error(e);
++      }
++    });
++    return button;
++  }
++
++  say(label, args) {
++    if (this.current) document.l10n.setAttributes(this.status, "jmap-personal-" + label, args);
++  }
++
++  error(error) {
++    const id = [
++      "session",
++      "scope",
++      "permission",
++      "unknown",
++      "invalid",
++      "refused",
++      "enterprise",
++    ].includes(error.message)
++      ? error.message
++      : "unavailable";
++    this.say(id);
++  }
++
++  async change(task) {
++    const key = this.name + " " + this.view.server.key;
++    this.body.disabled = true;
++    this.say("saving");
++    let failure;
++    try {
++      await saveInOrder(key, task);
++    } catch (e) {
++      failure = e;
++    }
++    if (this.current) {
++      if (failure && failure.message != "unknown") {
++        this.body.disabled = false;
++        this.error(failure);
++      } else {
++        // Read after success and after a lost reply. Never replay a write.
++        await personalPages.show(this.name, failure ? "unknown" : "saved");
++      }
++    }
++  }
++
++  async masks() {
++    const addresses = await this.api.addresses();
++    const client = this.view.personalClient;
++    const key = accountKey(client, CAP.Mail);
++    const domains = new Set();
++    const account = client.accounts[client.getAccountId(CAP.Mail)];
++    for (const email of [account.name, client.username, this.view.server.username]) {
++      if (email?.includes("@")) domains.add(email.split("@").at(-1));
++    }
++    const submission = "urn:ietf:params:jmap:submission";
++    if (client.supportsAccount(submission, client.getAccountId(CAP.Mail))) {
++      const { list } = await jmapCall(
++        this.view.server,
++        "Identity/get",
++        { ids: null },
++        submission,
++        key
++      );
++      for (const row of list) {
++        if (row.email?.includes("@")) domains.add(row.email.split("@").at(-1));
++      }
++    }
++    if (!this.current) return;
++    this.body.append(this.node("legend", "masks"), this.node("p", "receive"));
++    const search = this.input("search", "search");
++    const list = this.node("ul");
++    this.body.append(list);
++    const description = this.input("description");
++    const website = this.input("website");
++    const prefix = this.input("prefix");
++    const domain = this.field("domain", this.node("select"));
++    const auto = this.node("option", "default");
++    auto.value = "";
++    domain.append(auto);
++    for (const value of domains) {
++      const option = this.node("option");
++      option.textContent = option.value = value;
++      domain.append(option);
++    }
++    const until = this.input("until", "date");
++    let editing = null;
++    const save = this.button("create", () => {
++      const data = {
++        id: editing?.id,
++        description: description.value,
++        website: website.value.trim(),
++        domain: domain.value,
++        prefix: prefix.value.trim(),
++        until: until.value,
++      };
++      return this.change(() => this.api.saveAddress(data));
++    });
++    const edit = row => {
++      editing = row;
++      for (const field of [prefix, domain, until]) field.parentElement.hidden = !!row;
++      cancel.hidden = !row;
++      description.value = row?.description ?? "";
++      website.value = row?.url || row?.forDomain || "";
++      document.l10n.setAttributes(save, row ? "jmap-personal-update" : "jmap-personal-create");
++      description.focus();
++    };
++    const cancel = this.button("cancel", () => edit(null));
++    cancel.hidden = true;
++    this.body.append(save, cancel);
++    const render = () => {
++      list.replaceChildren();
++      for (const row of addresses) {
++        const details = [row.email, row.description, row.url || row.forDomain]
++          .filter(Boolean)
++          .join("\n");
++        if (!details.toLowerCase().includes(search.value.trim().toLowerCase())) continue;
++        const li = this.node("li");
++        const name = this.node("span");
++        name.textContent = details;
++        li.append(name);
++        if (row.expiresAt)
++          li.append(
++            this.node("span", "expires", { date: new Date(row.expiresAt).toLocaleDateString() })
++          );
++        li.append(
++          this.node("span", row.enable ? "on" : "off"),
++          this.button("copy", () => {
++            Cc["@mozilla.org/widget/clipboardhelper;1"]
++              .getService(Ci.nsIClipboardHelper)
++              .copyString(row.email);
++            this.say("copied");
++          }),
++          this.button("edit", () => edit(row)),
++          this.button(row.enable ? "disable" : "enable", () =>
++            this.change(() =>
++              this.api.change("MaskedEmail", "update", row.id, { enable: !row.enable })
++            )
++          ),
++          this.button("delete", async () => {
++            const message = await document.l10n.formatValue("jmap-personal-delete-confirm", {
++              address: row.email,
++            });
++            if (
++              this.current &&
++              Services.prompt.confirm(window, this.view.server.prettyName, message)
++            ) {
++              await this.change(() => this.api.change("MaskedEmail", "destroy", row.id));
++            }
++          })
++        );
++        list.append(li);
++      }
++      if (!list.childElementCount) list.append(this.node("li", "empty"));
++    };
++    search.addEventListener("input", render);
++    render();
++  }
++}
++
++const personalPages = {
++  async show(name, status = null) {
++    const page = new PersonalPage(gView, name);
++    try {
++      await savesDone(name + " " + page.view.server.key);
++      if (!page.current) return;
++      await page[name.toLowerCase()]();
++      if (status) page.say(status);
++      else page.status.removeAttribute("data-l10n-id");
++      if (!status) page.status.textContent = "";
++    } catch (e) {
++      page.error(e);
++    }
++  },
++};
 diff --git a/mailnews/base/prefs/content/am-jmap-rules.js b/mailnews/base/prefs/content/am-jmap-rules.js
 new file mode 100644
 index 00000000..03d4d725
@@ -52219,10 +52862,10 @@ index 00000000..9800ca38
 +});
 diff --git a/mailnews/base/prefs/content/am-jmap.xhtml b/mailnews/base/prefs/content/am-jmap.xhtml
 new file mode 100644
-index 00000000..fd20e3d7
+index 00000000..85f565ec
 --- /dev/null
 +++ b/mailnews/base/prefs/content/am-jmap.xhtml
-@@ -0,0 +1,254 @@
+@@ -0,0 +1,264 @@
 +<?xml version="1.0"?>
 +
 +<!-- This Source Code Form is subject to the terms of the Mozilla Public
@@ -52257,7 +52900,13 @@ index 00000000..fd20e3d7
 +    <script defer="defer" src="chrome://messenger/content/am-jmap-server.js"></script>
 +    <script defer="defer" src="chrome://messenger/content/am-jmap.js"></script>
 +    <script defer="defer" src="chrome://messenger/content/am-jmap-rules.js"></script>
++    <script defer="defer" src="chrome://messenger/content/am-jmap-personal.js"></script>
 +    <style>
++      .personal label { display: flex; flex-wrap: wrap; align-items: center; gap: .75em; margin-block: .6em; }
++      .personal label > span { min-inline-size: min(11em,100%); }
++      .personal li { padding-block: .7em; border-block-end: 1px solid var(--in-content-box-border-color,GrayText); }
++      .personal li > span { user-select: text; white-space: pre-line; }
++      .personal [role="status"] { min-block-size: 1.5em; }
 +      #jmapCards { border: none; padding: 0; }
 +      #jmapCards ol { padding: 0; }
 +      #jmapCards li { border: 1px solid var(--in-content-box-border-color, GrayText); border-radius: 6px; padding: 1em; margin-block: .6em; }
@@ -52317,6 +52966,8 @@ index 00000000..fd20e3d7
 +                data-l10n-id="jmap-page-filters"></button>
 +        <button type="button" id="jmapTabVacation" role="tab" aria-controls="jmapPageVacation"
 +                data-l10n-id="jmap-page-vacation"></button>
++        <button type="button" id="jmapTabMasks" role="tab" aria-controls="jmapPageMasks"
++                data-l10n-id="jmap-page-masks" data-personal="Masks" hidden="hidden"></button>
 +        <button type="button" id="jmapTabSignIn" role="tab" aria-controls="jmapPageSignIn"
 +                data-l10n-id="jmap-page-signin"></button>
 +        <button type="button" id="jmapTabServer" role="tab" aria-controls="jmapPageServer"
@@ -52402,6 +53053,8 @@ index 00000000..fd20e3d7
 +          </div>
 +        </fieldset>
 +      </section>
++
++      <section id="jmapPageMasks" class="personal" role="tabpanel" aria-labelledby="jmapTabMasks" hidden="hidden"></section>
 +
 +      <section id="jmapPageSignIn" role="tabpanel" aria-labelledby="jmapTabSignIn" hidden="hidden">
 +        <fieldset id="jmapSignIn">
@@ -53463,14 +54116,15 @@ index e766e764..c04ce134 100644
      if (this.listener) {
        this.listener.onQueryCompleted(aCollection);
 diff --git a/mailnews/jar.mn b/mailnews/jar.mn
-index 5661ae5f..5dd21134 100644
+index 5661ae5f..5708858c 100644
 --- a/mailnews/jar.mn
 +++ b/mailnews/jar.mn
-@@ -30,6 +30,14 @@ messenger.jar:
+@@ -30,6 +30,15 @@ messenger.jar:
      content/messenger/am-copies.js                                             (base/prefs/content/am-copies.js)
      content/messenger/am-junk.xhtml                                            (base/prefs/content/am-junk.xhtml)
      content/messenger/am-junk.js                                               (base/prefs/content/am-junk.js)
 +    content/messenger/am-jmap-pages.js                                         (base/prefs/content/am-jmap-pages.js)
++    content/messenger/am-jmap-personal.js                                         (base/prefs/content/am-jmap-personal.js)
 +    content/messenger/am-jmap-rules.js                                         (base/prefs/content/am-jmap-rules.js)
 +    content/messenger/am-jmap-signin.js                                        (base/prefs/content/am-jmap-signin.js)
 +    content/messenger/am-jmap-vacation.js                                      (base/prefs/content/am-jmap-vacation.js)
@@ -62221,10 +62875,10 @@ index 00000000..094e5ecb
 +}
 diff --git a/mailnews/protocols/jmap/modules/JmapOAuth.sys.mjs b/mailnews/protocols/jmap/modules/JmapOAuth.sys.mjs
 new file mode 100644
-index 00000000..089858ca
+index 00000000..3bc81f76
 --- /dev/null
 +++ b/mailnews/protocols/jmap/modules/JmapOAuth.sys.mjs
-@@ -0,0 +1,1044 @@
+@@ -0,0 +1,1047 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -62659,6 +63313,9 @@ index 00000000..089858ca
 +      }
 +    }
 +    const supported = scopesSupported?.length ? new Set(scopesSupported) : null;
++    if (supported?.has("urn:stalwart:oauth:scope:settings")) {
++      scopes.push("urn:stalwart:oauth:scope:settings");
++    }
 +    return scopes.filter(s => !supported || supported.has(s)).join(" ");
 +  },
 +
@@ -78283,10 +78940,10 @@ index 00000000..87253b13
 +});
 diff --git a/mailnews/protocols/jmap/test/live/test_live_settings_push.js b/mailnews/protocols/jmap/test/live/test_live_settings_push.js
 new file mode 100644
-index 00000000..4a615405
+index 00000000..d992e966
 --- /dev/null
 +++ b/mailnews/protocols/jmap/test/live/test_live_settings_push.js
-@@ -0,0 +1,201 @@
+@@ -0,0 +1,233 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -78487,6 +79144,38 @@ index 00000000..4a615405
 +      }
 +    }
 +  }
++});
++
++add_live_task(async function test_receive_only_mask() {
++  const { JmapPersonal } = ChromeUtils.importESModule(
++    "resource:///modules/jmapserver/JmapPersonal.sys.mjs"
++  );
++  const client = await jsClient(alice.server);
++  const api = new JmapPersonal(alice.server, client);
++  const made = await api.saveAddress({
++    description: "Orders",
++    prefix: "shop",
++    website: "https://shop.invalid/",
++  });
++  try {
++    const find = async () => (await api.addresses()).find(row => row.id == made.id);
++    const address = await find();
++    Assert.ok(address.enable);
++    Assert.equal(address.forDomain, "shop.invalid");
++    const identities = await callMethod(alice.server, "Identity/get", { ids: null });
++    Assert.ok(!identities.list.some(identity => identity.email == address.email));
++    const result = await callMethod(alice.server, "Identity/set", {
++      create: { shop: { name: "Shop", email: address.email } },
++    });
++    Assert.equal(result.notCreated?.shop?.type, "invalidProperties");
++    await api.change("MaskedEmail", "update", made.id, { enable: false });
++    Assert.ok(!(await find()).enable);
++    await api.saveAddress({ id: made.id, description: "Parcels", website: "" });
++    Assert.equal((await find()).description, "Parcels");
++  } finally {
++    await api.change("MaskedEmail", "destroy", made.id);
++  }
++  Assert.ok(!(await api.addresses()).some(row => row.id == made.id));
 +});
 diff --git a/mailnews/protocols/jmap/test/live/xpcshell.toml b/mailnews/protocols/jmap/test/live/xpcshell.toml
 new file mode 100644
@@ -82761,10 +83450,10 @@ index 00000000..5960aaaa
 +});
 diff --git a/mailnews/protocols/jmap/test/unit/test_jmap_oauth_discovery.js b/mailnews/protocols/jmap/test/unit/test_jmap_oauth_discovery.js
 new file mode 100644
-index 00000000..faad15e4
+index 00000000..6ea5db2b
 --- /dev/null
 +++ b/mailnews/protocols/jmap/test/unit/test_jmap_oauth_discovery.js
-@@ -0,0 +1,369 @@
+@@ -0,0 +1,377 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -83133,6 +83822,14 @@ index 00000000..faad15e4
 +  const help = JmapOAuth.registrationHelp();
 +  Assert.equal(help.clientId, DEFAULT_CLIENT_ID);
 +  Assert.deepEqual(help.redirectUris, ["http://127.0.0.1/", "http://[::1]/"]);
++});
++
++add_task(function test_settings_without_full_access() {
++  const settings = "urn:stalwart:oauth:scope:settings";
++  const full = "urn:stalwart:oauth:scope:full";
++  const requested = JmapOAuth.chooseScopes({}, [settings, full]).split(" ");
++  Assert.ok(requested.includes(settings));
++  Assert.ok(!requested.includes(full));
 +});
 diff --git a/mailnews/protocols/jmap/test/unit/test_jmap_oauth_flow.js b/mailnews/protocols/jmap/test/unit/test_jmap_oauth_flow.js
 new file mode 100644
