@@ -30037,10 +30037,10 @@ index 00000000..5dc0183d
 +</html>
 diff --git a/mail/components/jmapserver/content/jmapServerCharts.js b/mail/components/jmapserver/content/jmapServerCharts.js
 new file mode 100644
-index 00000000..843fe817
+index 00000000..95f68b62
 --- /dev/null
 +++ b/mail/components/jmapserver/content/jmapServerCharts.js
-@@ -0,0 +1,693 @@
+@@ -0,0 +1,710 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -30218,6 +30218,16 @@ index 00000000..843fe817
 +   */
 +  init(text) {
 +    this._text = text;
++    // A pointer can show details while focus is elsewhere.
++    document.addEventListener("keydown", event => {
++      if (event.key == "Escape") {
++        for (const part of document.querySelectorAll(
++          ".chart-tip, .chart-cursor"
++        )) {
++          part.hidden = true;
++        }
++      }
++    });
 +  },
 +
 +  _svg(name, attributes = {}) {
@@ -30508,9 +30518,13 @@ index 00000000..843fe817
 +    graph.setAttribute("aria-label", title);
 +    graph.setAttribute("aria-valuemin", "0");
 +    graph.setAttribute("aria-valuemax", last);
-+    let index = 0;
++    let index;
 +    const show = i => {
-+      index = Math.max(0, Math.min(last, i));
++      i = Math.max(0, Math.min(last, i));
++      if (i == index && !box.hidden) {
++        return;
++      }
++      index = i;
 +      const at = (index + 0.5) / dates.length;
 +      cursor.style.insetInlineStart = `${100 * at}%`;
 +      box.classList.toggle("before", at > 0.5);
@@ -30545,7 +30559,13 @@ index 00000000..843fe817
 +      const fraction = (event.clientX - left) / width;
 +      show(Math.floor((rtl() ? 1 - fraction : fraction) * dates.length));
 +    });
-+    graph.addEventListener("pointerleave", hide);
++    graph.addEventListener("pointerout", event => {
++      const next = event.relatedTarget;
++      if (next instanceof Node && graph.contains(next)) {
++        return;
++      }
++      hide();
++    });
 +    graph.addEventListener("focus", () => show(index));
 +    graph.addEventListener("blur", hide);
 +    graph.addEventListener("keydown", event => {
@@ -30563,9 +30583,6 @@ index 00000000..843fe817
 +        case "ArrowUp":
 +        case "ArrowDown":
 +          show(index + (event.key == "ArrowUp" ? 1 : -1));
-+          break;
-+        case "Escape":
-+          hide();
 +          break;
 +        default:
 +          return;
@@ -33638,10 +33655,10 @@ index 00000000..c635f8cc
 +};
 diff --git a/mail/components/jmapserver/modules/JmapServerMetrics.sys.mjs b/mail/components/jmapserver/modules/JmapServerMetrics.sys.mjs
 new file mode 100644
-index 00000000..66d6838d
+index 00000000..f567d6c4
 --- /dev/null
 +++ b/mail/components/jmapserver/modules/JmapServerMetrics.sys.mjs
-@@ -0,0 +1,1058 @@
+@@ -0,0 +1,1064 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -34445,7 +34462,10 @@ index 00000000..66d6838d
 +    .slice(1)
 +    .map((t, i) => t - times[i])
 +    .sort((a, b) => a - b);
-+  const usual = gaps[Math.floor((gaps.length - 1) / 2)];
++  // With only two readings the gap itself may be an outage. Allow
++  // the usual hourly sampling in that case.
++  const usual =
++    gaps.length < 2 ? 3600 : gaps[Math.floor((gaps.length - 1) / 2)];
 +  for (let i = 1; i < times.length; i++) {
 +    if (times[i] - times[i - 1] > 2 * usual) {
 +      continue;
@@ -34514,7 +34534,10 @@ index 00000000..66d6838d
 +      Math.floor(data.from + width * (i + 0.5))
 +    ),
 +    series,
-+    empty: !spec.series.some(s => s.metrics.some(m => data.byMetric.has(m))),
++    empty:
++      spec.unit == "ms"
++        ? series.every(s => s.values.every(v => v === null))
++        : !spec.series.some(s => s.metrics.some(m => data.byMetric.has(m))),
 +  };
 +}
 +
@@ -35630,10 +35653,10 @@ index 00000000..a69eb375
 +});
 diff --git a/mail/components/jmapserver/test/browser/browser_jmapServerTab.js b/mail/components/jmapserver/test/browser/browser_jmapServerTab.js
 new file mode 100644
-index 00000000..8f13a56c
+index 00000000..007f423a
 --- /dev/null
 +++ b/mail/components/jmapserver/test/browser/browser_jmapServerTab.js
-@@ -0,0 +1,1495 @@
+@@ -0,0 +1,1508 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -36781,7 +36804,9 @@ index 00000000..8f13a56c
 +
 +  const missing = chart.querySelector(".graph");
 +  const key = (graph, name) =>
-+    graph.dispatchEvent(new win.KeyboardEvent("keydown", { key: name }));
++    graph.dispatchEvent(
++      new win.KeyboardEvent("keydown", { key: name, bubbles: true })
++    );
 +  key(missing, "Home");
 +  Assert.equal(
 +    missing.querySelector(".chart-reading bdi").textContent,
@@ -36833,6 +36858,11 @@ index 00000000..8f13a56c
 +      .map(c => c.textContent),
 +    values()
 +  );
++  key(win.document.body, "Escape");
++  Assert.ok(
++    tip.hidden && cursor.hidden,
++    "dismiss a hover without focusing the chart"
++  );
 +  key(graph, "ArrowRight");
 +  Assert.deepEqual(values(), ["0", "0"], "an empty minute");
 +  key(graph, "Escape");
@@ -36852,7 +36882,13 @@ index 00000000..8f13a56c
 +    tip.getBoundingClientRect().right,
 +    graph.getBoundingClientRect().right + 1
 +  );
-+  graph.dispatchEvent(new win.PointerEvent("pointerleave"));
++  graph.dispatchEvent(
++    new win.PointerEvent("pointerout", {
++      relatedTarget: graph.querySelector(".series-area"),
++    })
++  );
++  Assert.ok(!tip.hidden, "still over the chart");
++  graph.dispatchEvent(new win.PointerEvent("pointerout"));
 +  Assert.ok(tip.hidden);
 +  chart.remove();
 +
@@ -40551,10 +40587,10 @@ index 00000000..cbc4bde3
 +});
 diff --git a/mail/components/jmapserver/test/unit/test_jmapServerMetrics.js b/mail/components/jmapserver/test/unit/test_jmapServerMetrics.js
 new file mode 100644
-index 00000000..bcad847b
+index 00000000..c882bdc7
 --- /dev/null
 +++ b/mail/components/jmapserver/test/unit/test_jmapServerMetrics.js
-@@ -0,0 +1,1431 @@
+@@ -0,0 +1,1467 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -41238,6 +41274,42 @@ index 00000000..bcad847b
 +  Assert.strictEqual(cardOf("users").value, null, "not known is not zero");
 +  Assert.strictEqual(cardOf("domains").value, 0, "a counted zero is a zero");
 +  Assert.equal(cardOf("received").value, received.value);
++});
++
++add_task(function test_two_memory_readings() {
++  for (const hours of [1, 20]) {
++    const page = JmapServerMetrics.buildPage("overview", {
++      from: 0,
++      to: 86400,
++      buckets: 48,
++      samples: [
++        gauge("server.memory", 0, 100),
++        gauge("server.memory", hours * 3600, 200),
++      ],
++    });
++    const values = panelsOf(page).find(p => p.id == "memory-usage").series[0]
++      .values;
++    Assert.strictEqual(
++      values[1],
++      hours == 1 ? 100 : null,
++      "only bridge hourly readings"
++    );
++  }
++});
++
++add_task(function test_empty_duration() {
++  const page = JmapServerMetrics.buildPage("performance", {
++    from: 0,
++    to: 3600,
++    buckets: 60,
++    samples: [histogram("dns.lookup-time", 120, 0, 0)],
++  });
++  const panels = panelsOf(page);
++  Assert.strictEqual(panels.find(p => p.id == "dns-time").value, null);
++  Assert.ok(
++    panels.find(p => p.id == "dns-time-chart").empty,
++    "no lookups to time"
++  );
 +});
 +
 +add_task(function test_empty_period() {
