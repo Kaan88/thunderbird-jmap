@@ -33655,10 +33655,10 @@ index 00000000..c635f8cc
 +};
 diff --git a/mail/components/jmapserver/modules/JmapServerMetrics.sys.mjs b/mail/components/jmapserver/modules/JmapServerMetrics.sys.mjs
 new file mode 100644
-index 00000000..f567d6c4
+index 00000000..854caa86
 --- /dev/null
 +++ b/mail/components/jmapserver/modules/JmapServerMetrics.sys.mjs
-@@ -0,0 +1,1064 @@
+@@ -0,0 +1,1067 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -34449,7 +34449,7 @@ index 00000000..f567d6c4
 +  return data.value(names);
 +}
 +
-+// Counters record only increments. A gauge holds until its next reading,
++// Counters record only increments. A gauge goes evenly to its next reading,
 +// except across outages. Use the median spacing to ignore occasional gaps.
 +function plotValues(data, names, unit, n) {
 +  const values = data.series(names, n);
@@ -34472,7 +34472,10 @@ index 00000000..f567d6c4
 +    }
 +    const start = data.bucketOf(times[i - 1], n);
 +    const end = data.bucketOf(times[i], n);
-+    values.fill(values[start], start + 1, end);
++    const step = (values[end] - values[start]) / (end - start);
++    for (let k = start + 1; k < end; k++) {
++      values[k] = values[start] + step * (k - start);
++    }
 +  }
 +  return values;
 +}
@@ -40587,10 +40590,10 @@ index 00000000..cbc4bde3
 +});
 diff --git a/mail/components/jmapserver/test/unit/test_jmapServerMetrics.js b/mail/components/jmapserver/test/unit/test_jmapServerMetrics.js
 new file mode 100644
-index 00000000..c882bdc7
+index 00000000..d2003c40
 --- /dev/null
 +++ b/mail/components/jmapserver/test/unit/test_jmapServerMetrics.js
-@@ -0,0 +1,1467 @@
+@@ -0,0 +1,1471 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -41236,7 +41239,11 @@ index 00000000..c882bdc7
 +  Assert.equal(memory.unit, "bytes");
 +  Assert.equal(memory.series[0].values[0], 100 * 1048576);
 +
-+  Assert.equal(memory.series[0].values[1], 100 * 1048576, "hourly levels join");
++  Assert.equal(
++    memory.series[0].values[1],
++    100.5 * 1048576,
++    "a line between hourly levels, no steps"
++  );
 +  Assert.equal(
 +    messages.series[1].values[0],
 +    11,
@@ -41291,7 +41298,7 @@ index 00000000..c882bdc7
 +      .values;
 +    Assert.strictEqual(
 +      values[1],
-+      hours == 1 ? 100 : null,
++      hours == 1 ? 150 : null,
 +      "only bridge hourly readings"
 +    );
 +  }
