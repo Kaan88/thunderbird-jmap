@@ -31506,10 +31506,10 @@ index 00000000..1330d739
 +}
 diff --git a/mail/components/jmapserver/modules/JmapPersonal.sys.mjs b/mail/components/jmapserver/modules/JmapPersonal.sys.mjs
 new file mode 100644
-index 00000000..e1a3cfc7
+index 00000000..f5ec46b3
 --- /dev/null
 +++ b/mail/components/jmapserver/modules/JmapPersonal.sys.mjs
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,226 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -31542,6 +31542,8 @@ index 00000000..e1a3cfc7
 +      const client = await JmapAccountRegistry.cachedClient(this.#server.key);
 +      if (
 +        this.#client !== client ||
++        (client.loginChanges != null &&
++          JmapAccountRegistry.loginChanges(this.#server) != client.loginChanges) ||
 +        !this.#key ||
 +        this.#key != JmapAccountRegistry.accountOf({ client, accountId: this.#id })
 +      )
@@ -31736,10 +31738,10 @@ index 00000000..e1a3cfc7
 +}
 diff --git a/mail/components/jmapserver/modules/JmapServerAdmin.sys.mjs b/mail/components/jmapserver/modules/JmapServerAdmin.sys.mjs
 new file mode 100644
-index 00000000..2230499f
+index 00000000..691760c1
 --- /dev/null
 +++ b/mail/components/jmapserver/modules/JmapServerAdmin.sys.mjs
-@@ -0,0 +1,2731 @@
+@@ -0,0 +1,2733 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -32503,6 +32505,8 @@ index 00000000..2230499f
 +  const permissions = personal && methodCalls === null;
 +  if (personal && (via != "signin" ||
 +      (await lazy.JmapAccountRegistry.cachedClient(server.key)) !== client ||
++      (client.loginChanges != null &&
++        lazy.JmapAccountRegistry.loginChanges(server) != client.loginChanges) ||
 +      adminEndpoint(server, client).url != url)) {
 +    throw new JmapServerError("session");
 +  }
@@ -39229,10 +39233,10 @@ index 00000000..8016d9e6
 +}
 diff --git a/mail/components/jmapserver/test/unit/test_jmapPersonal.js b/mail/components/jmapserver/test/unit/test_jmapPersonal.js
 new file mode 100644
-index 00000000..7ed2ba21
+index 00000000..f3b19e3a
 --- /dev/null
 +++ b/mail/components/jmapserver/test/unit/test_jmapPersonal.js
-@@ -0,0 +1,357 @@
+@@ -0,0 +1,373 @@
 +/* Any copyright is dedicated to the Public Domain.
 + * http://creativecommons.org/publicdomain/zero/1.0/ */
 +
@@ -39589,6 +39593,22 @@ index 00000000..7ed2ba21
 +  await Assert.rejects(api.setRegion(original, "fr-FR", "UTC"), /changed/);
 +  Assert.equal(changes, 1);
 +  Assert.equal((await api.settings()).description, "Unchanged");
++});
++
++add_task(async function test_changed_login_before_session_replacement() {
++  const account = { ...server, key: "personal-login", username: "first", hostname: "test.invalid" };
++  const client = (active.client = session());
++  const branch = "mail.server.personal-login.";
++  registerCleanupFunction(() => Services.prefs.deleteBranch(branch));
++  client.loginChanges = JmapAccountRegistry.loginChanges(account);
++  let contacts = 0;
++  const api = new JmapPersonal(account, client, async () => {
++    contacts++;
++    return { edition: "community", permissions: [] };
++  });
++  account.username = "second";
++  await Assert.rejects(api.addresses(), /session/);
++  Assert.equal(contacts, 0, "a cached session cannot be used with another login");
 +});
 diff --git a/mail/components/jmapserver/test/unit/test_jmapServerAdmin.js b/mail/components/jmapserver/test/unit/test_jmapServerAdmin.js
 new file mode 100644
@@ -45717,10 +45737,10 @@ index c67413e1..9816a7e6 100644
 +    .label = Add to safe senders…
 diff --git a/mail/locales/en-US/messenger/preferences/am-jmap.ftl b/mail/locales/en-US/messenger/preferences/am-jmap.ftl
 new file mode 100644
-index 00000000..85cfb97e
+index 00000000..c9591186
 --- /dev/null
 +++ b/mail/locales/en-US/messenger/preferences/am-jmap.ftl
-@@ -0,0 +1,261 @@
+@@ -0,0 +1,263 @@
 +# This Source Code Form is subject to the terms of the Mozilla Public
 +# License, v. 2.0. If a copy of the MPL was not distributed with this
 +# file, You can obtain one at http://mozilla.org/MPL/2.0/.
@@ -45982,6 +46002,8 @@ index 00000000..85cfb97e
 +jmap-personal-language = Language tag (for example, en-GB)
 +jmap-personal-region-invalid = Use a valid language tag and time zone.
 +jmap-signin-settings-scope = Request access to personal settings on sign-in. Select only if your administrator has allowed the Settings scope for this app.
++jmap-session-failed = Couldn’t complete sign-in. Check the server address and the permissions registered for this app.
++jmap-vacation-unconfirmed = No confirmation arrived. Check the server’s current reply before saving again.
 diff --git a/mail/modules/AttachmentInfo.sys.mjs b/mail/modules/AttachmentInfo.sys.mjs
 index a9003439..38b3f18e 100644
 --- a/mail/modules/AttachmentInfo.sys.mjs
@@ -46010,10 +46032,10 @@ index 8a6e5738..61eb9fa2 100644
  ["browser_offlineSettings.js"]
 diff --git a/mail/test/browser/account/browser_jmapSettings.js b/mail/test/browser/account/browser_jmapSettings.js
 new file mode 100644
-index 00000000..97532505
+index 00000000..e26b0184
 --- /dev/null
 +++ b/mail/test/browser/account/browser_jmapSettings.js
-@@ -0,0 +1,733 @@
+@@ -0,0 +1,763 @@
 +/* Any copyright is dedicated to the Public Domain.
 + * http://creativecommons.org/publicdomain/zero/1.0/ */
 +
@@ -46746,6 +46768,36 @@ index 00000000..97532505
 +  } finally {
 +    JmapPersonal.prototype.addresses = addresses;
 +  }
++});
++
++add_task(async function test_unconfirmed_vacation_and_changed_login() {
++  const [alice] = reset();
++  await open_advanced_settings(async tab => {
++    const doc = await show(tab, 0);
++    const win = doc.defaultView;
++    await ready(doc);
++    const subject = doc.getElementById("jmapVacationSubject");
++    subject.value = "Travel";
++    alice.fails.add("VacationResponse/set");
++    await win.saveVacation();
++    Assert.equal(alice.sets("VacationResponse/set").length, 1);
++    Assert.equal(subject.value, "Away Alice", "read back after a missing answer");
++    Assert.equal(doc.getElementById("jmapVacationStatus").dataset.l10nId,
++      "jmap-vacation-unconfirmed");
++
++    await win.runSignInOperation("jmap-signin-progress", "jmap-signin-done", async () => {
++      throw new Error("untrusted response");
++    });
++    const status = doc.getElementById("jmapSignInStatus");
++    Assert.equal(status.dataset.l10nId, "jmap-session-failed");
++    Assert.ok(!status.getAttribute("data-l10n-args")?.includes("untrusted response"));
++
++    const bob = makeFakeClient("Bob");
++    clients.set(accounts[0].incomingServer.key, bob);
++    await win.loadMissing();
++    await ready(doc);
++    Assert.equal(subject.value, "Away Bob");
++  });
 +});
 diff --git a/mail/test/browser/composition/browser4.toml b/mail/test/browser/composition/browser4.toml
 index 42d26571..58ab3215 100644
@@ -51049,10 +51101,10 @@ index 4033c95f..8bba2b99 100644
        browser.contentDocument.getElementById("accounttree").focus();
 diff --git a/mailnews/base/prefs/content/am-jmap-pages.js b/mailnews/base/prefs/content/am-jmap-pages.js
 new file mode 100644
-index 00000000..4e7dcd35
+index 00000000..99ea6742
 --- /dev/null
 +++ b/mailnews/base/prefs/content/am-jmap-pages.js
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,103 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -51137,6 +51189,7 @@ index 00000000..4e7dcd35
 +  if (view != gView) {
 +    return;
 +  }
++  view.loginKey = client && accountKey(client, CAP.Mail);
 +  const id = client?.getAccountId(CAP.Mail);
 +  const supported = !!id && !!client.supportsAccount?.("urn:stalwart:jmap", id);
 +  if (supported) {
@@ -52227,10 +52280,10 @@ index 00000000..8492eeef
 +};
 diff --git a/mailnews/base/prefs/content/am-jmap-sieve.js b/mailnews/base/prefs/content/am-jmap-sieve.js
 new file mode 100644
-index 00000000..27222e82
+index 00000000..6b298e1d
 --- /dev/null
 +++ b/mailnews/base/prefs/content/am-jmap-sieve.js
-@@ -0,0 +1,478 @@
+@@ -0,0 +1,479 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -52490,6 +52543,7 @@ index 00000000..27222e82
 +      await loadSieve();
 +    }
 +  } catch (e) {
++    if (view == gView) await loadSieve();
 +    reportFailedSave(view, "jmapSieveStatus", e);
 +  }
 +}
@@ -52711,10 +52765,10 @@ index 00000000..27222e82
 +}
 diff --git a/mailnews/base/prefs/content/am-jmap-signin.js b/mailnews/base/prefs/content/am-jmap-signin.js
 new file mode 100644
-index 00000000..5dbc9447
+index 00000000..720b8de5
 --- /dev/null
 +++ b/mailnews/base/prefs/content/am-jmap-signin.js
-@@ -0,0 +1,329 @@
+@@ -0,0 +1,345 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -52813,7 +52867,7 @@ index 00000000..5dbc9447
 +  gOAuthAvailable = available;
 +  gSignInBusy = !!gSignInAbort;
 +  if (error) {
-+    setErrorStatus("jmapSignInStatus", error);
++    setStatus("jmapSignInStatus", "jmap-session-failed", null, true);
 +  } else {
 +    setStatus("jmapSignInStatus", null);
 +  }
@@ -52848,14 +52902,16 @@ index 00000000..5dbc9447
 +      onDone();
 +    }
 +  } catch (e) {
++    // An OAuth error can contain a redirect URL or a server-supplied
++    // description. Don't put either into the console or the document.
 +    if (view != gView) {
-+      console.error(e);
++      return;
 +    } else if (e?.name == "AbortError") {
 +      setStatus("jmapSignInStatus", "jmap-signin-cancelled");
 +    } else if (onError?.(e)) {
 +      // Handled.
 +    } else {
-+      setErrorStatus("jmapSignInStatus", e);
++      setStatus("jmapSignInStatus", "jmap-session-failed", null, true);
 +    }
 +  } finally {
 +    gSignInBusy = false;
@@ -52867,7 +52923,18 @@ index 00000000..5dbc9447
 + * Show what could not be loaded before, but keep what the user may be editing.
 + * Saving that checks the account.
 + */
-+function loadMissing() {
++async function loadMissing() {
++  const view = gView;
++  const client = await getJsClient(view.server);
++  if (view != gView) {
++    return;
++  }
++  if (!client || view.loginKey != accountKey(client, CAP.Mail)) {
++    clearAccountData();
++  } else if (view.personalClient && view.personalClient != client) {
++    // Keep unsaved filters for this account, but detach the old session.
++    JmapPages.reset();
++  }
 +  loadPages(gView);
 +  loadQuota();
 +  if (document.getElementById("jmapVacation").disabled) {
@@ -52883,6 +52950,9 @@ index 00000000..5dbc9447
 +  // Answers can still be on the way.
 +  gView = { server: gView.server };
 +  JmapPages.reset();
++  for (const name of ["jmapSignInPassword", "jmapSignInTotp", "jmapServerKey"]) {
++    document.getElementById(name).value = "";
++  }
 +  updatePageTitle(gView, false);
 +  document.getElementById("jmapQuotaList").replaceChildren();
 +  document.getElementById("jmapVacation").disabled = true;
@@ -53046,10 +53116,10 @@ index 00000000..5dbc9447
 +}
 diff --git a/mailnews/base/prefs/content/am-jmap-vacation.js b/mailnews/base/prefs/content/am-jmap-vacation.js
 new file mode 100644
-index 00000000..f3833497
+index 00000000..01446e25
 --- /dev/null
 +++ b/mailnews/base/prefs/content/am-jmap-vacation.js
-@@ -0,0 +1,105 @@
+@@ -0,0 +1,123 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -53087,6 +53157,7 @@ index 00000000..f3833497
 +  const box = document.getElementById("jmapVacation");
 +  // Saving a form that is not filled in would clear the reply on the server.
 +  box.disabled = true;
++  document.getElementById("jmapVacationSave").disabled = false;
 +  fillVacation({});
 +  setStatus("jmapVacationStatus", "jmap-loading");
 +  try {
@@ -53121,6 +53192,10 @@ index 00000000..f3833497
 +
 +async function saveVacation() {
 +  const view = gView;
++  let sent = false;
++  const save = document.getElementById("jmapVacationSave");
++  if (save.disabled) return;
++  save.disabled = true;
 +  setStatus("jmapVacationStatus", "jmap-saving");
 +  try {
 +    const html = document.getElementById("jmapVacationHtml").value;
@@ -53135,6 +53210,9 @@ index 00000000..f3833497
 +    const result = await saveInOrder("vacation " + view.server.key, () =>
 +      saveInOrder("sieve " + view.server.key, async () => {
 +        await checkManaged(view);
++        const client = await connect(view.server);
++        checkAccount(client, CAP.Vacation, view.vacationAccount);
++        sent = true;
 +        return jmapCall(
 +          view.server,
 +          "VacationResponse/set",
@@ -53146,21 +53224,31 @@ index 00000000..f3833497
 +    );
 +    const err = result?.notUpdated?.singleton;
 +    if (err) {
++      sent = false;
 +      throw new Error(err.description || err.type);
 +    }
 +    if (view == gView) {
 +      setStatus("jmapVacationStatus", "jmap-saved");
 +    }
 +  } catch (e) {
-+    reportFailedSave(view, "jmapVacationStatus", e);
++    if (sent && view == gView) {
++      await loadVacation();
++      if (view == gView) {
++        setStatus("jmapVacationStatus", "jmap-vacation-unconfirmed", null, true);
++      }
++    } else {
++      reportFailedSave(view, "jmapVacationStatus", e);
++    }
++  } finally {
++    if (view == gView) save.disabled = false;
 +  }
 +}
 diff --git a/mailnews/base/prefs/content/am-jmap.js b/mailnews/base/prefs/content/am-jmap.js
 new file mode 100644
-index 00000000..9800ca38
+index 00000000..c7f449b6
 --- /dev/null
 +++ b/mailnews/base/prefs/content/am-jmap.js
-@@ -0,0 +1,517 @@
+@@ -0,0 +1,518 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -53507,7 +53595,8 @@ index 00000000..9800ca38
 +    getAccountServices().reconnect(gServer);
 +  }
 +  if (isUsable && sessionUrl != stored) {
-+    // Whether the server offers a sign-in was asked at the address before.
++    // Inputs and requests from the previous address no longer belong here.
++    clearAccountData();
 +    loadSignIn();
 +  }
 +}
@@ -53680,10 +53769,10 @@ index 00000000..9800ca38
 +});
 diff --git a/mailnews/base/prefs/content/am-jmap.xhtml b/mailnews/base/prefs/content/am-jmap.xhtml
 new file mode 100644
-index 00000000..052fe249
+index 00000000..fa39346a
 --- /dev/null
 +++ b/mailnews/base/prefs/content/am-jmap.xhtml
-@@ -0,0 +1,284 @@
+@@ -0,0 +1,285 @@
 +<?xml version="1.0"?>
 +
 +<!-- This Source Code Form is subject to the terms of the Mozilla Public
@@ -53720,6 +53809,7 @@ index 00000000..052fe249
 +    <script defer="defer" src="chrome://messenger/content/am-jmap-rules.js"></script>
 +    <script defer="defer" src="chrome://messenger/content/am-jmap-personal.js"></script>
 +    <style>
++      [hidden] { display: none !important; }
 +      .personal label { display: flex; flex-wrap: wrap; align-items: center; gap: .75em; margin-block: .6em; }
 +      .personal label > span { min-inline-size: min(11em,100%); }
 +      .personal li { padding-block: .7em; border-block-end: 1px solid var(--in-content-box-border-color,GrayText); }
