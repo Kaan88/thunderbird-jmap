@@ -811,10 +811,10 @@ index 8dd64538..452a457f 100644
 +jmap-calendar-unknown-timezone = “{ $title }” repeats in the time zone “{ $zone }”, which this calendar can’t store. Nothing was sent to the server. Choose another time zone for the event and try again.
 diff --git a/calendar/providers/jmap/CalJmapCalendar.sys.mjs b/calendar/providers/jmap/CalJmapCalendar.sys.mjs
 new file mode 100644
-index 00000000..148c8a70
+index 00000000..5e5552be
 --- /dev/null
 +++ b/calendar/providers/jmap/CalJmapCalendar.sys.mjs
-@@ -0,0 +1,3070 @@
+@@ -0,0 +1,3105 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -847,7 +847,6 @@ index 00000000..148c8a70
 +  onlyChangesExcludedDates,
 +  parseLostTimezone,
 +  patchLosesTimezone,
-+  patchesMaps,
 +  toJSCalendar,
 +  toJSCalendarPatch,
 +} from "resource:///modules/JmapJSCalendar.sys.mjs";
@@ -1916,14 +1915,28 @@ index 00000000..148c8a70
 +    // Remembered here, as the event may only be sent after a restart. Also
 +    // when Undo or Redo adds an event again that nobody was told about:
 +    // after a restart nothing else says so.
-+    const noteIfUnnotified = () => {
-+      if (isMarked || (isOffline && item.id && this.#isUnnotifiedNew(item.id, carriedId))) {
-+        this.#setUnnotified(item.id, carriedId);
++    const noteIfUnnotified = (id = carriedId) => {
++      if (isMarked || (isOffline && item.id && this.#isUnnotifiedNew(item.id, id))) {
++        this.#setUnnotified(item.id, id);
 +      }
 +    };
 +    const existing = item.id && (await this.backingCalendar.getItem(item.id));
 +    if (!existing) {
-+      noteIfUnnotified();
++      let idNow = carriedId;
++      if (isOffline && item.id && !carriedId) {
++        // An item without an id, like the one Redo adds again after Undo of
++        // the adding. If its event is gone from this calendar, the item is
++        // stored with the id of that event: after a restart nothing else
++        // says which event it was, and one that is still in another calendar
++        // could not be put back for it (see #putBack).
++        const last = this.#idsOf(item.id, null).at(-1);
++        if (last && this.#goneUidOf(last) == item.id) {
++          item = item.isMutable ? item : item.clone();
++          item.setProperty(JMAP_ID_PROPERTY, last);
++          idNow = last;
++        }
++      }
++      noteIfUnnotified(idNow);
 +      if (isOffline && item.id) {
 +        this.#noteAddedAgain(item);
 +      }
@@ -2787,67 +2800,83 @@ index 00000000..148c8a70
 +    // what an item that waits to be sent was sent as before. An item that is
 +    // added is never an event that is shown: adding it would give back that
 +    // event, and Undo of the adding would delete it.
-+    let id =
-+      putBackId ??
-+      (isUndeleted || isPlayback ? await this.#eventIdOf(item.id, carriedId) : null);
++    let id = null;
 +    let found = null;
-+    if (!id && (unsure || isPlayback)) {
-+      // The only place where the server is asked by UID. For an item we sent
-+      // before, to see whether that arrived: the answer was lost (`unsure`),
-+      // or we stopped between the answer and storing it (it has a base then,
-+      // which only an event has that was created or read as the one of this
-+      // UID). It gets what the user changed since, never the whole item. Any
-+      // other event with this UID is someone else's: nothing is sent to it.
-+      found = await this.#findByUid(events, item.id);
-+      const here = found && this.#isHere(found) ? found : null;
-+      if (unsure) {
-+        const isAsSent = !!found && this.#isWhatWeSent(found, unsure.js);
-+        if (found && (!here || !isAsSent)) {
-+          // What we sent is in another calendar by now, and so gone from
-+          // here. Or the event is not what we sent: changed by someone, or
-+          // another one that got this UID while ours never arrived, and
-+          // nobody can tell which. It is read and shown as it is. What the
-+          // user changed here since it was sent is kept beside it, when the
-+          // item waits in the cache: see #createKept.
-+          const isChanged = Object.keys(
-+            toJSCalendarPatch(item, fromJSCalendar({ ...unsure.js, id: found.id }, this.superCalendar))
-+          ).some(name => name != "sequence");
-+          if (!isPlayback || !isChanged) {
-+            this.#setUnsure(item.id, null);
++    // Twice at most: see where it goes round.
++    for (let isSecondLook = false; ; isSecondLook = true) {
++      id =
++        putBackId ??
++        (isUndeleted || isPlayback ? await this.#eventIdOf(item.id, carriedId) : null);
++      const wasNoted = !!id;
++      if (!id && (unsure || isPlayback)) {
++        // The only place where the server is asked by UID. For an item we sent
++        // before, to see whether that arrived: the answer was lost (`unsure`),
++        // or we stopped between the answer and storing it (it has a base then,
++        // which only an event has that was created or read as the one of this
++        // UID). It gets what the user changed since, never the whole item. Any
++        // other event with this UID is someone else's: nothing is sent to it.
++        found = await this.#findByUid(events, item.id);
++        const here = found && this.#isHere(found) ? found : null;
++        if (unsure) {
++          const isAsSent = !!found && this.#isWhatWeSent(found, unsure.js);
++          if (found && (!here || !isAsSent)) {
++            // What we sent is in another calendar by now, and so gone from
++            // here. Or the event is not what we sent: changed by someone, or
++            // another one that got this UID while ours never arrived, and
++            // nobody can tell which. It is read and shown as it is. What the
++            // user changed here since it was sent is kept beside it, when the
++            // item waits in the cache: see #createKept.
++            const isChanged = Object.keys(
++              toJSCalendarPatch(
++                item,
++                fromJSCalendar({ ...unsure.js, id: found.id }, this.superCalendar)
++              )
++            ).some(name => name != "sequence");
++            if (!isPlayback || !isChanged) {
++              this.#setUnsure(item.id, null);
++            }
++            if (this.#notes.getMetaData(UNNOTIFIED_METADATA_PREFIX + item.id) == UNNOTIFIED_NEW) {
++              // Nothing waits to be created under this UID any more.
++              this.#notes.deleteMetaData(UNNOTIFIED_METADATA_PREFIX + item.id);
++            }
++            this.resetLog();
++            throw new UidConflictError(item.id, isPlayback && isChanged);
 +          }
-+          if (this.#notes.getMetaData(UNNOTIFIED_METADATA_PREFIX + item.id) == UNNOTIFIED_NEW) {
-+            // Nothing waits to be created under this UID any more.
-+            this.#notes.deleteMetaData(UNNOTIFIED_METADATA_PREFIX + item.id);
-+          }
++        } else if (here && (isChange || !this.#getBase(here.id))) {
++          // Someone else added it, or it was imported from an older copy. Get
++          // the server's version, which may be newer. A change of an event that
++          // is gone is never sent to the event that has its UID now.
 +          this.resetLog();
-+          throw new UidConflictError(item.id, isPlayback && isChanged);
++          throw new UidConflictError(item.id, isChange);
 +        }
-+      } else if (here && (isChange || !this.#getBase(here.id))) {
-+        // Someone else added it, or it was imported from an older copy. Get
-+        // the server's version, which may be newer. A change of an event that
-+        // is gone is never sent to the event that has its UID now.
-+        this.resetLog();
-+        throw new UidConflictError(item.id, isChange);
++        id = here?.id ?? null;
 +      }
-+      id = here?.id ?? null;
-+    }
-+    if (id && !putBackId) {
-+      // An earlier try reached the server, although its answer didn't reach us.
-+      if (unsure && !this.#getBase(id)) {
-+        this.#setBase(id, { ...unsure.js, id });
-+      }
-+      try {
-+        await this.#update(events, id, item, null, { isUnnotified });
-+      } catch (error) {
-+        if (error.type != "notFound") {
-+          throw error;
++      if (id && !putBackId) {
++        // An earlier try reached the server, although its answer didn't reach us.
++        if (unsure && !this.#getBase(id)) {
++          this.#setBase(id, { ...unsure.js, id });
 +        }
-+        // Deleted by someone else meanwhile, or moved to another calendar.
-+        // The user wants it back.
-+        this.#setGone(id);
-+        id = isChange ? null : await this.#putBack(events, item, carriedId);
-+        wasPutBack = !!id;
++        try {
++          await this.#update(events, id, item, null, { isUnnotified });
++        } catch (error) {
++          if (error.type != "notFound") {
++            throw error;
++          }
++          // Deleted by someone else meanwhile, or moved to another calendar.
++          // The user wants it back.
++          this.#setGone(id);
++          id = isChange ? null : await this.#putBack(events, item, carriedId);
++          wasPutBack = !!id;
++          if (!id && wasNoted && unsure && !isSecondLook) {
++            // The id was still noted for an event whose deletion arrived
++            // without an answer. What was sent for the item after that, without
++            // an answer too, may be there under another id: it is looked for
++            // as above, instead of being sent a second time.
++            continue;
++          }
++        }
 +      }
++      break;
 +    }
 +    if (id && wasPutBack) {
 +      item = await this.#afterPutBack(events, id, item, isPlayback);
@@ -2868,16 +2897,15 @@ index 00000000..148c8a70
 +          // with it: the mark of the event may be for the id it had before.
 +          // And the id the item had, for whoever still has that item.
 +          this.#setUnsure(item.id, { js, silent: isUnnotified, carried: carriedId ?? null });
-+        } else if (
-+          (isChange ||
-+            (isPlayback && (unsure || (carriedId && this.#goneUidOf(carriedId) == item.id)))) &&
-+          !isTemporary(error) &&
-+          !error.result
-+        ) {
-+          // The event this is a change of, or that Undo adds again, or that
-+          // we sent before, is gone from this calendar, but the account has
-+          // it or another one with its UID, so the server takes no second
-+          // one. The item would stay here for ever without being sent.
++        } else if ((isChange || isPlayback) && !isTemporary(error) && !error.result) {
++          // The server said no to an item that was kept for later. If the
++          // account has an event with its UID, that is why: the event this
++          // is a change of, or that Undo adds again, or that we sent before,
++          // is gone from this calendar and in another one, or someone else
++          // made one with this UID. The server takes no second one, and the
++          // item would stay here for ever without being sent. What the user
++          // has in it is kept as an event of its own (see #createKept), and
++          // the other event is left as it is.
 +          found = await this.#findByUid(events, item.id).catch(() => null);
 +          if (found) {
 +            this.#setUnsure(item.id, null);
@@ -3117,6 +3145,12 @@ index 00000000..148c8a70
 +          type: "notFound",
 +        });
 +      }
++      // An older cache can have the id of the original on a copy. Even
++      // the local mapping can be wrong. Check it just as for a deletion.
++      if (list[0].uid != parent.id) {
++        this.resetLog();
++        throw notThisEvent(parent);
++      }
 +      return { state, js: list[0] };
 +    };
 +    let latest = await read();
@@ -3178,8 +3212,9 @@ index 00000000..148c8a70
 +          !isPersonal &&
 +          (hasParticipants(parent) || hasParticipants(oldParent)),
 +      };
-+      if (patchesMaps(patch)) {
-+        // These are replaced as a whole, so nobody may add to them meanwhile.
++      if (latest.state) {
++        // Recheck the event and its calendar even for a title change. It
++        // could have moved between the read and the write.
 +        args.ifInState = latest.state;
 +      }
 +      try {
@@ -4208,10 +4243,10 @@ index 00000000..488255b3
 +};
 diff --git a/calendar/providers/jmap/JmapJSCalendar.sys.mjs b/calendar/providers/jmap/JmapJSCalendar.sys.mjs
 new file mode 100644
-index 00000000..6f0883c3
+index 00000000..9fc1cf46
 --- /dev/null
 +++ b/calendar/providers/jmap/JmapJSCalendar.sys.mjs
-@@ -0,0 +1,1955 @@
+@@ -0,0 +1,1944 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -6009,17 +6044,6 @@ index 00000000..6f0883c3
 +}
 +
 +/**
-+ * Whether a patch replaces properties that others can have added to. It should
-+ * then be made from the event as the server has it now.
-+ *
-+ * @param {object} patch
-+ * @returns {boolean}
-+ */
-+export function patchesMaps(patch) {
-+  return MAP_PROPERTIES.some(name => name in patch);
-+}
-+
-+/**
 + * Build a JMAP `CalendarEvent/set` update patch.
 + *
 + * @param {calIItemBase} item
@@ -6230,10 +6254,10 @@ index 00000000..a7a3e5c0
 +// The timezone service starts on first use, as in calendar/test/unit.
 diff --git a/calendar/providers/jmap/test/test_jmapCalendar.js b/calendar/providers/jmap/test/test_jmapCalendar.js
 new file mode 100644
-index 00000000..c2fb7a8a
+index 00000000..f94193d7
 --- /dev/null
 +++ b/calendar/providers/jmap/test/test_jmapCalendar.js
-@@ -0,0 +1,3835 @@
+@@ -0,0 +1,3868 @@
 +/* Any copyright is dedicated to the Public Domain.
 + * http://creativecommons.org/publicdomain/zero/1.0/ */
 +
@@ -7807,6 +7831,39 @@ index 00000000..c2fb7a8a
 +    Assert.ok(!onServer(uid), `${name}: the original can still be deleted itself`);
 +  }
 +  cal.manager.unregisterCalendar(second);
++});
++
++add_task(async function test_edit_checks_the_event_and_its_calendar() {
++  for (const mode of ["wrong-id", "moved"]) {
++    const uid = `check-edit-${mode}`;
++    await calendar.addItem(makeEvent(uid, ["ATTENDEE:mailto:ann@example.com"]));
++    const id = onServer(uid).id;
++    if (mode == "wrong-id") {
++      // Even if all local notes point at this id, it isn't our meeting.
++      server.patch(id, { uid: "another-meeting" });
++    } else {
++      server.beforeSet = () => {
++        server.beforeSet = null;
++        server.patch(id, { calendarIds: { cal2: true } });
++      };
++    }
++    server.sent.length = 0;
++    try {
++      await whatIsTold(() =>
++        Assert.rejects(
++          edit(uid, item => (item.title = "New title")),
++          /deleted or replaced/,
++          mode
++        )
++      );
++      Assert.equal(server.events.get(id).title, uid);
++      Assert.equal(server.sent.length, 0, "no edit or guest notification accepted");
++    } finally {
++      server.beforeSet = null;
++      server.remove(id);
++      await sync();
++    }
++  }
 +});
 +
 +/**
@@ -10072,10 +10129,10 @@ index 00000000..c2fb7a8a
 \ No newline at end of file
 diff --git a/calendar/providers/jmap/test/test_jmapCalendarRandom.js b/calendar/providers/jmap/test/test_jmapCalendarRandom.js
 new file mode 100644
-index 00000000..c2285cfe
+index 00000000..19507a2d
 --- /dev/null
 +++ b/calendar/providers/jmap/test/test_jmapCalendarRandom.js
-@@ -0,0 +1,2015 @@
+@@ -0,0 +1,2052 @@
 +/* Any copyright is dedicated to the Public Domain.
 + * http://creativecommons.org/publicdomain/zero/1.0/ */
 +
@@ -12020,6 +12077,43 @@ index 00000000..c2285cfe
 +    { t: "delete", uid: "u1" },
 +    { t: "sync" },
 +    { t: "undo" },
++    { t: "undo" },
++  ],
++  // Seed 14172: a second event with the UID of u1 "E1 v0" was sent
++  redo_of_adding_after_lost_answers_to_creation_deletion_and_creation: [
++    { t: "lose" },
++    { t: "add", n: 1, uid: "u1", series: false, guests: false, silent: false, day: 9 },
++    { t: "delete", uid: "u1" },
++    { t: "lose" },
++    { t: "sync" },
++    { t: "fail" },
++    { t: "undo" },
++    { t: "lose" },
++    { t: "undo" },
++    { t: "redo" },
++  ],
++  // Seed 15740: u1 "E1 v0" is shown and not on the server
++  redo_while_unreachable_of_adding_an_event_that_was_moved_away_then_restart: [
++    { t: "fail" },
++    { t: "add", n: 1, uid: "u1", series: false, guests: true, silent: true, day: 13 },
++    { t: "sync" },
++    { t: "o-move", uid: "u1" },
++    { t: "undo" },
++    { t: "down" },
++    { t: "redo" },
++    { t: "restart" },
++  ],
++  // Seed 18935: u1 "E1 v0" is shown and not on the server
++  undo_offline_of_deleting_a_series_never_answered_that_was_moved_away: [
++    { t: "lose" },
++    { t: "add", n: 1, uid: "u1", series: true, guests: false, silent: false, day: 11 },
++    { t: "o-move", uid: "u1" },
++    { t: "delete", uid: "u1" },
++    { t: "undo" },
++    { t: "redo" },
++    { t: "add", n: 3, uid: "u3", series: false, guests: false, silent: false, day: 12 },
++    { t: "undo" },
++    { t: "offline" },
 +    { t: "undo" },
 +  ],
 +};
@@ -27459,10 +27553,10 @@ index 00000000..c28fd8f8
 +["test_jmapFilesMarkdown.js"]
 diff --git a/mail/components/jmapserver/content/jmapServer.css b/mail/components/jmapserver/content/jmapServer.css
 new file mode 100644
-index 00000000..c0d798ce
+index 00000000..ebb0b9a9
 --- /dev/null
 +++ b/mail/components/jmapserver/content/jmapServer.css
-@@ -0,0 +1,1104 @@
+@@ -0,0 +1,1206 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -27982,6 +28076,7 @@ index 00000000..c0d798ce
 +  color: var(--server-muted);
 +}
 +
++.chart,
 +.card {
 +  display: flex;
 +  flex-direction: column;
@@ -28025,8 +28120,8 @@ index 00000000..c0d798ce
 +.spark {
 +  display: block;
 +  inline-size: 100%;
++  flex: 1 0 30px;
 +  block-size: 30px;
-+  margin-block-start: auto;
 +  padding-block-start: 8px;
 +  color: var(--series-0);
 +}
@@ -28043,6 +28138,7 @@ index 00000000..c0d798ce
 +  fill: none;
 +  stroke: currentColor;
 +  stroke-width: 1.5;
++  stroke-linecap: round;
 +  stroke-linejoin: round;
 +  vector-effect: non-scaling-stroke;
 +}
@@ -28163,9 +28259,10 @@ index 00000000..c0d798ce
 +}
 +
 +.plot {
++  flex: 1;
 +  display: grid;
-+  grid-template-columns: auto 1fr;
-+  grid-template-rows: 170px auto;
++  grid-template-columns: auto minmax(0, 1fr);
++  grid-template-rows: minmax(170px, 1fr) auto;
 +  gap: 4px 6px;
 +  font-size: 0.8em;
 +  color: var(--server-muted);
@@ -28189,7 +28286,81 @@ index 00000000..c0d798ce
 +  overflow: hidden;
 +}
 +
++.graph {
++  position: relative;
++  min-block-size: 0;
++}
++
++.graph:focus-visible {
++  outline: var(--server-focus-outline);
++  outline-offset: 3px;
++}
++
++.plot-area:dir(rtl),
++.spark:dir(rtl) {
++  transform: scaleX(-1);
++}
++
++.chart-cursor,
++.chart-tip {
++  position: absolute;
++  pointer-events: none;
++}
++
++.chart-cursor {
++  inset-block: 0;
++  border-inline-start: 1px dashed currentColor;
++}
++
++.chart-dot {
++  flex: none;
++  inline-size: 8px;
++  block-size: 8px;
++  border-radius: 50%;
++  background: var(--dot);
++  box-shadow: 0 0 0 1px var(--server-surface);
++}
++
++.chart-cursor .chart-dot {
++  position: absolute;
++  left: 0;
++  transform: translate(-50%, -50%);
++}
++
++.chart-tip {
++  z-index: 1;
++  inset-block-start: 0;
++  inset-inline-end: 0;
++  box-sizing: border-box;
++  max-inline-size: 100%;
++  padding: 6px 9px;
++  border: 1px solid var(--server-border);
++  border-radius: var(--server-radius);
++  background: var(--server-panel);
++  color: var(--layout-color-0, CanvasText);
++  box-shadow: 0 2px 6px #0002;
++  overflow-wrap: anywhere;
++}
++
++.chart-tip.before {
++  inset-inline: 0 auto;
++}
++
++.chart-reading {
++  display: flex;
++  align-items: center;
++  gap: 6px;
++  margin-block-start: 3px;
++}
++
++.chart-reading bdi {
++  margin-inline-start: auto;
++  font-weight: 600;
++}
++
 +.plot-area {
++  position: absolute;
++  inset: 0;
 +  inline-size: 100%;
 +  block-size: 100%;
 +  overflow: visible;
@@ -28215,7 +28386,11 @@ index 00000000..c0d798ce
 +  fill-opacity: 0.22;
 +}
 +
-+.series-0 :is(.series-line, path) {
++.series-0 {
++  --dot: var(--series-0);
++}
++
++.series-0 :is(.series-line, path:not(.series-area)) {
 +  stroke: var(--series-0);
 +}
 +
@@ -28223,7 +28398,11 @@ index 00000000..c0d798ce
 +  fill: var(--series-0);
 +}
 +
-+.series-1 :is(.series-line, path) {
++.series-1 {
++  --dot: var(--series-1);
++}
++
++.series-1 :is(.series-line, path:not(.series-area)) {
 +  stroke: var(--series-1);
 +}
 +
@@ -28231,7 +28410,11 @@ index 00000000..c0d798ce
 +  fill: var(--series-1);
 +}
 +
-+.series-2 :is(.series-line, path) {
++.series-2 {
++  --dot: var(--series-2);
++}
++
++.series-2 :is(.series-line, path:not(.series-area)) {
 +  stroke: var(--series-2);
 +}
 +
@@ -28239,7 +28422,11 @@ index 00000000..c0d798ce
 +  fill: var(--series-2);
 +}
 +
-+.series-3 :is(.series-line, path) {
++.series-3 {
++  --dot: var(--series-3);
++}
++
++.series-3 :is(.series-line, path:not(.series-area)) {
 +  stroke: var(--series-3);
 +}
 +
@@ -28247,7 +28434,11 @@ index 00000000..c0d798ce
 +  fill: var(--series-3);
 +}
 +
-+.series-4 :is(.series-line, path) {
++.series-4 {
++  --dot: var(--series-4);
++}
++
++.series-4 :is(.series-line, path:not(.series-area)) {
 +  stroke: var(--series-4);
 +}
 +
@@ -28461,7 +28652,7 @@ index 00000000..c0d798ce
 +  }
 +
 +  .plot {
-+    grid-template-rows: 140px auto;
++    grid-template-rows: minmax(140px, 1fr) auto;
 +  }
 +
 +  .dialog-lines {
@@ -28512,19 +28703,24 @@ index 00000000..c0d798ce
 +    border-block-end-color: Highlight;
 +  }
 +
-+  .series-1 :is(.series-line, path) {
++  .chart-dot {
++    forced-color-adjust: none;
++    outline: 1px solid Canvas;
++  }
++
++  .series-1 :is(.series-line, path:not(.series-area)) {
 +    stroke-dasharray: 7 4;
 +  }
 +
-+  .series-2 :is(.series-line, path) {
++  .series-2 :is(.series-line, path:not(.series-area)) {
 +    stroke-dasharray: 2 4;
 +  }
 +
-+  .series-3 :is(.series-line, path) {
++  .series-3 :is(.series-line, path:not(.series-area)) {
 +    stroke-dasharray: 9 3 2 3;
 +  }
 +
-+  .series-4 :is(.series-line, path) {
++  .series-4 :is(.series-line, path:not(.series-area)) {
 +    stroke-dasharray: 1 5;
 +  }
 +
@@ -29841,10 +30037,10 @@ index 00000000..5dc0183d
 +</html>
 diff --git a/mail/components/jmapserver/content/jmapServerCharts.js b/mail/components/jmapserver/content/jmapServerCharts.js
 new file mode 100644
-index 00000000..0382b2f2
+index 00000000..95f68b62
 --- /dev/null
 +++ b/mail/components/jmapserver/content/jmapServerCharts.js
-@@ -0,0 +1,588 @@
+@@ -0,0 +1,710 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -30022,6 +30218,16 @@ index 00000000..0382b2f2
 +   */
 +  init(text) {
 +    this._text = text;
++    // A pointer can show details while focus is elsewhere.
++    document.addEventListener("keydown", event => {
++      if (event.key == "Escape") {
++        for (const part of document.querySelectorAll(
++          ".chart-tip, .chart-cursor"
++        )) {
++          part.hidden = true;
++        }
++      }
++    });
 +  },
 +
 +  _svg(name, attributes = {}) {
@@ -30063,6 +30269,63 @@ index 00000000..0382b2f2
 +    }
 +  },
 +
++  // Cubic Hermite interpolation at equal intervals. A tangent no steeper
++  // than either neighbour keeps both control points between the endpoints.
++  // In a stack use horizontal tangents throughout, so boundaries never cross.
++  _curve(values, x, y, stacked = false) {
++    const slope = i => {
++      const a = values[i] - values[i - 1];
++      const b = values[i + 1] - values[i];
++      return !stacked && a * b > 0
++        ? Math.sign(a) * Math.min(Math.abs(a), Math.abs(b))
++        : 0;
++    };
++    let d = `${x(0)} ${y(values[0])}`;
++    for (let i = 1; i < values.length; i++) {
++      const a = values[i - 1] + slope(i - 1) / 3;
++      const b = values[i] - slope(i) / 3;
++      d += `C${x(i - 2 / 3)} ${y(a)} ${x(i - 1 / 3)} ${y(b)} ${x(i)} ${y(values[i])}`;
++    }
++    return d;
++  },
++
++  // Draw each continuous run separately. A lone measurement is a dot.
++  _draw(group, values, x, y, area, below = null, style = "series") {
++    let line = "";
++    for (let start = 0; start < values.length;) {
++      if (values[start] === null) {
++        start++;
++        continue;
++      }
++      let end = start + 1;
++      while (end < values.length && values[end] !== null) {
++        end++;
++      }
++      const top = this._curve(
++        values.slice(start, end),
++        i => x(start + i),
++        y,
++        !!below
++      );
++      line += `M${top}${end == start + 1 ? "h0" : ""}`;
++      if (area) {
++        const bottom = below
++          ? this._curve(
++              below.slice(start, end).reverse(),
++              i => x(end - 1 - i),
++              y,
++              true
++            )
++          : `${x(end - 1)} ${y(0)}L${x(start)} ${y(0)}`;
++        group.append(
++          this._svg("path", { class: `${style}-area`, d: `M${top}L${bottom}Z` })
++        );
++      }
++      start = end;
++    }
++    group.append(this._svg("path", { class: `${style}-line`, d: line }));
++  },
++
 +  /** A small line of how a value went, without words: the card says them. */
 +  _spark(values) {
 +    const n = values.length;
@@ -30073,15 +30336,14 @@ index 00000000..0382b2f2
 +      preserveAspectRatio: "none",
 +      "aria-hidden": "true",
 +    });
-+    const points = values.map(
-+      (v, i) => `${i},${(19 - (v / max) * 18).toFixed(2)}`
-+    );
-+    svg.append(
-+      this._svg("polygon", {
-+        class: "spark-area",
-+        points: `0,20 ${points.join(" ")} ${n - 1},20`,
-+      }),
-+      this._svg("polyline", { class: "spark-line", points: points.join(" ") })
++    this._draw(
++      svg,
++      values,
++      i => i,
++      v => (19 - (v / max) * 18).toFixed(2),
++      true,
++      null,
++      "spark"
 +    );
 +    return svg;
 +  },
@@ -30228,6 +30490,107 @@ index 00000000..0382b2f2
 +    return section;
 +  },
 +
++  _cursor(graph, panel, title, names, dates, formatted, y) {
++    const cursor = this._html("div", "chart-cursor");
++    const box = this._html("div", "chart-tip");
++    const date = this._html("strong");
++    box.append(date);
++    const dots = [];
++    const numbers = [];
++    names.forEach((name, k) => {
++      const dot = this._html("span", `chart-dot series-${k}`);
++      cursor.append(dot);
++      dots.push(dot);
++      const row = this._html("div", "chart-reading");
++      const number = this._html("bdi");
++      numbers.push(number);
++      row.append(
++        this._html("span", `chart-dot series-${k}`),
++        this._html("span", "", name),
++        number
++      );
++      box.append(row);
++    });
++    graph.append(cursor, box);
++    const last = dates.length - 1;
++    graph.tabIndex = 0;
++    graph.setAttribute("role", "slider");
++    graph.setAttribute("aria-label", title);
++    graph.setAttribute("aria-valuemin", "0");
++    graph.setAttribute("aria-valuemax", last);
++    let index;
++    const show = i => {
++      i = Math.max(0, Math.min(last, i));
++      if (i == index && !box.hidden) {
++        return;
++      }
++      index = i;
++      const at = (index + 0.5) / dates.length;
++      cursor.style.insetInlineStart = `${100 * at}%`;
++      box.classList.toggle("before", at > 0.5);
++      date.textContent = dates[index];
++      const summary = [dates[index]];
++      panel.series.forEach((s, k) => {
++        const value = formatted[k][index];
++        numbers[k].textContent = value;
++        summary.push(
++          this._text("jmap-server-chart-series", { name: names[k], value })
++        );
++        dots[k].hidden = s.values[index] === null;
++        dots[k].style.top =
++          `${y(panel.stacked ? s.tops[index] : s.values[index])}%`;
++      });
++      graph.setAttribute("aria-valuenow", index);
++      graph.setAttribute("aria-valuetext", summary.join(", "));
++      cursor.hidden = box.hidden = false;
++    };
++    const hide = () => {
++      cursor.hidden = box.hidden = true;
++    };
++    show(0);
++    hide();
++    const rtl = () => graph.matches(":dir(rtl)");
++    graph.addEventListener("pointermove", event => {
++      const { left, width } = graph.getBoundingClientRect();
++      // A page change can hide the graph before the event is handled.
++      if (!width) {
++        return;
++      }
++      const fraction = (event.clientX - left) / width;
++      show(Math.floor((rtl() ? 1 - fraction : fraction) * dates.length));
++    });
++    graph.addEventListener("pointerout", event => {
++      const next = event.relatedTarget;
++      if (next instanceof Node && graph.contains(next)) {
++        return;
++      }
++      hide();
++    });
++    graph.addEventListener("focus", () => show(index));
++    graph.addEventListener("blur", hide);
++    graph.addEventListener("keydown", event => {
++      switch (event.key) {
++        case "Home":
++          show(0);
++          break;
++        case "End":
++          show(last);
++          break;
++        case "ArrowLeft":
++        case "ArrowRight":
++          show(index + ((event.key == "ArrowLeft") == rtl() ? 1 : -1));
++          break;
++        case "ArrowUp":
++        case "ArrowDown":
++          show(index + (event.key == "ArrowUp" ? 1 : -1));
++          break;
++        default:
++          return;
++      }
++      event.preventDefault();
++    });
++  },
++
 +  _chart(panel, page) {
 +    const t = this._text;
 +    const figure = this._html("figure", `panel chart chart-${panel.style}`);
@@ -30304,65 +30667,18 @@ index 00000000..0382b2f2
 +            })
 +          );
 +        });
-+      } else if (panel.style == "area" && !panel.stacked) {
-+        // One area: what was measured, and nothing where nothing was. Each
-+        // run of buckets with a value is a shape of its own.
-+        let line = "";
-+        let run = [];
-+        const closeRun = () => {
-+          if (run.length) {
-+            const [first, last] = [run[0], run.at(-1)];
-+            group.append(
-+              this._svg("polygon", {
-+                class: "series-area",
-+                points: [
-+                  `${x(first)},${y(0)}`,
-+                  ...run.map(i => `${x(i)},${y(s.values[i])}`),
-+                  `${x(last)},${y(0)}`,
-+                ].join(" "),
-+              })
-+            );
-+          }
-+          run = [];
-+        };
-+        s.values.forEach((value, i) => {
-+          if (value === null) {
-+            closeRun();
-+            return;
-+          }
-+          // "h0" makes a lone point a dot.
-+          line += run.length
-+            ? `L${x(i)} ${y(value)}`
-+            : `M${x(i)} ${y(value)}h0`;
-+          run.push(i);
-+        });
-+        closeRun();
-+        group.append(this._svg("path", { class: "series-line", d: line }));
-+      } else if (panel.style == "area") {
-+        const top = s.tops.map((v, i) => `${x(i)},${y(v)}`);
-+        const below = k ? panel.series[k - 1].tops : s.tops.map(() => 0);
-+        const bottom = below.map((v, i) => `${x(i)},${y(v)}`).reverse();
-+        group.append(
-+          this._svg("polygon", {
-+            class: "series-area",
-+            points: [...top, ...bottom].join(" "),
-+          }),
-+          this._svg("polyline", { class: "series-line", points: top.join(" ") })
-+        );
 +      } else {
-+        // A line breaks where nothing was recorded.
-+        let d = "";
-+        let open = false;
-+        s.values.forEach((value, i) => {
-+          if (value === null) {
-+            open = false;
-+            return;
-+          }
-+          // "h0" makes a lone point a dot.
-+          d += open ? `L${x(i)} ${y(value)}` : `M${x(i)} ${y(value)}h0`;
-+          open = true;
-+        });
-+        group.append(this._svg("path", { class: "series-line", d }));
++        const below = panel.stacked
++          ? (panel.series[k - 1]?.tops ?? new Array(n).fill(0))
++          : null;
++        this._draw(
++          group,
++          panel.stacked ? s.tops : s.values,
++          x,
++          y,
++          panel.style == "area",
++          below
++        );
 +      }
 +      svg.append(group);
 +    });
@@ -30390,7 +30706,20 @@ index 00000000..0382b2f2
 +        this._html("span", "", JmapServerFormat.date(seconds * 1000, timeStyle))
 +      );
 +    }
-+    plot.append(yAxis, svg, xAxis);
++    const dates = JmapServerFormat.rowDates(
++      panel.times.map(time => time * 1000)
++    );
++    const formatted = panel.series.map(s =>
++      s.values.map(value =>
++        value === null
++          ? t("jmap-server-value-unavailable")
++          : JmapServerFormat.value(panel.unit, value)
++      )
++    );
++    const graph = this._html("div", "graph");
++    graph.append(svg);
++    this._cursor(graph, panel, title, names, dates, formatted, y);
++    plot.append(yAxis, graph, xAxis);
 +    figure.append(plot);
 +
 +    // The same numbers, as text.
@@ -30408,26 +30737,15 @@ index 00000000..0382b2f2
 +    const shown = panel.times
 +      .map((seconds, i) => i)
 +      .filter(i => panel.series.some(s => s.values[i] !== null));
-+    const dates = JmapServerFormat.rowDates(
-+      shown.map(i => panel.times[i] * 1000)
-+    );
-+    shown.forEach((i, at) => {
++    for (const i of shown) {
 +      const row = body.insertRow();
-+      const th = this._html("th", "", dates[at]);
++      const th = this._html("th", "", dates[i]);
 +      th.scope = "row";
 +      row.append(th);
-+      for (const s of panel.series) {
-+        row.append(
-+          this._html(
-+            "td",
-+            "",
-+            s.values[i] === null
-+              ? "\u2014"
-+              : JmapServerFormat.value(panel.unit, s.values[i])
-+          )
-+        );
++      for (const values of formatted) {
++        row.append(this._html("td", "", values[i]));
 +      }
-+    });
++    }
 +    details.append(table);
 +    figure.append(details);
 +    return figure;
@@ -30624,10 +30942,10 @@ index 00000000..c0266b9c
 +    content/messenger/jmapserver/server.svg             (content/server.svg)
 diff --git a/mail/components/jmapserver/modules/JmapServerAdmin.sys.mjs b/mail/components/jmapserver/modules/JmapServerAdmin.sys.mjs
 new file mode 100644
-index 00000000..d7117a2c
+index 00000000..c635f8cc
 --- /dev/null
 +++ b/mail/components/jmapserver/modules/JmapServerAdmin.sys.mjs
-@@ -0,0 +1,2595 @@
+@@ -0,0 +1,2707 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -31304,6 +31622,46 @@ index 00000000..d7117a2c
 +    offset += chunk.byteLength;
 +  }
 +  return new TextDecoder().decode(bytes);
++}
++
++// Stalwart sends its first snapshot immediately, then keeps the stream open.
++// Only complete events count. A later frame may arrive in the same chunk.
++async function readLevels(response, names) {
++  const reader = response.body.getReader();
++  const decoder = new TextDecoder();
++  let text = "";
++  let bytes = 0;
++  for (;;) {
++    const { done, value } = await reader.read();
++    if (done || (bytes += value.byteLength) > 64 * 1024) {
++      return {};
++    }
++    text += decoder.decode(value, { stream: true });
++    const events = text.split(/\r?\n\r?\n/);
++    text = events.pop();
++    for (const event of events) {
++      const lines = event.split(/\r?\n/);
++      if (!lines.some(line => /^event: *metrics$/.test(line))) {
++        continue;
++      }
++      const data = lines
++        .filter(line => line.startsWith("data:"))
++        .map(line => line.slice(5))
++        .join("\n");
++      const levels = {};
++      for (const item of JSON.parse(data)) {
++        if (
++          item?.["@type"] == "Gauge" &&
++          names.includes(item.metric) &&
++          Number.isSafeInteger(item.count) &&
++          item.count >= 0
++        ) {
++          levels[item.metric] = item.count;
++        }
++      }
++      return levels;
++    }
++  }
 +}
 +
 +/**
@@ -32267,7 +32625,7 @@ index 00000000..d7117a2c
 +  logs: {
 +    type: "Log",
 +    limit: MAX_LOG_ROWS,
-+    sort: [{ property: "timestamp", isAscending: false }],
++    sort: [{ property: "id", isAscending: false }],
 +    columns: ["time", "level", "event", "details"],
 +    row: x => [
 +      dateCell(x.timestamp),
@@ -32520,13 +32878,8 @@ index 00000000..d7117a2c
 +    return load.signal;
 +  }
 +
-+  /**
-+   * @param {Array[]} methodCalls
-+   * @param {AbortSignal} signal
-+   * @param {Function} [onSent] - See `send`.
-+   * @returns {Promise<Array[]>}
-+   */
-+  async #send(methodCalls, signal, onSent) {
++  /** Check the tab and its connection before each request. */
++  async #clientFor(signal) {
 +    if (this.closed || signal.aborted) {
 +      throw new JmapServerError("aborted");
 +    }
@@ -32562,6 +32915,17 @@ index 00000000..d7117a2c
 +    }
 +    this.#client = client;
 +    this.#connection = connection;
++    return client;
++  }
++
++  /**
++   * @param {Array[]} methodCalls
++   * @param {AbortSignal} signal
++   * @param {Function} [onSent] - See `send`.
++   * @returns {Promise<Array[]>}
++   */
++  async #send(methodCalls, signal, onSent) {
++    const client = await this.#clientFor(signal);
 +    const accountId = client.primaryAccounts?.[CAP];
 +    if (typeof accountId == "string") {
 +      for (const call of methodCalls) {
@@ -32591,7 +32955,11 @@ index 00000000..d7117a2c
 +   * @returns {Promise<{list: object[], total: ?number}>}
 +   */
 +  async #list(type, { limit = MAX_ROWS, sort, filter, properties }, signal) {
-+    const query = { limit, calculateTotal: true };
++    const query = { limit };
++    // For logs, Stalwart 1.3.2 returns the query ceiling as the total.
++    if (type != "Log") {
++      query.calculateTotal = true;
++    }
 +    if (sort) {
 +      query.sort = sort;
 +    }
@@ -32877,6 +33245,54 @@ index 00000000..d7117a2c
 +    );
 +  }
 +
++  /** LiveMetrics is separate from permission to read the history. */
++  async #levels(names, signal) {
++    if (!names.length) {
++      return {};
++    }
++    const client = await this.#clientFor(signal);
++    const { origin } = adminEndpoint(this.#server, client);
++    const url = new URL("/api/live/metrics", origin);
++    url.searchParams.set("metrics", names.join(","));
++    const controller = new AbortController();
++    const stop = () => controller.abort();
++    const timer = setTimeout(stop, Math.min(5000, JmapServerAdmin._timeoutMs));
++    signal.addEventListener("abort", stop, { once: true });
++    try {
++      const { Authorization } = await unlessAborted(
++        authorization(this.#server, client, this.#via, origin, false),
++        controller.signal
++      );
++      if (controller.signal.aborted || signal.aborted || this.over) {
++        return {};
++      }
++      const response = await JmapServerAdmin._fetch(url.href, {
++        method: "GET",
++        headers: { Authorization, Accept: "text/event-stream" },
++        credentials: "omit",
++        cache: "no-store",
++        redirect: "error",
++        referrerPolicy: "no-referrer",
++        signal: controller.signal,
++      });
++      if (
++        response.status == 200 &&
++        !response.redirected &&
++        response.headers.get("Content-Type")?.split(";")[0].trim() ==
++          "text/event-stream"
++      ) {
++        return await readLevels(response, names);
++      }
++    } catch (e) {
++      // Optional. Never display a response body or a network error here.
++    } finally {
++      stop();
++      clearTimeout(timer);
++      signal.removeEventListener("abort", stop);
++    }
++    return {};
++  }
++
 +  /**
 +   * Read the metrics of a page and work out its cards and charts.
 +   *
@@ -32897,12 +33313,26 @@ index 00000000..d7117a2c
 +      lazy.JmapServerMetrics.metricsOf(page),
 +      window
 +    );
-+    const extra = {};
++    const extra = await this.#levels(
++      lazy.JmapServerMetrics.metricsOf(page, true),
++      signal
++    );
++    if (signal.aborted) {
++      throw new JmapServerError("aborted");
++    }
++    if (this.over) {
++      throw new JmapServerError("session");
++    }
++    const hasLevels = !!Object.keys(extra).length;
 +    if (page == "overview") {
 +      for (const [name, type] of [
-+        ["dir.accounts", "Account"],
-+        ["dir.domains", "Domain"],
++        ["user.count", "Account"],
++        ["domain.count", "Domain"],
 +      ]) {
++        // Without live access the directory can still give a total.
++        if (Object.hasOwn(extra, name)) {
++          continue;
++        }
 +        // Null when it could not be counted: that is not "none".
 +        extra[name] = null;
 +        try {
@@ -32922,7 +33352,7 @@ index 00000000..d7117a2c
 +    return {
 +      ...lazy.JmapServerMetrics.buildPage(page, { ...window, samples, extra }),
 +      partial,
-+      empty: !samples.length,
++      empty: !samples.length && !hasLevels,
 +    };
 +  }
 +}
@@ -33225,24 +33655,24 @@ index 00000000..d7117a2c
 +};
 diff --git a/mail/components/jmapserver/modules/JmapServerMetrics.sys.mjs b/mail/components/jmapserver/modules/JmapServerMetrics.sys.mjs
 new file mode 100644
-index 00000000..a9cac526
+index 00000000..854caa86
 --- /dev/null
 +++ b/mail/components/jmapserver/modules/JmapServerMetrics.sys.mjs
-@@ -0,0 +1,964 @@
+@@ -0,0 +1,1067 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 +
 +/**
 + * The numbers of the Server tab's Overview and Monitoring pages, worked out
-+ * from the samples Stalwart records (`x:Metric`). No user interface here, and
++ * from stored samples (`x:Metric`) and live gauges. No user interface here, and
 + * no texts: panels have ids the page finds its words by, and values are
 + * plain numbers the page writes in the user's locale.
 + *
 + * A sample has a metric name, a time, and one of three kinds:
 + * - Counter: how often something happened. Summed.
 + * - Gauge: a level at that moment (memory, queue size). Averaged within a
-+ *   bucket; the headline is the latest one.
++ *   bucket. Cards show the live reading.
 + * - Histogram: `sum` over `count` is a mean (a duration in milliseconds).
 + */
 +
@@ -33503,11 +33933,17 @@ index 00000000..a9cac526
 +const cards = (...panels) =>
 +  panels.map(panel => ({ weight: 1, panels: [panel] }));
 +
++const SENT = [
++  "queue.authenticated-message-queued",
++  "queue.dsn-queued",
++  "queue.report-queued",
++];
++
 +const LAYOUTS = {
 +  overview: [
 +    cards(
 +      card("received", ["queue.message-queued"], "count", "up", 0),
-+      card("sent", ["queue.authenticated-message-queued"], "count", "up", 1),
++      card("sent-all", SENT, "count", "up", 1),
 +      card("pending", ["queue.count"], "count", "down", 0),
 +      card("memory", ["server.memory"], "bytes", "none", 2)
 +    ),
@@ -33516,7 +33952,7 @@ index 00000000..a9cac526
 +        2.3,
 +        chart("messages", "area", [
 +          ["received", ["queue.message-queued"]],
-+          ["sent", ["queue.authenticated-message-queued"]],
++          ["sent", SENT],
 +        ]),
 +      ],
 +      [
@@ -33526,17 +33962,14 @@ index 00000000..a9cac526
 +          ["blocked-ips", ["security.ip-blocked"]],
 +          ["failed-logins", ["auth.failed"]],
 +          ["spam", ["message-ingest.spam"]],
-+          ["unknown-recipient", ["smtp.mailbox-does-not-exist"]],
-+          ["relay-denied", ["smtp.relay-not-allowed"]],
-+          ["rate-limited", ["smtp.rate-limit-exceeded"]],
 +        ]),
 +      ]
 +    ),
 +    row(
 +      [
 +        1,
-+        card("users", ["dir.accounts"], "count", "none", 1),
-+        card("domains", ["dir.domains"], "count", "none", 1),
++        card("users", ["user.count"], "count", "none", 1),
++        card("domains", ["domain.count"], "count", "none", 1),
 +      ],
 +      [
 +        1.5,
@@ -33549,7 +33982,8 @@ index 00000000..a9cac526
 +      card("smtp-connections", ["smtp.active-connections"]),
 +      card("imap-connections", ["imap.active-connections"], "count", "none", 1),
 +      card("http-connections", ["http.active-connections"]),
-+      card("pop3-connections", ["pop3.active-connections"], "count", "none", 2)
++      card("pop3-connections", ["pop3.active-connections"], "count", "none", 2),
++      card("sieve-connections", ["sieve.active-connections"])
 +    ),
 +    row([
 +      1,
@@ -33563,12 +33997,9 @@ index 00000000..a9cac526
 +    ]),
 +    row([
 +      1,
-+      chart("active-connections", "lines", [
-+        ["smtp", ["smtp.active-connections"]],
-+        ["imap", ["imap.active-connections"]],
-+        ["http", ["http.active-connections"]],
-+        ["pop3", ["pop3.active-connections"]],
-+        ["sieve", ["sieve.active-connections"]],
++      chart("smtp-traffic", "lines", [
++        ["incoming", ["smtp.connection-start"]],
++        ["attempts", ["delivery.attempt-start"]],
 +      ]),
 +    ]),
 +  ],
@@ -33582,7 +34013,7 @@ index 00000000..a9cac526
 +        "none",
 +        1
 +      ),
-+      card("session-time", ["smtp.request-time"], "ms", "down", 0),
++      card("attempt-time", ["delivery.attempt-time"], "ms", "down", 0),
 +      card("delivery-time", ["delivery.total-time"], "ms", "down", 2)
 +    ),
 +    row(
@@ -33590,7 +34021,7 @@ index 00000000..a9cac526
 +        2,
 +        chart("messages", "area", [
 +          ["received", ["queue.message-queued"]],
-+          ["sent", ["queue.authenticated-message-queued"]],
++          ["submitted", ["queue.authenticated-message-queued"]],
 +        ]),
 +      ],
 +      [
@@ -33598,7 +34029,6 @@ index 00000000..a9cac526
 +        bars("outgoing", [
 +          ["received", ["queue.message-queued"]],
 +          ["submitted", ["queue.authenticated-message-queued"]],
-+          ["delivered", ["delivery.delivered"]],
 +          ["dsn-sent", ["queue.dsn-queued"]],
 +          ["reports-sent", ["queue.report-queued"]],
 +        ]),
@@ -33619,6 +34049,28 @@ index 00000000..a9cac526
 +        ]),
 +      ]
 +    ),
++    row(
++      [
++        1,
++        chart("inbound", "area", [
++          ["ham", ["message-ingest.ham"]],
++          ["spam", ["message-ingest.spam"]],
++        ]),
++      ],
++      [1, chart("queue-size", "lines", [["pending", ["queue.count"]]])]
++    ),
++    row([
++      1,
++      chart(
++        "delivery-times",
++        "lines",
++        [
++          ["total", ["delivery.total-time"]],
++          ["attempt", ["delivery.attempt-time"]],
++        ],
++        "ms"
++      ),
++    ]),
 +  ],
 +  security: [
 +    cards(
@@ -33656,7 +34108,6 @@ index 00000000..a9cac526
 +          ["abuse-bans", ["security.abuse-ban"]],
 +          ["scan-bans", ["security.scan-ban"]],
 +          ["loiter-bans", ["security.loiter-ban"]],
-+          ["unauthorized", ["security.unauthorized"]],
 +          ["failed-logins", ["auth.failed"]],
 +        ]),
 +      ]
@@ -33665,11 +34116,8 @@ index 00000000..a9cac526
 +  authentication: [
 +    cards(
 +      ratio("spf-rate", ["smtp.spf-from-pass"], ["smtp.spf-from-fail"]),
-+      ratio(
-+        "dkim-rate",
-+        ["smtp.dkim-pass", "smtp.dkim2-pass"],
-+        ["smtp.dkim-fail", "smtp.dkim2-fail"]
-+      ),
++      ratio("dkim-rate", ["smtp.dkim-pass"], ["smtp.dkim-fail"]),
++      ratio("dkim2-rate", ["smtp.dkim2-pass"], ["smtp.dkim2-fail"]),
 +      ratio("dmarc-rate", ["smtp.dmarc-pass"], ["smtp.dmarc-fail"])
 +    ),
 +    row(
@@ -33683,8 +34131,15 @@ index 00000000..a9cac526
 +      [
 +        1,
 +        chart("dkim", "area", [
-+          ["fail", ["smtp.dkim-fail", "smtp.dkim2-fail"]],
-+          ["pass", ["smtp.dkim-pass", "smtp.dkim2-pass"]],
++          ["fail", ["smtp.dkim-fail"]],
++          ["pass", ["smtp.dkim-pass"]],
++        ]),
++      ],
++      [
++        1,
++        chart("dkim2", "area", [
++          ["fail", ["smtp.dkim2-fail"]],
++          ["pass", ["smtp.dkim2-pass"]],
 +        ]),
 +      ]
 +    ),
@@ -33766,7 +34221,11 @@ index 00000000..a9cac526
 +      card("ingest-time", ["message-ingest.time"], "ms", "down", 0),
 +      card("dns-time", ["dns.lookup-time"], "ms", "down", 1),
 +      card("memory", ["server.memory"], "bytes", "none", 0),
-+      card("memory-budget", ["limit.memory-budget"], "bytes", "none", 2)
++      card("memory-rejections", ["limit.memory-budget"], "count", "down", 2)
++    ),
++    cards(
++      card("smtp-buffer", ["server.buffered-memory-smtp"], "bytes"),
++      card("read-buffer", ["server.buffered-memory-read"], "bytes")
 +    ),
 +    row([
 +      1,
@@ -33831,7 +34290,7 @@ index 00000000..a9cac526
 +  search: [
 +    cards(
 +      card("index-time", ["search-index.index-time"], "ms", "down", 0),
-+      card("batch-indexed", ["search-index.batch-indexed"], "count", "up", 1),
++      card("batches", ["search-index.batch-indexed"], "count", "up", 1),
 +      card(
 +        "truncated",
 +        ["search-index.document-truncated"],
@@ -33872,6 +34331,10 @@ index 00000000..a9cac526
 +  ],
 +  taskmanager: [
 +    cards(
++      card("pending-tasks", ["task-manager.pending"]),
++      card("due-tasks", ["task-manager.due"])
++    ),
++    cards(
 +      card("tasks-failed", ["task-manager.task-failed"], "count", "down", 0),
 +      card("tasks-retried", ["task-manager.task-retry"], "count", "down", 1),
 +      card("tasks-stalled", ["task-manager.task-stalled"], "count", "down", 0),
@@ -33901,7 +34364,12 @@ index 00000000..a9cac526
 +      ratio("hit-rate", ["cache.hit"], ["cache.miss"]),
 +      card("cache-hits", ["cache.hit"], "count", "up", 0),
 +      card("cache-misses", ["cache.miss"], "count", "down", 1),
-+      card("cache-size", ["cache.size"], "bytes", "none", 2)
++      card("other-caches", ["cache.size"], "bytes", "none", 2)
++    ),
++    cards(
++      card("mail-cache", ["cache.messages-size"], "bytes"),
++      card("large-cache", ["cache.messages-large-size"], "bytes"),
++      card("swap-pending", ["cache.swap-pending"])
 +    ),
 +    row(
 +      [
@@ -33909,6 +34377,7 @@ index 00000000..a9cac526
 +        chart("cache-lookups", "area", [
 +          ["hit", ["cache.hit"]],
 +          ["miss", ["cache.miss"]],
++          ["stale", ["cache.stale"]],
 +        ]),
 +      ],
 +      [
@@ -33926,11 +34395,12 @@ index 00000000..a9cac526
 +    row([
 +      1,
 +      chart(
-+        "message-cache",
++        "cache-memory",
 +        "lines",
 +        [
 +          ["messages", ["cache.messages-size"]],
 +          ["large-messages", ["cache.messages-large-size"]],
++          ["other", ["cache.size"]],
 +        ],
 +        "bytes"
 +      ),
@@ -33938,14 +34408,80 @@ index 00000000..a9cac526
 +  ],
 +};
 +
-+/** Values that are counted from lists, not read as samples. */
-+const NOT_SAMPLED = new Set(["dir.accounts", "dir.domains"]);
++// Only the levels also recorded by 1.3.2 have a history to draw.
++const LIVE_ONLY = new Set([
++  "user.count",
++  "domain.count",
++  "smtp.active-connections",
++  "imap.active-connections",
++  "http.active-connections",
++  "pop3.active-connections",
++  "sieve.active-connections",
++  "delivery.active-connections",
++  "cache.swap-pending",
++]);
++const LEVELS = new Set([
++  ...LIVE_ONLY,
++  "queue.count",
++  "server.memory",
++  "server.buffered-memory-smtp",
++  "server.buffered-memory-read",
++  "search-index.pending-email",
++  "search-index.pending-calendar",
++  "search-index.pending-contacts",
++  "search-index.pending-file",
++  "search-index.pending-tracing",
++  "task-manager.pending",
++  "task-manager.due",
++  "cache.messages-size",
++  "cache.messages-large-size",
++  "cache.size",
++]);
++
++function figure(data, names, unit) {
++  const name = names[0];
++  if (LEVELS.has(name)) {
++    return data.extra[name] ?? null;
++  }
++  if (unit == "ms" && !data.byMetric.get(name)?.some(s => s.count > 0)) {
++    return null;
++  }
++  return data.value(names);
++}
++
++// Counters record only increments. A gauge goes evenly to its next reading,
++// except across outages. Use the median spacing to ignore occasional gaps.
++function plotValues(data, names, unit, n) {
++  const values = data.series(names, n);
++  if (!LEVELS.has(names[0])) {
++    return unit == "ms" ? values : values.map(v => v ?? 0);
++  }
++  const samples = data.byMetric.get(names[0]) ?? [];
++  const times = [...new Set(samples.map(s => s.t))].sort((a, b) => a - b);
++  const gaps = times
++    .slice(1)
++    .map((t, i) => t - times[i])
++    .sort((a, b) => a - b);
++  // With only two readings the gap itself may be an outage. Allow
++  // the usual hourly sampling in that case.
++  const usual =
++    gaps.length < 2 ? 3600 : gaps[Math.floor((gaps.length - 1) / 2)];
++  for (let i = 1; i < times.length; i++) {
++    if (times[i] - times[i - 1] > 2 * usual) {
++      continue;
++    }
++    const start = data.bucketOf(times[i - 1], n);
++    const end = data.bucketOf(times[i], n);
++    const step = (values[end] - values[start]) / (end - start);
++    for (let k = start + 1; k < end; k++) {
++      values[k] = values[start] + step * (k - start);
++    }
++  }
++  return values;
++}
 +
 +function buildCard(spec, data) {
-+  // Null for a count that could not be read: that is not "none".
-+  const value = spec.metrics.some(name => data.extra[name] === null)
-+    ? null
-+    : data.value(spec.metrics);
++  const value = figure(data, spec.metrics, spec.unit);
 +  let change = null;
 +  const percent = data.change(spec.metrics);
 +  if (percent !== null) {
@@ -33961,14 +34497,7 @@ index 00000000..a9cac526
 +      };
 +    }
 +  }
-+  let spark = data.series(spec.metrics, SPARK_POINTS);
-+  if (data.kind(spec.metrics) == "gauge") {
-+    // A level holds between two samples, and before the first.
-+    let last = spark.find(v => v !== null) ?? 0;
-+    spark = spark.map(v => (last = v ?? last));
-+  } else {
-+    spark = spark.map(v => v ?? 0);
-+  }
++  const spark = plotValues(data, spec.metrics, spec.unit, SPARK_POINTS);
 +  return {
 +    kind: "card",
 +    id: spec.id,
@@ -33985,22 +34514,12 @@ index 00000000..a9cac526
 +  const stacked =
 +    spec.style == "bars" || (spec.style == "area" && spec.series.length > 1);
 +  const series = spec.series.map(({ label, metrics }) => {
-+    const values = data.series(metrics, n);
-+    // A stack needs a number everywhere: an area keeps its last level over
-+    // an empty bucket, a bar is missing there.
-+    let last = 0;
-+    const filled = values.map(v => {
-+      if (v !== null) {
-+        last = v;
-+        return v;
-+      }
-+      return spec.style == "area" ? last : 0;
-+    });
-+    return { label, values, filled };
++    const values = plotValues(data, metrics, spec.unit, n);
++    return { label, values };
 +  });
 +  const totals = new Array(n).fill(0);
 +  for (const s of series) {
-+    s.tops = s.filled.map((v, i) => (totals[i] += v));
++    s.tops = s.values.map((v, i) => (totals[i] += v ?? 0));
 +  }
 +  const peak = stacked
 +    ? Math.max(0, ...totals)
@@ -34018,13 +34537,20 @@ index 00000000..a9cac526
 +      Math.floor(data.from + width * (i + 0.5))
 +    ),
 +    series,
-+    empty: !series.some(s => s.values.some(v => v !== null)),
++    empty:
++      spec.unit == "ms"
++        ? series.every(s => s.values.every(v => v === null))
++        : !spec.series.some(s => s.metrics.some(m => data.byMetric.has(m))),
 +  };
 +}
 +
 +function buildBars(spec, data) {
 +  const items = spec.items
-+    .map(({ label, metrics }) => ({ label, value: data.value(metrics) }))
++    .map(({ label, metrics }) => ({
++      label,
++      value: figure(data, metrics, spec.unit),
++    }))
++    .filter(item => item.value !== null)
 +    .sort((a, b) => b.value - a.value);
 +  const max = Math.max(0, ...items.map(item => item.value));
 +  const total = items.reduce((sum, item) => sum + item.value, 0);
@@ -34032,7 +34558,13 @@ index 00000000..a9cac526
 +    item.fraction = max > 0 ? item.value / max : 0;
 +    item.share = total > 0 ? (item.value / total) * 100 : 0;
 +  }
-+  return { kind: "bars", id: spec.id, unit: spec.unit, items, empty: !total };
++  return {
++    kind: "bars",
++    id: spec.id,
++    unit: spec.unit,
++    items,
++    empty: !items.length || (!total && !LEVELS.has(spec.items[0].metrics[0])),
++  };
 +}
 +
 +function buildRatio(spec, data) {
@@ -34055,9 +34587,10 @@ index 00000000..a9cac526
 +
 +  /**
 +   * @param {string} page
++   * @param {boolean} [live] - Live gauges instead of history.
 +   * @returns {string[]} The names of the metrics the page reads.
 +   */
-+  metricsOf(page) {
++  metricsOf(page, live = false) {
 +    const names = new Set();
 +    for (const columns of LAYOUTS[page] ?? []) {
 +      for (const { panels } of columns) {
@@ -34068,7 +34601,7 @@ index 00000000..a9cac526
 +              ...panel.bad,
 +            ];
 +          for (const name of lists) {
-+            if (!NOT_SAMPLED.has(name)) {
++            if (live ? LEVELS.has(name) : !LIVE_ONLY.has(name)) {
 +              names.add(name);
 +            }
 +          }
@@ -35123,10 +35656,10 @@ index 00000000..a69eb375
 +});
 diff --git a/mail/components/jmapserver/test/browser/browser_jmapServerTab.js b/mail/components/jmapserver/test/browser/browser_jmapServerTab.js
 new file mode 100644
-index 00000000..2258d562
+index 00000000..007f423a
 --- /dev/null
 +++ b/mail/components/jmapserver/test/browser/browser_jmapServerTab.js
-@@ -0,0 +1,1391 @@
+@@ -0,0 +1,1508 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -36207,11 +36740,39 @@ index 00000000..2258d562
 +      .find(p => p.id == id);
 +    return JmapServerCharts.panel(panel, page);
 +  };
-+  const xs = polygon =>
-+    polygon
-+      .getAttribute("points")
-+      .split(" ")
-+      .map(point => Number(point.split(",")[0]));
++  const xs = path =>
++    path
++      .getAttribute("d")
++      .match(/[\d.]+/g)
++      .filter((v, i) => i % 2 == 0)
++      .map(Number);
++
++  // For each cubic, both control points stay between the end values.
++  const readings = [2, 5, 9, 9, 1, 3];
++  const curve = JmapServerCharts._curve(
++    readings,
++    i => i,
++    v => v
++  );
++  const segments = curve.split("C").slice(1);
++  Assert.equal(segments.length, readings.length - 1);
++  segments.forEach((segment, i) => {
++    const [x1, y1, x2, y2, x, y] = segment.split(" ").map(Number);
++    const start = readings[i];
++    Assert.equal(x, i + 1);
++    Assert.equal(y, readings[i + 1]);
++    Assert.ok(i < x1 && x1 < x2 && x2 < x);
++    Assert.ok(
++      start <= y
++        ? start <= y1 && y1 <= y2 && y2 <= y
++        : start >= y1 && y1 >= y2 && y2 >= y
++    );
++  });
++  const spark = JmapServerCharts._spark(readings);
++  for (const path of spark.querySelectorAll("path")) {
++    Assert.ok(path.getAttribute("d").includes("C"));
++  }
++  Assert.equal(spark.querySelectorAll("path").length, 2);
 +
 +  // One area: drawn where something was measured, and nowhere else.
 +  const hour = { from: 0, to: 3600, buckets: 60, range: "hour" };
@@ -36244,15 +36805,104 @@ index 00000000..2258d562
 +    "and the table has the same three"
 +  );
 +
++  const missing = chart.querySelector(".graph");
++  const key = (graph, name) =>
++    graph.dispatchEvent(
++      new win.KeyboardEvent("keydown", { key: name, bubbles: true })
++    );
++  key(missing, "Home");
++  Assert.equal(
++    missing.querySelector(".chart-reading bdi").textContent,
++    win.t("jmap-server-value-unavailable")
++  );
++  Assert.ok(missing.querySelector(".chart-cursor .chart-dot").hidden);
++
 +  // Stacked areas still stand on each other over the whole period.
 +  chart = render("overview", "messages", {
 +    ...hour,
 +    samples: [
-+      sample("queue.message-queued", "counter", 70, 5),
++      sample("queue.message-queued", "counter", 130, 5),
 +      sample("queue.authenticated-message-queued", "counter", 130, 2),
 +    ],
 +  });
 +  Assert.equal(chart.querySelectorAll(".series-area").length, 2);
++
++  // The previous test left a list open, with the dashboard hidden.
++  await goToPage(win, "overview");
++  win.document.getElementById("dashboard").append(chart);
++  const graph = chart.querySelector(".graph");
++  const tip = graph.querySelector(".chart-tip");
++  const values = () => [...tip.querySelectorAll("bdi")].map(n => n.textContent);
++  const cursor = graph.querySelector(".chart-cursor");
++  const move = fraction => {
++    const rect = graph.getBoundingClientRect();
++    graph.dispatchEvent(
++      new win.PointerEvent("pointermove", {
++        clientX: rect.left + rect.width * fraction,
++      })
++    );
++  };
++  Assert.ok(tip.hidden);
++  chart.hidden = true;
++  move(0);
++  Assert.ok(tip.hidden, "ignore movement while the graph has no width");
++  chart.hidden = false;
++  Assert.greater(graph.getBoundingClientRect().width, 0);
++  move(2.5 / 60);
++  Assert.deepEqual(values(), ["5", "2"], "the upper series is not the sum");
++  Assert.equal(cursor.querySelectorAll(".chart-dot:not([hidden])").length, 2);
++  Assert.equal(
++    tip.querySelector("strong").textContent,
++    chart.querySelectorAll("tbody th")[2].textContent
++  );
++  Assert.deepEqual(
++    [...chart.querySelectorAll("tbody tr")[2].cells]
++      .slice(1)
++      .map(c => c.textContent),
++    values()
++  );
++  key(win.document.body, "Escape");
++  Assert.ok(
++    tip.hidden && cursor.hidden,
++    "dismiss a hover without focusing the chart"
++  );
++  key(graph, "ArrowRight");
++  Assert.deepEqual(values(), ["0", "0"], "an empty minute");
++  key(graph, "Escape");
++  Assert.ok(tip.hidden && cursor.hidden);
++  graph.dir = "rtl";
++  move(1);
++  Assert.equal(graph.getAttribute("aria-valuenow"), "0");
++  key(graph, "ArrowLeft");
++  Assert.equal(graph.getAttribute("aria-valuenow"), "1");
++  move(0);
++  Assert.equal(graph.getAttribute("aria-valuenow"), "59");
++  Assert.greaterOrEqual(
++    tip.getBoundingClientRect().left,
++    graph.getBoundingClientRect().left - 1
++  );
++  Assert.lessOrEqual(
++    tip.getBoundingClientRect().right,
++    graph.getBoundingClientRect().right + 1
++  );
++  graph.dispatchEvent(
++    new win.PointerEvent("pointerout", {
++      relatedTarget: graph.querySelector(".series-area"),
++    })
++  );
++  Assert.ok(!tip.hidden, "still over the chart");
++  graph.dispatchEvent(new win.PointerEvent("pointerout"));
++  Assert.ok(tip.hidden);
++  chart.remove();
++
++  const bars = render("delivery", "dsn-reports", {
++    ...hour,
++    samples: [sample("queue.dsn-queued", "counter", 0, 4)],
++  });
++  Assert.equal(bars.querySelectorAll("rect.series-fill").length, 1);
++  Assert.ok(!bars.querySelector(".series-line"));
++  key(bars.querySelector(".graph"), "Home");
++  Assert.equal(bars.querySelector(".chart-reading bdi").textContent, "4");
 +
 +  // Durations under a millisecond are not "0 ms".
 +  Assert.ok(
@@ -36306,14 +36956,14 @@ index 00000000..2258d562
 +    const labels = [...chart.querySelectorAll(".numbers-table tbody th")].map(
 +      th => th.textContent
 +    );
-+    Assert.equal(labels.length, 3);
-+    Assert.equal(new Set(labels).size, 3, `three different times: ${labels}`);
++    Assert.equal(labels.length, 5, "including the two intervening levels");
++    Assert.equal(new Set(labels).size, 5, `five different times: ${labels}`);
 +    Assert.ok(
-+      /\+0?2/.test(labels[0]) && /\+0?1/.test(labels[1]),
++      /\+0?2/.test(labels[0]) && /\+0?1/.test(labels[2]),
 +      `told apart by the offset: ${labels}`
 +    );
 +    Assert.equal(
-+      labels[2],
++      labels[4],
 +      JmapServerFormat.date((second + 3600000) * 1),
 +      "a time that comes once is written as ever"
 +    );
@@ -36520,10 +37170,10 @@ index 00000000..2258d562
 +});
 diff --git a/mail/components/jmapserver/test/browser/head_data.js b/mail/components/jmapserver/test/browser/head_data.js
 new file mode 100644
-index 00000000..a53745d9
+index 00000000..dfc0c5b7
 --- /dev/null
 +++ b/mail/components/jmapserver/test/browser/head_data.js
-@@ -0,0 +1,610 @@
+@@ -0,0 +1,617 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -36885,16 +37535,15 @@ index 00000000..a53745d9
 +  const counters = {
 +    "queue.message-queued": [18, 96],
 +    "queue.authenticated-message-queued": [6, 41],
-+    "delivery.delivered": [20, 120],
++    "delivery.attempt-start": [20, 120],
++    "queue.back-pressure": [0, 3],
++    "limit.memory-budget": [0, 2],
 +    "queue.dsn-queued": [0, 4],
 +    "queue.report-queued": [0, 3],
 +    "message-ingest.ham": [15, 88],
 +    "message-ingest.spam": [2, 14],
 +    "security.ip-blocked": [1, 9],
 +    "auth.failed": [0, 12],
-+    "smtp.mailbox-does-not-exist": [0, 6],
-+    "smtp.relay-not-allowed": [0, 3],
-+    "smtp.rate-limit-exceeded": [0, 2],
 +    "smtp.connection-start": [30, 160],
 +    "imap.connection-start": [12, 70],
 +    "http.connection-start": [40, 210],
@@ -36904,7 +37553,6 @@ index 00000000..a53745d9
 +    "security.abuse-ban": [0, 2],
 +    "security.scan-ban": [0, 4],
 +    "security.loiter-ban": [0, 1],
-+    "security.unauthorized": [0, 5],
 +    "smtp.spf-from-pass": [14, 80],
 +    "smtp.spf-from-fail": [1, 9],
 +    "smtp.dkim-pass": [12, 75],
@@ -36947,10 +37595,10 @@ index 00000000..a53745d9
 +    const shift = seed++ * 7;
 +    fine(metric, "Counter", i => Math.round(wave(i + shift, 288, low, high)));
 +  }
++  fake.levels = [];
 +  const gauges = {
 +    "queue.count": [2, 31],
 +    "server.memory": [410 * 2 ** 20, 780 * 2 ** 20],
-+    "limit.memory-budget": [300 * 2 ** 20, 640 * 2 ** 20],
 +    "server.buffered-memory-smtp": [8 * 2 ** 20, 70 * 2 ** 20],
 +    "server.buffered-memory-read": [20 * 2 ** 20, 120 * 2 ** 20],
 +    "smtp.active-connections": [3, 26],
@@ -36959,7 +37607,6 @@ index 00000000..a53745d9
 +    "pop3.active-connections": [0, 3],
 +    "sieve.active-connections": [0, 2],
 +    "delivery.active-connections": [0, 9],
-+    "queue.back-pressure": [0, 3],
 +    "search-index.pending-email": [20, 400],
 +    "search-index.pending-calendar": [0, 12],
 +    "search-index.pending-contacts": [0, 8],
@@ -36967,16 +37614,26 @@ index 00000000..a53745d9
 +    "search-index.pending-tracing": [0, 40],
 +    "task-manager.pending": [4, 22],
 +    "task-manager.due": [0, 6],
++    "cache.swap-pending": [0, 4],
 +    "cache.size": [90 * 2 ** 20, 240 * 2 ** 20],
 +    "cache.messages-size": [30 * 2 ** 20, 120 * 2 ** 20],
 +    "cache.messages-large-size": [5 * 2 ** 20, 60 * 2 ** 20],
 +  };
 +  for (const [metric, [low, high]] of Object.entries(gauges)) {
 +    const shift = seed++ * 11;
-+    fine(metric, "Gauge", i => Math.round(wave(i + shift, 288, low, high)));
++    const level = i => Math.round(wave(i + shift, 288, low, high));
++    fake.levels.push({ metric, "@type": "Gauge", count: level(432) });
++    if (metric == "server.memory") {
++      series(metric, "Gauge", HOUR, 24 * 30, i => level(i * 12));
++    } else if (
++      !metric.endsWith(".active-connections") &&
++      metric != "cache.swap-pending"
++    ) {
++      fine(metric, "Gauge", level);
++    }
 +  }
 +  const timings = {
-+    "smtp.request-time": [180, 620],
++    "delivery.attempt-time": [180, 620],
 +    "delivery.total-time": [900, 4200],
 +    "encryption.key-lookup-time": [12, 85],
 +    "message-ingest.time": [20, 140],
@@ -37136,10 +37793,10 @@ index 00000000..a53745d9
 +}
 diff --git a/mail/components/jmapserver/test/unit/head.js b/mail/components/jmapserver/test/unit/head.js
 new file mode 100644
-index 00000000..f168ee80
+index 00000000..8016d9e6
 --- /dev/null
 +++ b/mail/components/jmapserver/test/unit/head.js
-@@ -0,0 +1,556 @@
+@@ -0,0 +1,590 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -37213,6 +37870,8 @@ index 00000000..f168ee80
 +    this.data = {};
 +    /** x:Metric objects. */
 +    this.metrics = [];
++    this.levels = [];
++    this.liveRedirect = "";
 +    this.logStore = false;
 +    /** Created actions and destroyed ids, in the order they came. */
 +    this.writes = [];
@@ -37226,6 +37885,23 @@ index 00000000..f168ee80
 +    this._held = [];
 +    this.holding = false;
 +
++    this.http.registerPathHandler("/api/live/metrics", (request, response) => {
++      const entry = this._note(request);
++      entry.query = request.queryString;
++      if (this.liveRedirect) {
++        response.setStatusLine("1.1", 302, "Found");
++        response.setHeader("Location", this.liveRedirect);
++      } else if (!this.levels || this.users.get(entry.auth) != "admin") {
++        this._json(response, 403, {});
++      } else {
++        this._json(
++          response,
++          200,
++          `event: metrics\ndata: ${JSON.stringify(this.levels)}\n\n`,
++          "text/event-stream"
++        );
++      }
++    });
 +    this.http.registerPathHandler("/jmap/session", (request, response) =>
 +      this._session(request, response)
 +    );
@@ -37591,6 +38267,21 @@ index 00000000..f168ee80
 +      };
 +    }
 +    if (verb == "query") {
++      const sort = {
++        Log: "id",
++        Task: "due",
++        ClusterNode: "nodeId",
++        QueuedMessage: "due",
++      }[type];
++      if (sort && args.sort?.some(s => s.property != sort)) {
++        return error(
++          "unsupportedSort",
++          `Only sorting by '${sort}' is supported`
++        );
++      }
++      if (type == "Log" && args.position) {
++        return error("invalidArguments", "Use an anchor for logs");
++      }
 +      let list = all;
 +      if (args.filter?.status) {
 +        list = list.filter(o => o.status?.["@type"] == args.filter.status);
@@ -37698,10 +38389,10 @@ index 00000000..f168ee80
 +}
 diff --git a/mail/components/jmapserver/test/unit/test_jmapServerAdmin.js b/mail/components/jmapserver/test/unit/test_jmapServerAdmin.js
 new file mode 100644
-index 00000000..ac611d0a
+index 00000000..cbc4bde3
 --- /dev/null
 +++ b/mail/components/jmapserver/test/unit/test_jmapServerAdmin.js
-@@ -0,0 +1,2053 @@
+@@ -0,0 +1,2195 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -38242,8 +38933,34 @@ index 00000000..ac611d0a
 +  // An answer that changes what is known is one too.
 +  fake.users.set(basic, "admin");
 +  fake.licensed = false;
-+  Assert.ok(await JmapServerAdmin.ask(server));
-+  Assert.deepEqual(JmapServerAdmin.state(server), hidden("unlicensed"));
++  // A 401 marks the password as refused. Merely restoring the account
++  // on the server does not give permission to send it again.
++  fake.forget();
++  Assert.ok(!(await JmapServerAdmin.ask(server)), "still no Retry");
++  Assert.equal(fake.requests.length, 0);
++
++  const { JmapPasswordPrompts } = ChromeUtils.importESModule(
++    "resource:///modules/jmap/JmapAuth.sys.mjs"
++  );
++  const realWindow = JmapPasswordPrompts.window;
++  const realPrompt = Services.prompt;
++  let retries = 0;
++  JmapPasswordPrompts.window = () => ({});
++  Services.prompt = {
++    QueryInterface: ChromeUtils.generateQI(["nsIPromptService"]),
++    confirmEx() {
++      retries++;
++      return 0; // Retry
++    },
++  };
++  try {
++    Assert.ok(await JmapServerAdmin.ask(server));
++    Assert.equal(retries, 1);
++    Assert.deepEqual(JmapServerAdmin.state(server), hidden("unlicensed"));
++  } finally {
++    Services.prompt = realPrompt;
++    JmapPasswordPrompts.window = realWindow;
++  }
 +});
 +
 +add_task(async function test_other_account_types_cause_no_request() {
@@ -39475,6 +40192,109 @@ index 00000000..ac611d0a
 +});
 +
 +// ---------------------------------------------------------------------------
++add_task(async function test_live_gauges_with_a_key() {
++  const fake = newFake();
++  const other = newFake();
++  const { server } = makeServerAccount(fake, { role: "user" });
++  fake.users.set(BEARER, "admin");
++  await JmapServerAdmin.setKey(server, KEY);
++  Assert.deepEqual(await check(server), SHOWN_KEY);
++  const session = JmapServerAdmin.open(server);
++  const load = () => session.loadMetrics("network", "day");
++  const value = page => page.rows[0][0].panels[0].value;
++  fake.levels = [
++    { "@type": "Gauge", metric: "smtp.active-connections", count: 0 },
++  ];
++  const page = await load();
++  Assert.strictEqual(value(page), 0, "a measured zero");
++  Assert.ok(!page.empty);
++  const live = fake.requests.find(r => r.path == "/api/live/metrics");
++  Assert.ok(live.auth == BEARER);
++  Assert.ok(!live.query.includes(KEY));
++  fake.liveRedirect = other.origin + "/jmap/session";
++  Assert.strictEqual(value(await load()), null);
++  Assert.equal(other.requests.length, 0);
++
++  const fetch = JmapServerAdmin._fetch;
++  const timeout = JmapServerAdmin._timeoutMs;
++  let stream;
++  let chunks;
++  let started;
++  JmapServerAdmin._fetch = (url, options) => {
++    if (options.method != "GET") {
++      return fetch(url, options);
++    }
++    stream = options.signal;
++    return {
++      status: 200,
++      headers: { get: () => "text/event-stream" },
++      body: {
++        getReader: () => ({
++          read() {
++            started?.();
++            if (chunks.length) {
++              return {
++                value: new TextEncoder().encode(chunks.shift()),
++                done: false,
++              };
++            }
++            return new Promise((resolve, reject) =>
++              stream.addEventListener(
++                "abort",
++                () => reject(new Error("closed")),
++                { once: true }
++              )
++            );
++          },
++        }),
++      },
++    };
++  };
++  try {
++    const frame = `event: metrics\r\ndata: ${JSON.stringify([
++      { "@type": "Gauge", metric: "smtp.active-connections", count: 9 },
++      { "@type": "Counter", metric: "smtp.active-connections", count: 15 },
++      { "@type": "Gauge", metric: "imap.active-connections", count: -1 },
++    ])}\r\n\r\n`;
++    chunks = ["event: ping\n\neve", frame.slice(3, -1), "\n", frame];
++    const result = await load();
++    Assert.equal(value(result), 9);
++    Assert.strictEqual(result.rows[0][1].panels[0].value, null);
++    Assert.equal(chunks.length, 1, "only one snapshot");
++    Assert.ok(stream.aborted, "closed even on success");
++
++    for (chunks of [
++      [":".repeat(65536), frame],
++      [`event: metrics\ndata: ${KEY}\n\n`],
++    ]) {
++      const invalid = await load();
++      Assert.strictEqual(value(invalid), null);
++      Assert.ok(!JSON.stringify(invalid).includes(KEY));
++      Assert.ok(stream.aborted);
++    }
++    chunks = [];
++    JmapServerAdmin._timeoutMs = 1000;
++    Assert.strictEqual(value(await load()), null, "a silent stream times out");
++    Assert.ok(stream.aborted);
++    JmapServerAdmin._timeoutMs = timeout;
++
++    const reading = new Promise(resolve => {
++      started = resolve;
++    });
++    const pending = load();
++    await reading;
++    const ended = Assert.rejects(pending, e => e.code == "aborted");
++    await session.loadPage("domains");
++    await ended;
++    Assert.ok(stream.aborted, "leaving the page closes the stream");
++  } finally {
++    JmapServerAdmin._fetch = fetch;
++    JmapServerAdmin._timeoutMs = timeout;
++    session.close();
++    await JmapServerAdmin.removeKey(server);
++  }
++});
++
 +// A primary password. Kept to the end: the profile has one from here on.
 +
 +add_task(async function test_a_locked_password_store() {
@@ -39709,7 +40529,20 @@ index 00000000..ac611d0a
 +  Assert.equal(prompter.asked, 1, "asked once for the page");
 +  Assert.equal(fake.adminRequests.length, 0, "nothing was sent");
 +
-+  // Answered: one question, and the page is read.
++  // After Cancel the store stays closed until the user asks again.
++  const { signInAskedFor } = ChromeUtils.importESModule(
++    "resource:///modules/jmap/JmapAuth.sys.mjs"
++  );
++  await rejectsWith(
++    tab.loadPage("accounts"),
++    "signin-locked",
++    "no second prompt"
++  );
++  Assert.equal(prompter.asked, 1);
++  Assert.equal(fake.adminRequests.length, 0);
++
++  // Asked for and answered: one question, and the page is read.
++  signInAskedFor(signin.server);
 +  prompter.asked = 0;
 +  prompter.answer = PASSWORD;
 +  Assert.equal((await tab.loadPage("accounts")).rows.length, 1);
@@ -39757,10 +40590,10 @@ index 00000000..ac611d0a
 +});
 diff --git a/mail/components/jmapserver/test/unit/test_jmapServerMetrics.js b/mail/components/jmapserver/test/unit/test_jmapServerMetrics.js
 new file mode 100644
-index 00000000..a4c26d00
+index 00000000..d2003c40
 --- /dev/null
 +++ b/mail/components/jmapserver/test/unit/test_jmapServerMetrics.js
-@@ -0,0 +1,1353 @@
+@@ -0,0 +1,1471 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -39843,13 +40676,13 @@ index 00000000..a4c26d00
 +  Assert.deepEqual(
 +    parseSample({
 +      "@type": "Histogram",
-+      metric: "smtp.request-time",
++      metric: "delivery.attempt-time",
 +      timestamp: "2026-12-23T10:00:00.900Z",
 +      count: 4,
 +      sum: 100,
 +    }),
 +    {
-+      metric: "smtp.request-time",
++      metric: "delivery.attempt-time",
 +      kind: "histogram",
 +      t: Date.parse("2026-12-23T10:00:00Z") / 1000,
 +      count: 4,
@@ -39926,7 +40759,7 @@ index 00000000..a4c26d00
 +    from: 0,
 +    to: 3600,
 +    buckets: 60,
-+    extra: { "dir.accounts": 12, "dir.bad": "x" },
++    extra: { "user.count": 12, "dir.bad": "x" },
 +    samples: [
 +      counter("c", -1, 100),
 +      counter("c", 0, 1),
@@ -39996,7 +40829,7 @@ index 00000000..a4c26d00
 +  Assert.equal(data.value(["h"]), 460 / 7);
 +
 +  // Values that are counted elsewhere.
-+  Assert.equal(data.value(["dir.accounts"]), 12);
++  Assert.equal(data.value(["user.count"]), 12);
 +  Assert.equal(data.value(["dir.bad"]), 0);
 +  Assert.equal(data.value(["dir.none"]), 0);
 +
@@ -40284,7 +41117,8 @@ index 00000000..a4c26d00
 +  samples.push(
 +    counter("security.ip-blocked", 500, 4),
 +    counter("auth.failed", 500, 25),
-+    counter("smtp.rate-limit-exceeded", 500, 1)
++    counter("queue.dsn-queued", 60, 3),
++    counter("queue.report-queued", 60, 6)
 +  );
 +  const page = JmapServerMetrics.buildPage("overview", {
 +    from,
@@ -40292,7 +41126,12 @@ index 00000000..a4c26d00
 +    buckets: 48,
 +    range: "day",
 +    samples,
-+    extra: { "dir.accounts": 12, "dir.domains": 2 },
++    extra: {
++      "user.count": 12,
++      "domain.count": 2,
++      "queue.count": 7,
++      "server.memory": 42,
++    },
 +  });
 +  Assert.equal(page.page, "overview");
 +  Assert.equal(page.range, "day");
@@ -40303,7 +41142,7 @@ index 00000000..a4c26d00
 +    [
 +      [
 +        [1, ["card:received"]],
-+        [1, ["card:sent"]],
++        [1, ["card:sent-all"]],
 +        [1, ["card:pending"]],
 +        [1, ["card:memory"]],
 +      ],
@@ -40333,15 +41172,15 @@ index 00000000..a4c26d00
 +    "more in the second half, which is good for mail received"
 +  );
 +  Assert.equal(received.spark.length, 20);
-+  Assert.equal(panel("sent").value, 48);
-+  Assert.deepEqual(panel("sent").change, {
-+    percent: 0,
-+    direction: "flat",
-+    good: true,
++  Assert.equal(panel("sent-all").value, 57);
++  Assert.deepEqual(panel("sent-all").change, {
++    percent: 27.3,
++    direction: "down",
++    good: false,
 +  });
-+  Assert.equal(panel("pending").value, 3, "what waits now");
++  Assert.equal(panel("pending").value, 7, "what waits now");
 +  Assert.equal(panel("pending").change, null);
-+  Assert.equal(panel("memory").value, 123 * 1048576);
++  Assert.equal(panel("memory").value, 42);
 +  Assert.equal(panel("memory").unit, "bytes");
 +  Assert.equal(panel("users").value, 12);
 +  Assert.equal(panel("domains").value, 2);
@@ -40358,15 +41197,12 @@ index 00000000..a4c26d00
 +      ["failed-logins", 25],
 +      ["spam", 10],
 +      ["blocked-ips", 4],
-+      ["rate-limited", 1],
-+      ["unknown-recipient", 0],
-+      ["relay-denied", 0],
 +    ],
 +    "the most first"
 +  );
 +  Assert.equal(rejections.items[0].fraction, 1);
 +  Assert.equal(rejections.items[1].fraction, 0.4);
-+  Assert.equal(rejections.items[0].share, 62.5);
++  Assert.equal(rejections.items[0].share, (25 / 39) * 100);
 +  Assert.ok(!rejections.empty);
 +
 +  const messages = panel("messages");
@@ -40381,17 +41217,17 @@ index 00000000..a4c26d00
 +  Assert.equal(messages.series[0].values[0], 10);
 +  Assert.equal(
 +    messages.series[0].values[1],
-+    null,
-+    "no sample in the second half of the hour"
++    0,
++    "no new messages in the second half of the hour"
 +  );
 +  Assert.equal(
-+    messages.series[0].filled[1],
-+    10,
-+    "an area keeps its level over a gap"
++    messages.series[1].tops[1],
++    0,
++    "no mail is carried into an empty bucket"
 +  );
 +  Assert.equal(
 +    messages.series[1].tops[0],
-+    12,
++    21,
 +    "the second area sits on the first"
 +  );
 +  Assert.equal(messages.series[1].tops[46], 35);
@@ -40403,18 +41239,84 @@ index 00000000..a4c26d00
 +  Assert.equal(memory.unit, "bytes");
 +  Assert.equal(memory.series[0].values[0], 100 * 1048576);
 +
++  Assert.equal(
++    memory.series[0].values[1],
++    100.5 * 1048576,
++    "a line between hourly levels, no steps"
++  );
++  Assert.equal(
++    messages.series[1].values[0],
++    11,
++    "submissions, DSNs and reports"
++  );
++  const gap = JmapServerMetrics.buildPage("overview", {
++    from,
++    to,
++    buckets: 48,
++    samples: samples.filter(s => s.t < 7200 || s.t > 36000),
++  });
++  const levels = panelsOf(gap).find(p => p.id == "memory-usage").series[0]
++    .values;
++  Assert.strictEqual(levels[5], null, "a long outage stays visible");
++  Assert.strictEqual(
++    levels.at(-1),
++    null,
++    "no extrapolation beyond the readings"
++  );
++  Assert.strictEqual(
++    panelsOf(gap).find(p => p.id == "pending").value,
++    null,
++    "yesterday's queue is no substitute for a live reading"
++  );
++
 +  // A count that could not be read is not "none".
 +  const uncounted = JmapServerMetrics.buildPage("overview", {
 +    from,
 +    to,
 +    buckets: 48,
 +    samples,
-+    extra: { "dir.accounts": null, "dir.domains": 0 },
++    extra: { "user.count": null, "domain.count": 0 },
 +  });
 +  const cardOf = id => panelsOf(uncounted).find(p => p.id == id);
 +  Assert.strictEqual(cardOf("users").value, null, "not known is not zero");
 +  Assert.strictEqual(cardOf("domains").value, 0, "a counted zero is a zero");
 +  Assert.equal(cardOf("received").value, received.value);
++});
++
++add_task(function test_two_memory_readings() {
++  for (const hours of [1, 20]) {
++    const page = JmapServerMetrics.buildPage("overview", {
++      from: 0,
++      to: 86400,
++      buckets: 48,
++      samples: [
++        gauge("server.memory", 0, 100),
++        gauge("server.memory", hours * 3600, 200),
++      ],
++    });
++    const values = panelsOf(page).find(p => p.id == "memory-usage").series[0]
++      .values;
++    Assert.strictEqual(
++      values[1],
++      hours == 1 ? 150 : null,
++      "only bridge hourly readings"
++    );
++  }
++});
++
++add_task(function test_empty_duration() {
++  const page = JmapServerMetrics.buildPage("performance", {
++    from: 0,
++    to: 3600,
++    buckets: 60,
++    samples: [histogram("dns.lookup-time", 120, 0, 0)],
++  });
++  const panels = panelsOf(page);
++  Assert.strictEqual(panels.find(p => p.id == "dns-time").value, null);
++  Assert.ok(
++    panels.find(p => p.id == "dns-time-chart").empty,
++    "no lookups to time"
++  );
 +});
 +
 +add_task(function test_empty_period() {
@@ -40426,7 +41328,11 @@ index 00000000..a4c26d00
 +  });
 +  for (const panel of panelsOf(page)) {
 +    if (panel.kind == "card") {
-+      Assert.equal(panel.value, 0, panel.id);
++      Assert.strictEqual(
++        panel.value,
++        ["received", "sent-all"].includes(panel.id) ? 0 : null,
++        panel.id
++      );
 +      Assert.equal(panel.change, null, panel.id);
 +      Assert.equal(panel.spark, null, panel.id);
 +    } else if (panel.kind == "ratio") {
@@ -40464,10 +41370,13 @@ index 00000000..a4c26d00
 +      `${name}: names of metrics`
 +    );
 +    Assert.ok(
-+      !metrics.some(m => m.startsWith("dir.")),
-+      "what is counted from lists is not asked for as a metric"
++      !metrics.some(m => m in COUNTED),
++      "directory totals have no history"
 +    );
-+    metrics.forEach(m => names.add(m));
++    const live = JmapServerMetrics.metricsOf(name, true);
++    for (const m of [...metrics, ...live]) {
++      names.add(m);
++    }
 +    // Every metric with a sample, so every panel has something.
 +    const samples = metrics.flatMap((m, i) => [
 +      counter(m, 100 + i, 5),
@@ -40478,6 +41387,7 @@ index 00000000..a4c26d00
 +      to: 3600,
 +      buckets: 60,
 +      range: "hour",
++      extra: Object.fromEntries(live.map(m => [m, 12])),
 +      samples,
 +    });
 +    const panels = panelsOf(page);
@@ -40502,7 +41412,6 @@ index 00000000..a4c26d00
 +        Assert.ok(["count", "bytes", "ms"].includes(panel.unit));
 +        for (const s of panel.series) {
 +          Assert.equal(s.values.length, 60);
-+          Assert.equal(s.filled.length, 60);
 +          Assert.equal(s.tops.length, 60);
 +        }
 +      }
@@ -40544,15 +41453,11 @@ index 00000000..a4c26d00
 +    [],
 +    "every card, chart and line has a text in jmapServer.ftl"
 +  );
-+  Assert.greater(names.size, 80, "the metrics mdmail reads");
++  Assert.greater(names.size, 80, "the dashboard metrics");
 +});
 +
-+// What mdmail shows on each page, written down from the `layout` of its
-+// dashboard.rs and not from our code: every panel in its order with its
-+// unit and the names of the metrics it is made of. A card also has its
-+// colour; a chart its style (mdmail's 0, 1 and 2 are "area", "bars" and
-+// "lines") and one list of names for each line; a share has what counts
-+// for it and what counts against it.
++// Check each panel independently, including its unit, grouping, and
++// whether it uses the current level or a history of readings.
 +const card = (unit, tone, ...metrics) => ({
 +  kind: "card",
 +  unit,
@@ -40577,26 +41482,29 @@ index 00000000..a4c26d00
 +const REFERENCE = {
 +  overview: [
 +    card("count", 0, "queue.message-queued"),
-+    card("count", 1, "queue.authenticated-message-queued"),
++    card(
++      "count",
++      1,
++      "queue.authenticated-message-queued",
++      "queue.dsn-queued",
++      "queue.report-queued"
++    ),
 +    card("count", 0, "queue.count"),
 +    card("bytes", 2, "server.memory"),
 +    chart(
 +      "area",
 +      "count",
 +      ["queue.message-queued"],
-+      ["queue.authenticated-message-queued"]
++      [
++        "queue.authenticated-message-queued",
++        "queue.dsn-queued",
++        "queue.report-queued",
++      ]
 +    ),
 +    share(["message-ingest.ham"], ["message-ingest.spam"]),
-+    bars(
-+      ["security.ip-blocked"],
-+      ["auth.failed"],
-+      ["message-ingest.spam"],
-+      ["smtp.mailbox-does-not-exist"],
-+      ["smtp.relay-not-allowed"],
-+      ["smtp.rate-limit-exceeded"]
-+    ),
-+    card("count", 1, "dir.accounts"),
-+    card("count", 1, "dir.domains"),
++    bars(["security.ip-blocked"], ["auth.failed"], ["message-ingest.spam"]),
++    card("count", 1, "user.count"),
++    card("count", 1, "domain.count"),
 +    chart("area", "bytes", ["server.memory"]),
 +  ],
 +  network: [
@@ -40604,6 +41512,7 @@ index 00000000..a4c26d00
 +    card("count", 1, "imap.active-connections"),
 +    card("count", 0, "http.active-connections"),
 +    card("count", 2, "pop3.active-connections"),
++    card("count", 0, "sieve.active-connections"),
 +    chart(
 +      "area",
 +      "count",
@@ -40616,17 +41525,14 @@ index 00000000..a4c26d00
 +    chart(
 +      "lines",
 +      "count",
-+      ["smtp.active-connections"],
-+      ["imap.active-connections"],
-+      ["http.active-connections"],
-+      ["pop3.active-connections"],
-+      ["sieve.active-connections"]
++      ["smtp.connection-start"],
++      ["delivery.attempt-start"]
 +    ),
 +  ],
 +  delivery: [
 +    card("count", 0, "queue.count"),
 +    card("count", 1, "delivery.active-connections"),
-+    card("ms", 0, "smtp.request-time"),
++    card("ms", 0, "delivery.attempt-time"),
 +    card("ms", 2, "delivery.total-time"),
 +    chart(
 +      "area",
@@ -40637,12 +41543,14 @@ index 00000000..a4c26d00
 +    bars(
 +      ["queue.message-queued"],
 +      ["queue.authenticated-message-queued"],
-+      ["delivery.delivered"],
 +      ["queue.dsn-queued"],
 +      ["queue.report-queued"]
 +    ),
 +    chart("bars", "count", ["queue.dsn-queued"], ["queue.report-queued"]),
 +    chart("area", "count", ["queue.back-pressure"]),
++    chart("area", "count", ["message-ingest.ham"], ["message-ingest.spam"]),
++    chart("lines", "count", ["queue.count"]),
++    chart("lines", "ms", ["delivery.total-time"], ["delivery.attempt-time"]),
 +  ],
 +  security: [
 +    card("count", 0, "security.ip-blocked"),
@@ -40670,24 +41578,17 @@ index 00000000..a4c26d00
 +      ["security.abuse-ban"],
 +      ["security.scan-ban"],
 +      ["security.loiter-ban"],
-+      ["security.unauthorized"],
 +      ["auth.failed"]
 +    ),
 +  ],
 +  authentication: [
 +    share(["smtp.spf-from-pass"], ["smtp.spf-from-fail"]),
-+    share(
-+      ["smtp.dkim-pass", "smtp.dkim2-pass"],
-+      ["smtp.dkim-fail", "smtp.dkim2-fail"]
-+    ),
++    share(["smtp.dkim-pass"], ["smtp.dkim-fail"]),
++    share(["smtp.dkim2-pass"], ["smtp.dkim2-fail"]),
 +    share(["smtp.dmarc-pass"], ["smtp.dmarc-fail"]),
 +    chart("area", "count", ["smtp.spf-from-fail"], ["smtp.spf-from-pass"]),
-+    chart(
-+      "area",
-+      "count",
-+      ["smtp.dkim-fail", "smtp.dkim2-fail"],
-+      ["smtp.dkim-pass", "smtp.dkim2-pass"]
-+    ),
++    chart("area", "count", ["smtp.dkim-fail"], ["smtp.dkim-pass"]),
++    chart("area", "count", ["smtp.dkim2-fail"], ["smtp.dkim2-pass"]),
 +    chart("area", "count", ["smtp.dmarc-fail"], ["smtp.dmarc-pass"]),
 +    bars(
 +      ["smtp.spf-from-fail"],
@@ -40725,7 +41626,9 @@ index 00000000..a4c26d00
 +    card("ms", 0, "message-ingest.time"),
 +    card("ms", 1, "dns.lookup-time"),
 +    card("bytes", 0, "server.memory"),
-+    card("bytes", 2, "limit.memory-budget"),
++    card("count", 2, "limit.memory-budget"),
++    card("bytes", 0, "server.buffered-memory-smtp"),
++    card("bytes", 0, "server.buffered-memory-read"),
 +    chart(
 +      "lines",
 +      "bytes",
@@ -40753,6 +41656,8 @@ index 00000000..a4c26d00
 +    bars(...pending),
 +  ],
 +  taskmanager: [
++    card("count", 0, "task-manager.pending"),
++    card("count", 0, "task-manager.due"),
 +    card("count", 0, "task-manager.task-failed"),
 +    card("count", 1, "task-manager.task-retry"),
 +    card("count", 0, "task-manager.task-stalled"),
@@ -40772,7 +41677,10 @@ index 00000000..a4c26d00
 +    card("count", 0, "cache.hit"),
 +    card("count", 1, "cache.miss"),
 +    card("bytes", 2, "cache.size"),
-+    chart("area", "count", ["cache.hit"], ["cache.miss"]),
++    card("bytes", 0, "cache.messages-size"),
++    card("bytes", 0, "cache.messages-large-size"),
++    card("count", 0, "cache.swap-pending"),
++    chart("area", "count", ["cache.hit"], ["cache.miss"], ["cache.stale"]),
 +    bars(
 +      ["cache.stale"],
 +      ["cache.entry-too-large"],
@@ -40785,7 +41693,8 @@ index 00000000..a4c26d00
 +      "lines",
 +      "bytes",
 +      ["cache.messages-size"],
-+      ["cache.messages-large-size"]
++      ["cache.messages-large-size"],
++      ["cache.size"]
 +    ),
 +  ],
 +};
@@ -40801,9 +41710,7 @@ index 00000000..a4c26d00
 +  "server.memory",
 +  "server.buffered-memory-smtp",
 +  "server.buffered-memory-read",
-+  "limit.memory-budget",
 +  "queue.count",
-+  "queue.back-pressure",
 +  "search-index.pending-email",
 +  "search-index.pending-calendar",
 +  "search-index.pending-contacts",
@@ -40811,12 +41718,13 @@ index 00000000..a4c26d00
 +  "search-index.pending-tracing",
 +  "task-manager.pending",
 +  "task-manager.due",
++  "cache.swap-pending",
 +  "cache.size",
 +  "cache.messages-size",
 +  "cache.messages-large-size",
 +];
 +const DURATIONS = [
-+  "smtp.request-time",
++  "delivery.attempt-time",
 +  "delivery.total-time",
 +  "encryption.key-lookup-time",
 +  "message-ingest.time",
@@ -40827,9 +41735,9 @@ index 00000000..a4c26d00
 +  "store.blob-write-time",
 +  "search-index.index-time",
 +];
-+const COUNTED = { "dir.accounts": 12, "dir.domains": 2 };
++const COUNTED = { "user.count": 12, "domain.count": 2 };
 +
-+add_task(function test_every_page_against_what_mdmail_shows() {
++add_task(function test_every_dashboard() {
 +  Assert.deepEqual(
 +    Object.keys(REFERENCE),
 +    JmapServerMetrics.pages,
@@ -40849,9 +41757,23 @@ index 00000000..a4c26d00
 +    ].filter(m => !(m in COUNTED));
 +    Assert.deepEqual(
 +      JmapServerMetrics.metricsOf(name).toSorted(),
-+      metrics.toSorted(),
++      metrics
++        .filter(
++          m => !m.endsWith(".active-connections") && m != "cache.swap-pending"
++        )
++        .toSorted(),
 +      `${name}: the metrics that are read are those that are shown`
 +    );
++
++    const live = metrics.filter(m => LEVELS.includes(m));
++    if (name == "overview") {
++      live.push(...Object.keys(COUNTED));
++    }
++    Assert.deepEqual(
++      JmapServerMetrics.metricsOf(name, true).toSorted(),
++      live.toSorted()
++    );
++    const extra = { ...COUNTED };
 +
 +    // Samples of each metric in its own kind, with numbers of its own: two
 +    // in the second minute, one in the fifty-first. `figure` is what a card
@@ -40867,8 +41789,9 @@ index 00000000..a4c26d00
 +          gauge(metric, 110, one),
 +          gauge(metric, 100, two)
 +        );
++        extra[metric] = latest + 123;
 +        expected.set(metric, {
-+          figure: latest,
++          figure: extra[metric],
 +          early: (one + two) / 2,
 +          late: latest,
 +        });
@@ -40910,7 +41833,7 @@ index 00000000..a4c26d00
 +        buckets: 60,
 +        range: "hour",
 +        samples,
-+        extra: COUNTED,
++        extra,
 +      })
 +    );
 +    Assert.deepEqual(
@@ -40953,8 +41876,10 @@ index 00000000..a4c26d00
 +          );
 +          Assert.equal(
 +            values.filter(v => v !== null).length,
-+            2,
-+            `${what}, line ${k + 1}: nothing where nothing was recorded`
++            group.some(m => DURATIONS.includes(m) || LEVELS.includes(m))
++              ? 2
++              : 60,
++            `${what}, line ${k + 1}: empty counter buckets are zero`
 +          );
 +        });
 +      }
@@ -40964,7 +41889,7 @@ index 00000000..a4c26d00
 +
 +add_task(async function test_a_page_of_metrics_from_a_server() {
 +  const fake = new FakeStalwart();
-+  const { server } = makeServerAccount(fake);
++  const { server, basic } = makeServerAccount(fake);
 +  await JmapServerAdmin.check(
 +    server,
 +    await JmapAccountRegistry.getClient(server)
@@ -40992,7 +41917,7 @@ index 00000000..a4c26d00
 +      count: 30,
 +      value: i => 1000 + i,
 +    }),
-+    ...metricSamples("smtp.request-time", "Histogram", {
++    ...metricSamples("delivery.attempt-time", "Histogram", {
 +      end: now,
 +      step: 60000,
 +      count: 10,
@@ -41004,6 +41929,10 @@ index 00000000..a4c26d00
 +      count: 10,
 +      value: () => 1,
 +    }),
++  ];
++  fake.levels = [
++    { metric: "server.memory", "@type": "Gauge", count: 2048 },
++    { metric: "queue.count", "@type": "Gauge", count: 7 },
 +  ];
 +  fake.data.Account = [{ id: "a" }, { id: "b" }, { id: "c" }];
 +  fake.data.Domain = [{ id: "d" }];
@@ -41042,7 +41971,15 @@ index 00000000..a4c26d00
 +    145 * 2,
 +    "the samples of the last 24 hours"
 +  );
-+  Assert.equal(panel(day, "memory").value, 1029, "the latest level");
++  Assert.equal(panel(day, "memory").value, 2048, "the live level");
++  Assert.equal(panel(day, "pending").value, 7);
++  const live = fake.requests.filter(r => r.path == "/api/live/metrics");
++  Assert.equal(live.length, 1);
++  Assert.equal(live[0].auth, basic);
++  Assert.deepEqual(decodeURIComponent(live[0].query).split("="), [
++    "metrics",
++    "queue.count,server.memory,user.count,domain.count",
++  ]);
 +  Assert.equal(panel(day, "users").value, 3);
 +  Assert.equal(panel(day, "domains").value, 1);
 +  Assert.ok(!day.partial);
@@ -41065,6 +42002,10 @@ index 00000000..a4c26d00
 +  Assert.equal(day.from, now / 1000 - 86400);
 +  Assert.equal(day.to, now / 1000);
 +
++  fake.levels.push(
++    { metric: "user.count", "@type": "Gauge", count: 6 },
++    { metric: "domain.count", "@type": "Gauge", count: 0 }
++  );
 +  // Another period, another page: each reads its own.
 +  fake.forget();
 +  const hour = await session.loadMetrics("overview", "hour");
@@ -41073,6 +42014,10 @@ index 00000000..a4c26d00
 +    "2026-12-23T11:00:00Z"
 +  );
 +  Assert.equal(panel(hour, "received").value, 7 * 2);
++  Assert.equal(panel(hour, "users").value, 6);
++  Assert.strictEqual(panel(hour, "domains").value, 0);
++  Assert.equal(fake.calls("x:Account/query").length, 0);
++  Assert.equal(fake.calls("x:Domain/query").length, 0);
 +  fake.forget();
 +  const delivery = await session.loadMetrics("delivery", "week");
 +  Assert.deepEqual(
@@ -41085,20 +42030,26 @@ index 00000000..a4c26d00
 +    "only the overview counts accounts"
 +  );
 +  Assert.equal(
-+    panel(delivery, "session-time").value,
++    panel(delivery, "attempt-time").value,
 +    25,
 +    "milliseconds on average"
 +  );
-+  Assert.equal(panel(delivery, "session-time").unit, "ms");
-+  Assert.equal(panel(delivery, "queued").value, 0);
++  Assert.equal(panel(delivery, "attempt-time").unit, "ms");
++  Assert.equal(panel(delivery, "queued").value, 7);
 +  const network = await session.loadMetrics("network", "hour");
 +  Assert.equal(
 +    panel(network, "new-connections")
 +      .series.find(s => s.label == "imap")
-+      .values.filter(v => v !== null).length,
++      .values.filter(v => v > 0).length,
 +    9,
 +    "ten minutes, the last two in the last bucket"
 +  );
++
++  fake.levels = null;
++  const limited = await session.loadMetrics("overview", "day");
++  Assert.strictEqual(panel(limited, "pending").value, null);
++  Assert.equal(panel(limited, "received").value, 290);
++  Assert.equal(panel(limited, "users").value, 3);
 +
 +  // Nothing recorded.
 +  fake.metrics = [];
@@ -41116,7 +42067,7 @@ index 00000000..a4c26d00
 +});
 diff --git a/mail/components/jmapserver/test/unit/test_jmapServerPages.js b/mail/components/jmapserver/test/unit/test_jmapServerPages.js
 new file mode 100644
-index 00000000..98097fbd
+index 00000000..fcfd7dc5
 --- /dev/null
 +++ b/mail/components/jmapserver/test/unit/test_jmapServerPages.js
 @@ -0,0 +1,1308 @@
@@ -41988,8 +42939,7 @@ index 00000000..98097fbd
 +  const none = await session.loadPage("logs");
 +  Assert.deepEqual(fake.calls("x:Log/query")[0], {
 +    limit: 200,
-+    calculateTotal: true,
-+    sort: [{ property: "timestamp", isAscending: false }],
++    sort: [{ property: "id", isAscending: false }],
 +    accountId: "u1",
 +  });
 +  Assert.deepEqual(none.rows, []);
@@ -42014,6 +42964,7 @@ index 00000000..98097fbd
 +  ];
 +  const logs = await session.loadPage("logs");
 +  Assert.ok(!logs.hint);
++  Assert.strictEqual(logs.total, null);
 +  Assert.deepEqual(logs.rows[0].cells, [
 +    { date: Date.parse("2026-12-23T13:50:13Z") },
 +    "info",
@@ -42806,10 +43757,10 @@ index 00000000..90db9f2c
 +jmap-files-error-closed = The account was connected again. Try again.
 diff --git a/mail/locales/en-US/messenger/jmapServer.ftl b/mail/locales/en-US/messenger/jmapServer.ftl
 new file mode 100644
-index 00000000..88945995
+index 00000000..22c023a3
 --- /dev/null
 +++ b/mail/locales/en-US/messenger/jmapServer.ftl
-@@ -0,0 +1,642 @@
+@@ -0,0 +1,665 @@
 +# This Source Code Form is subject to the terms of the Mozilla Public
 +# License, v. 2.0. If a copy of the MPL was not distributed with this
 +# file, You can obtain one at http://mozilla.org/MPL/2.0/.
@@ -43257,8 +44208,8 @@ index 00000000..88945995
 +
 +jmap-server-m-received = Received messages
 +jmap-server-m-received-info = Messages taken into the queue
-+jmap-server-m-sent = Sent messages
-+jmap-server-m-sent-info = Messages handed in by signed-in users
++jmap-server-m-sent-all = Sent messages
++jmap-server-m-sent-all-info = Messages submitted by users, delivery notices and reports
 +jmap-server-m-pending = Waiting messages
 +jmap-server-m-pending-info = Messages in the queue now
 +jmap-server-m-memory = Server memory
@@ -43281,13 +44232,23 @@ index 00000000..88945995
 +jmap-server-m-pop3-connections = POP3 connections
 +jmap-server-m-pop3-connections-info = Open now
 +jmap-server-m-new-connections = New connections
-+jmap-server-m-active-connections = Open connections
++jmap-server-m-sieve-connections = Sieve connections
++jmap-server-m-sieve-connections-info = Open now
++jmap-server-m-smtp-traffic = Incoming connections and outgoing attempts
++jmap-server-l-incoming = Incoming SMTP
++jmap-server-l-attempts = Delivery attempts
 +jmap-server-m-queued = Queued messages
 +jmap-server-m-queued-info = Messages in the queue now
 +jmap-server-m-delivery-sessions = Deliveries under way
 +jmap-server-m-delivery-sessions-info = Connections to other servers now
-+jmap-server-m-session-time = Session time
-+jmap-server-m-session-time-info = How long an SMTP session takes on average
++jmap-server-m-attempt-time = Delivery attempt
++jmap-server-m-attempt-time-info = Average time spent on one delivery attempt
++jmap-server-m-inbound = Incoming mail
++jmap-server-m-queue-size = Messages in the queue
++jmap-server-m-delivery-times = Time to deliver mail
++jmap-server-l-ham = Clean mail
++jmap-server-l-total = Total time
++jmap-server-l-attempt = Per attempt
 +jmap-server-m-delivery-time = Delivery time
 +jmap-server-m-delivery-time-info = From handing in to delivery, on average
 +jmap-server-m-outgoing = Mail flow
@@ -43311,6 +44272,9 @@ index 00000000..88945995
 +jmap-server-m-dmarc-rate-info = Share of incoming messages that passed DMARC
 +jmap-server-m-spf = SPF
 +jmap-server-m-dkim = DKIM
++jmap-server-m-dkim2 = DKIM2
++jmap-server-m-dkim2-rate = DKIM2 passed
++jmap-server-m-dkim2-rate-info = Share of valid DKIM2 signatures
 +jmap-server-m-dmarc = DMARC
 +jmap-server-m-auth-failures-list = Failures and warnings
 +jmap-server-m-gateway-encrypted = Encrypted on the way
@@ -43327,8 +44291,12 @@ index 00000000..88945995
 +jmap-server-m-ingest-time-info = How long storing a message takes on average
 +jmap-server-m-dns-time = DNS lookup time
 +jmap-server-m-dns-time-info = How long a DNS lookup takes on average
-+jmap-server-m-memory-budget = Memory budget
-+jmap-server-m-memory-budget-info = Of the memory the server allows itself, how much is in use
++jmap-server-m-memory-rejections = Memory limit reached
++jmap-server-m-memory-rejections-info = Requests refused because the server reached its memory limit
++jmap-server-m-smtp-buffer = SMTP buffers
++jmap-server-m-smtp-buffer-info = Memory in use for SMTP
++jmap-server-m-read-buffer = File read buffers
++jmap-server-m-read-buffer-info = Memory in use for reading files
 +jmap-server-m-memory-parts = Memory
 +jmap-server-m-ingest-time-chart = Delivery to mailbox
 +jmap-server-m-dns-time-chart = DNS lookup time
@@ -43344,8 +44312,8 @@ index 00000000..88945995
 +jmap-server-m-blob-store = File store
 +jmap-server-m-index-time = Indexing time
 +jmap-server-m-index-time-info = How long indexing takes on average
-+jmap-server-m-batch-indexed = Indexed
-+jmap-server-m-batch-indexed-info = Documents added to the search index
++jmap-server-m-batches = Batches indexed
++jmap-server-m-batches-info = Groups of documents added to the search index
 +jmap-server-m-truncated = Cut short
 +jmap-server-m-truncated-info = Documents too long to index whole
 +jmap-server-m-partition-retries = Retries
@@ -43361,6 +44329,10 @@ index 00000000..88945995
 +jmap-server-m-tasks-expired = Given up
 +jmap-server-m-tasks-expired-info = Tasks that ran out of time
 +jmap-server-m-task-queue = Task queue
++jmap-server-m-pending-tasks = Pending tasks
++jmap-server-m-pending-tasks-info = Tasks in the queue now
++jmap-server-m-due-tasks = Tasks due
++jmap-server-m-due-tasks-info = Tasks ready to run now
 +jmap-server-m-task-problems = Problems
 +jmap-server-m-hit-rate = Cache hit rate
 +jmap-server-m-hit-rate-info = Share of lookups answered from the cache
@@ -43368,11 +44340,18 @@ index 00000000..88945995
 +jmap-server-m-cache-hits-info = Lookups answered from the cache
 +jmap-server-m-cache-misses = Cache misses
 +jmap-server-m-cache-misses-info = Lookups the cache could not answer
-+jmap-server-m-cache-size = Cache size
-+jmap-server-m-cache-size-info = Memory the caches use now
++jmap-server-m-other-caches = Other caches
++jmap-server-m-other-caches-info = Memory in use outside the message caches
++jmap-server-m-mail-cache = Message cache
++jmap-server-m-mail-cache-info = Memory in use for cached messages
++jmap-server-m-large-cache = Large accounts
++jmap-server-m-large-cache-info = Memory in use for messages from large accounts
++jmap-server-m-swap-pending = Waiting for swap
++jmap-server-m-swap-pending-info = Cache entries waiting to be written to disk
 +jmap-server-m-cache-lookups = Lookups
 +jmap-server-m-cache-events = Other cache events
-+jmap-server-m-message-cache = Message cache
++jmap-server-m-cache-memory = Memory used by caches
++jmap-server-l-other = Other caches
 +
 +## Lines of a chart and entries of a list of bars
 +
@@ -43382,16 +44361,12 @@ index 00000000..88945995
 +jmap-server-l-blocked-ips = Blocked addresses
 +jmap-server-l-failed-logins = Failed sign-ins
 +jmap-server-l-spam = Spam
-+jmap-server-l-unknown-recipient = Unknown recipient
-+jmap-server-l-relay-denied = Relaying refused
-+jmap-server-l-rate-limited = Sent too fast
 +jmap-server-l-smtp = SMTP
 +jmap-server-l-imap = IMAP
 +jmap-server-l-http = HTTP
 +jmap-server-l-pop3 = POP3
 +jmap-server-l-sieve = Sieve
 +jmap-server-l-submitted = Handed in
-+jmap-server-l-delivered = Delivered
 +jmap-server-l-dsn-sent = Delivery notices sent
 +jmap-server-l-reports-sent = Reports sent
 +jmap-server-l-dsn = Delivery notices
@@ -43405,7 +44380,6 @@ index 00000000..88945995
 +jmap-server-l-abuse-bans = Bans for abuse
 +jmap-server-l-scan-bans = Bans for scanning
 +jmap-server-l-loiter-bans = Bans for idle connections
-+jmap-server-l-unauthorized = Not allowed
 +jmap-server-l-fail = Failed
 +jmap-server-l-pass = Passed
 +jmap-server-l-spf-fail = SPF failed
@@ -80327,10 +81301,10 @@ index 00000000..faad15e4
 +});
 diff --git a/mailnews/protocols/jmap/test/unit/test_jmap_oauth_flow.js b/mailnews/protocols/jmap/test/unit/test_jmap_oauth_flow.js
 new file mode 100644
-index 00000000..dd3b9af4
+index 00000000..cce9bad9
 --- /dev/null
 +++ b/mailnews/protocols/jmap/test/unit/test_jmap_oauth_flow.js
-@@ -0,0 +1,553 @@
+@@ -0,0 +1,625 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -80765,6 +81739,66 @@ index 00000000..dd3b9af4
 +});
 +
 +/**
++ * The address of the account is changed to another server. The tokens are
++ * not sent there before the user said so, and then they are.
++ */
++add_task(async function test_tokens_and_a_changed_address() {
++  const { signInAskedFor } = ChromeUtils.importESModule(
++    "resource:///modules/jmap/JmapAuth.sys.mjs"
++  );
++  const headers = { Authorization: `Bearer ${oAuth2Server.accessToken}` };
++  Assert.deepEqual(await getAuthHeaders(fakeServer), headers);
++  Assert.equal(prefBranch.getStringPref("jmap_auth_origin"), `https://${ISSUER}`);
++
++  const realPrompt = Services.prompt;
++  const questions = [];
++  let button = 1;
++  Services.prompt = {
++    QueryInterface: ChromeUtils.generateQI(["nsIPromptService"]),
++    confirmEx(parent, title, text, flags, button0, button1, button2) {
++      questions.push({ text, hasThird: !!button2 });
++      return button;
++    },
++  };
++  try {
++    prefBranch.setStringPref(
++      "jmap_session_url",
++      "https://other.test.test/jmap/session"
++    );
++    // What nobody asked for asks nobody, and gets nothing.
++    await Assert.rejects(
++      getAuthHeaders(fakeServer, { interactive: false }),
++      isAuthError
++    );
++    Assert.equal(questions.length, 0);
++    // "Cancel".
++    await Assert.rejects(getAuthHeaders(fakeServer), isAuthError);
++    Assert.equal(questions.length, 1);
++    Assert.ok(questions[0].text.includes("other.test.test"), questions[0].text);
++    Assert.ok(!questions[0].hasThird, "there is no password to enter");
++    await Assert.rejects(getAuthHeaders(fakeServer), isAuthError);
++    Assert.equal(questions.length, 1, "not asked again at once");
++
++    // The user begins something, and says that it is the same account.
++    signInAskedFor(fakeServer);
++    button = 0;
++    Assert.deepEqual(await getAuthHeaders(fakeServer), headers);
++    Assert.equal(questions.length, 2);
++    Assert.equal(
++      prefBranch.getStringPref("jmap_auth_origin"),
++      "https://other.test.test"
++    );
++    Assert.deepEqual(await getAuthHeaders(fakeServer), headers);
++    Assert.equal(questions.length, 2, "asked once");
++  } finally {
++    Services.prompt = realPrompt;
++    prefBranch.clearUserPref("jmap_session_url");
++    prefBranch.clearUserPref("jmap_auth_origin");
++    signInAskedFor(fakeServer);
++  }
++});
++
++/**
 + * E4. The primary password is not given. The account does not ask for it
 + * again at every sync. With its tokens in memory it needs no store at all.
 + * (As before, the first request then leads to the sign-in page.)
@@ -80876,6 +81910,18 @@ index 00000000..dd3b9af4
 +    asked = 0;
 +    Assert.deepEqual(await getAuthHeaders(fakeServer), headers);
 +    Assert.equal(asked, 0);
++
++    // As after a restart, and this time the primary password is given when
++    // it is asked for: the saved sign-in is read and used, without a page.
++    await token.logout();
++    OAuth2TestUtils.forgetObjects();
++    signInAskedFor(fakeServer);
++    asked = 0;
++    answer = LoginTestUtils.primaryPassword.primaryPassword;
++    const given = getAuthHeaders(fakeServer);
++    Assert.equal(await outcomeOf(given), "token", "no sign-in page");
++    Assert.deepEqual(await given, headers);
++    Assert.equal(asked, 1, "asked for the primary password once");
 +  } finally {
 +    MockExternalProtocolService.cleanup();
 +    answer = LoginTestUtils.primaryPassword.primaryPassword;

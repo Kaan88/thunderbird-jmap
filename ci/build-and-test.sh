@@ -4,6 +4,7 @@
 #   ci/build-and-test.sh STAGE VERSION WORKDIR [ACCOUNTS.json]
 #
 # STAGE is source, patch, configure, build or test; run them in that order.
+# random, after build, runs the random calendar test with the seeds 1 to RANDOM_TO.
 # WORKDIR must be outside any Git checkout and needs about 40 GB.
 # ACCOUNTS.json comes from ci/stalwart.py and is needed for `test`.
 set -euo pipefail
@@ -161,6 +162,22 @@ case "$stage" in
     exit "$failed"
     ;;
 
+  random)
+    failed=0
+    for ((from = 1; from <= ${RANDOM_TO:-10000}; from += 1000)); do
+      seeds="$from-$((from + 999))"
+      log="$work/random-$seeds.log"
+      code=0
+      JMAP_RANDOM_SEEDS="$seeds" mach xpcshell-test \
+        comm/calendar/providers/jmap/test/test_jmapCalendarRandom.js >"$log" 2>&1 || code=$?
+      grep -oE 'RANDOM-(KIND|SUMMARY)[^"]*' "$log" | sort -u || true
+      if [ "$code" != 0 ] || ! grep -q "RANDOM-SUMMARY seeds $seeds: 1000 sequences, 0 failed" "$log"; then
+        echo "FAILED: seeds $seeds"
+        failed=1
+      fi
+    done
+    exit "$failed"
+    ;;
   *)
     echo "Unknown stage: $stage" >&2
     exit 2
