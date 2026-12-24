@@ -38350,10 +38350,10 @@ index 00000000..8016d9e6
 +}
 diff --git a/mail/components/jmapserver/test/unit/test_jmapServerAdmin.js b/mail/components/jmapserver/test/unit/test_jmapServerAdmin.js
 new file mode 100644
-index 00000000..bceb6c66
+index 00000000..cbc4bde3
 --- /dev/null
 +++ b/mail/components/jmapserver/test/unit/test_jmapServerAdmin.js
-@@ -0,0 +1,2182 @@
+@@ -0,0 +1,2195 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -40153,6 +40153,109 @@ index 00000000..bceb6c66
 +});
 +
 +// ---------------------------------------------------------------------------
++add_task(async function test_live_gauges_with_a_key() {
++  const fake = newFake();
++  const other = newFake();
++  const { server } = makeServerAccount(fake, { role: "user" });
++  fake.users.set(BEARER, "admin");
++  await JmapServerAdmin.setKey(server, KEY);
++  Assert.deepEqual(await check(server), SHOWN_KEY);
++  const session = JmapServerAdmin.open(server);
++  const load = () => session.loadMetrics("network", "day");
++  const value = page => page.rows[0][0].panels[0].value;
++  fake.levels = [
++    { "@type": "Gauge", metric: "smtp.active-connections", count: 0 },
++  ];
++  const page = await load();
++  Assert.strictEqual(value(page), 0, "a measured zero");
++  Assert.ok(!page.empty);
++  const live = fake.requests.find(r => r.path == "/api/live/metrics");
++  Assert.ok(live.auth == BEARER);
++  Assert.ok(!live.query.includes(KEY));
++  fake.liveRedirect = other.origin + "/jmap/session";
++  Assert.strictEqual(value(await load()), null);
++  Assert.equal(other.requests.length, 0);
++
++  const fetch = JmapServerAdmin._fetch;
++  const timeout = JmapServerAdmin._timeoutMs;
++  let stream;
++  let chunks;
++  let started;
++  JmapServerAdmin._fetch = (url, options) => {
++    if (options.method != "GET") {
++      return fetch(url, options);
++    }
++    stream = options.signal;
++    return {
++      status: 200,
++      headers: { get: () => "text/event-stream" },
++      body: {
++        getReader: () => ({
++          read() {
++            started?.();
++            if (chunks.length) {
++              return {
++                value: new TextEncoder().encode(chunks.shift()),
++                done: false,
++              };
++            }
++            return new Promise((resolve, reject) =>
++              stream.addEventListener(
++                "abort",
++                () => reject(new Error("closed")),
++                { once: true }
++              )
++            );
++          },
++        }),
++      },
++    };
++  };
++  try {
++    const frame = `event: metrics\r\ndata: ${JSON.stringify([
++      { "@type": "Gauge", metric: "smtp.active-connections", count: 9 },
++      { "@type": "Counter", metric: "smtp.active-connections", count: 15 },
++      { "@type": "Gauge", metric: "imap.active-connections", count: -1 },
++    ])}\r\n\r\n`;
++    chunks = ["event: ping\n\neve", frame.slice(3, -1), "\n", frame];
++    const result = await load();
++    Assert.equal(value(result), 9);
++    Assert.strictEqual(result.rows[0][1].panels[0].value, null);
++    Assert.equal(chunks.length, 1, "only one snapshot");
++    Assert.ok(stream.aborted, "closed even on success");
++
++    for (chunks of [
++      [":".repeat(65536), frame],
++      [`event: metrics\ndata: ${KEY}\n\n`],
++    ]) {
++      const invalid = await load();
++      Assert.strictEqual(value(invalid), null);
++      Assert.ok(!JSON.stringify(invalid).includes(KEY));
++      Assert.ok(stream.aborted);
++    }
++    chunks = [];
++    JmapServerAdmin._timeoutMs = 1000;
++    Assert.strictEqual(value(await load()), null, "a silent stream times out");
++    Assert.ok(stream.aborted);
++    JmapServerAdmin._timeoutMs = timeout;
++
++    const reading = new Promise(resolve => {
++      started = resolve;
++    });
++    const pending = load();
++    await reading;
++    const ended = Assert.rejects(pending, e => e.code == "aborted");
++    await session.loadPage("domains");
++    await ended;
++    Assert.ok(stream.aborted, "leaving the page closes the stream");
++  } finally {
++    JmapServerAdmin._fetch = fetch;
++    JmapServerAdmin._timeoutMs = timeout;
++    session.close();
++    await JmapServerAdmin.removeKey(server);
++  }
++});
++
 +// A primary password. Kept to the end: the profile has one from here on.
 +
 +add_task(async function test_a_locked_password_store() {
@@ -40387,7 +40490,20 @@ index 00000000..bceb6c66
 +  Assert.equal(prompter.asked, 1, "asked once for the page");
 +  Assert.equal(fake.adminRequests.length, 0, "nothing was sent");
 +
-+  // Answered: one question, and the page is read.
++  // After Cancel the store stays closed until the user asks again.
++  const { signInAskedFor } = ChromeUtils.importESModule(
++    "resource:///modules/jmap/JmapAuth.sys.mjs"
++  );
++  await rejectsWith(
++    tab.loadPage("accounts"),
++    "signin-locked",
++    "no second prompt"
++  );
++  Assert.equal(prompter.asked, 1);
++  Assert.equal(fake.adminRequests.length, 0);
++
++  // Asked for and answered: one question, and the page is read.
++  signInAskedFor(signin.server);
 +  prompter.asked = 0;
 +  prompter.answer = PASSWORD;
 +  Assert.equal((await tab.loadPage("accounts")).rows.length, 1);
@@ -40425,109 +40541,6 @@ index 00000000..bceb6c66
 +}
 +
 +// ---------------------------------------------------------------------------
-+
-+add_task(async function test_live_gauges_with_a_key() {
-+  const fake = newFake();
-+  const other = newFake();
-+  const { server } = makeServerAccount(fake, { role: "user" });
-+  fake.users.set(BEARER, "admin");
-+  await JmapServerAdmin.setKey(server, KEY);
-+  Assert.deepEqual(await check(server), SHOWN_KEY);
-+  const session = JmapServerAdmin.open(server);
-+  const load = () => session.loadMetrics("network", "day");
-+  const value = page => page.rows[0][0].panels[0].value;
-+  fake.levels = [
-+    { "@type": "Gauge", metric: "smtp.active-connections", count: 0 },
-+  ];
-+  const page = await load();
-+  Assert.strictEqual(value(page), 0, "a measured zero");
-+  Assert.ok(!page.empty);
-+  const live = fake.requests.find(r => r.path == "/api/live/metrics");
-+  Assert.ok(live.auth == BEARER);
-+  Assert.ok(!live.query.includes(KEY));
-+  fake.liveRedirect = other.origin + "/jmap/session";
-+  Assert.strictEqual(value(await load()), null);
-+  Assert.equal(other.requests.length, 0);
-+
-+  const fetch = JmapServerAdmin._fetch;
-+  const timeout = JmapServerAdmin._timeoutMs;
-+  let stream;
-+  let chunks;
-+  let started;
-+  JmapServerAdmin._fetch = (url, options) => {
-+    if (options.method != "GET") {
-+      return fetch(url, options);
-+    }
-+    stream = options.signal;
-+    started?.();
-+    return {
-+      status: 200,
-+      headers: { get: () => "text/event-stream" },
-+      body: {
-+        getReader: () => ({
-+          read() {
-+            if (chunks.length) {
-+              return {
-+                value: new TextEncoder().encode(chunks.shift()),
-+                done: false,
-+              };
-+            }
-+            return new Promise((resolve, reject) =>
-+              stream.addEventListener(
-+                "abort",
-+                () => reject(new Error("closed")),
-+                { once: true }
-+              )
-+            );
-+          },
-+        }),
-+      },
-+    };
-+  };
-+  try {
-+    const frame = `event: metrics\r\ndata: ${JSON.stringify([
-+      { "@type": "Gauge", metric: "smtp.active-connections", count: 9 },
-+      { "@type": "Counter", metric: "smtp.active-connections", count: 15 },
-+      { "@type": "Gauge", metric: "imap.active-connections", count: -1 },
-+    ])}\r\n\r\n`;
-+    chunks = ["event: ping\n\neve", frame.slice(3, -1), "\n", frame];
-+    const result = await load();
-+    Assert.equal(value(result), 9);
-+    Assert.strictEqual(result.rows[0][1].panels[0].value, null);
-+    Assert.equal(chunks.length, 1, "only one snapshot");
-+    Assert.ok(stream.aborted, "closed even on success");
-+
-+    for (chunks of [
-+      [":".repeat(65536), frame],
-+      [`event: metrics\ndata: ${KEY}\n\n`],
-+    ]) {
-+      const invalid = await load();
-+      Assert.strictEqual(value(invalid), null);
-+      Assert.ok(!JSON.stringify(invalid).includes(KEY));
-+      Assert.ok(stream.aborted);
-+    }
-+    chunks = [];
-+    JmapServerAdmin._timeoutMs = 1000;
-+    Assert.strictEqual(value(await load()), null, "a silent stream times out");
-+    Assert.ok(stream.aborted);
-+    JmapServerAdmin._timeoutMs = timeout;
-+
-+    const reading = new Promise(resolve => {
-+      started = resolve;
-+    });
-+    const pending = load();
-+    await reading;
-+    const ended = Assert.rejects(pending, e => e.code == "aborted");
-+    await session.loadPage("domains");
-+    await ended;
-+    Assert.ok(stream.aborted, "leaving the page closes the stream");
-+  } finally {
-+    JmapServerAdmin._fetch = fetch;
-+    JmapServerAdmin._timeoutMs = timeout;
-+    session.close();
-+    await JmapServerAdmin.removeKey(server);
-+  }
-+});
 +
 +add_task(function test_the_key_was_never_logged() {
 +  Assert.ok(gConsole.length, "the console was watched");
