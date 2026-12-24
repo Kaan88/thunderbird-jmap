@@ -927,10 +927,10 @@ index 8dd64538..a3a63375 100644
 +jmap-calendar-sync-before-move = Sync “{ $title }” before moving it to another calendar.
 diff --git a/calendar/providers/jmap/CalJmapCalendar.sys.mjs b/calendar/providers/jmap/CalJmapCalendar.sys.mjs
 new file mode 100644
-index 00000000..cf30ef0d
+index 00000000..7770bf84
 --- /dev/null
 +++ b/calendar/providers/jmap/CalJmapCalendar.sys.mjs
-@@ -0,0 +1,2124 @@
+@@ -0,0 +1,2138 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -1811,10 +1811,13 @@ index 00000000..cf30ef0d
 +      ) {
 +        record.cancel = true;
 +      }
-+      // Keep the version shown at reattachment until we learn whether
-+      // it arrived. Undo can still reverse this cancellation.
-+      if (!record.pending) {
-+        delete record.added;
++      // Deleting the row does not discard edits still waiting to be
++      // sent. If Undo rejoins a shared event, replay only those edits.
++      // The transaction may predate other clients' changes to the row.
++      if (!record.added && record.base && (await this.#hasUnsentChange(stored))) {
++        const before = fromJSCalendar(record.base, this.superCalendar);
++        const snapshot = toJSCalendar(parent);
++        record.added = applyPatch(snapshot, toJSCalendarPatch(before, stored, snapshot));
 +      }
 +      this.#records.save(record);
 +    } catch (error) {
@@ -1929,6 +1932,14 @@ index 00000000..cf30ef0d
 +          Ci.calIErrors.DUPLICATE_ID
 +        );
 +      }
++      if (["destroy", "detach"].includes(record.pending?.kind)) {
++        // The cached row could be an intermediate version. Restore the
++        // transaction, online or queued. If the deletion never arrived,
++        // apply only edits made since the restore to the surviving event.
++        record.added ??= toJSCalendar(item);
++        this.#records.save(record);
++        return { item };
++      }
 +      if (record.live) {
 +        return {
 +          item,
@@ -1941,6 +1952,9 @@ index 00000000..cf30ef0d
 +            ).length,
 +        };
 +      }
++    }
++    if (this.#records.wasReplaced(record)) {
++      throw notThisEvent(item);
 +    }
 +    delete record.cancel;
 +    if (offline && record.ids.length && !record.live && !record.added) {
@@ -3378,10 +3392,10 @@ index 00000000..7bbe873f
 +};
 diff --git a/calendar/providers/jmap/JmapEventRecords.sys.mjs b/calendar/providers/jmap/JmapEventRecords.sys.mjs
 new file mode 100644
-index 00000000..2e04e93d
+index 00000000..0fd0a9d0
 --- /dev/null
 +++ b/calendar/providers/jmap/JmapEventRecords.sys.mjs
-@@ -0,0 +1,313 @@
+@@ -0,0 +1,331 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -3389,7 +3403,8 @@ index 00000000..2e04e93d
 +/**
 + * A record starts local (no ids), becomes live on creation or discovery,
 + * and becomes absent on removal. Restore makes it live again, possibly
-+ * under a new id. Only a live record can be edited or removed.
++ * under a new id. Seeing another record take its UID ends the right
++ * to restore it. Only a live record can be edited or removed.
 + *
 + * Before a write, pending holds the request. An answer or reconciliation
 + * commits its effect or clears it without changing the base. No answer
@@ -3443,6 +3458,7 @@ index 00000000..2e04e93d
 +  #storage;
 +  #records = new Map();
 +  #byId = new Map();
++  #order = 0;
 +  #old;
 +
 +  constructor(storage) {
@@ -3460,6 +3476,7 @@ index 00000000..2e04e93d
 +
 +  #index(record) {
 +    this.#records.set(record.key, record);
++    this.#order = Math.max(this.#order, record.order ?? 0);
 +    for (const id of record.ids) {
 +      this.#byId.set(id, record.key);
 +    }
@@ -3475,6 +3492,19 @@ index 00000000..2e04e93d
 +
 +  byId(id) {
 +    return this.get(this.#byId.get(id));
++  }
++
++  wasReplaced(record) {
++    // A UID can rule out a restore, never select its target. Even
++    // deleting a replacement does not make the old transaction valid.
++    if (record.ids.length) {
++      for (const other of this.all()) {
++        if (other.uid == record.uid && other.order > (record.order ?? 0)) {
++          return true;
++        }
++      }
++    }
++    return false;
 +  }
 +
 +  make(uid, notice = "invited", key = Services.uuid.generateUUID().toString()) {
@@ -3504,6 +3534,8 @@ index 00000000..2e04e93d
 +    if (!record.ids.includes(js.id)) {
 +      record.ids.push(js.id);
 +    }
++    // Order by first confirmed identity, including across cache reloads.
++    record.order ??= ++this.#order;
 +    record.live = js.id;
 +    record.base = js;
 +    delete record.missed;
@@ -3697,10 +3729,10 @@ index 00000000..2e04e93d
 +}
 diff --git a/calendar/providers/jmap/JmapJSCalendar.sys.mjs b/calendar/providers/jmap/JmapJSCalendar.sys.mjs
 new file mode 100644
-index 00000000..9fc1cf46
+index 00000000..8dee6ac6
 --- /dev/null
 +++ b/calendar/providers/jmap/JmapJSCalendar.sys.mjs
-@@ -0,0 +1,1944 @@
+@@ -0,0 +1,1962 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -4265,14 +4297,32 @@ index 00000000..9fc1cf46
 +  const [from, to] = span;
 +  // Most zones differ within a year. Only the others are looked at up to the
 +  // end, which can be far away.
-+  const ends = [...new Set([Math.min(to, from + ZONE_FIRST_LOOK), to])];
-+  return timezone =>
-+    !timezone.isFloating &&
-+    ends.every(
-+      end =>
-+        JSON.stringify(offsetChanges(timezone, from, end)) ==
-+        JSON.stringify(wanted.filter(([time]) => time <= end))
-+    );
++  const firstEnd = Math.min(to, from + ZONE_FIRST_LOOK);
++  const first = JSON.stringify(wanted.filter(([time]) => time <= firstEnd));
++  const offsets = new Set(wanted.map(([, offset]) => offset));
++  const whole = JSON.stringify(wanted);
++  return timezone => {
++    if (timezone.isFloating || JSON.stringify(offsetChanges(timezone, from, firstEnd)) != first) {
++      return false;
++    }
++    if (firstEnd == to) {
++      return true;
++    }
++    // Expanding even one zone over thousands of years can stall the
++    // window. ICAL starts at UTC and every transition uses TZOFFSETTO.
++    // Skip expansion if this zone can never have one of the offsets.
++    const possible = new Set([0]);
++    const zone = timezone.wrappedJSObject?.innerObject;
++    for (const part of zone?.component?.getAllSubcomponents() ?? []) {
++      possible.add(part.getFirstPropertyValue("tzoffsetto")?.toSeconds());
++    }
++    for (const offset of offsets) {
++      if (!possible.has(offset)) {
++        return false;
++      }
++    }
++    return JSON.stringify(offsetChanges(timezone, from, to)) == whole;
++  };
 +}
 +
 +/**
@@ -9872,10 +9922,10 @@ index 00000000..c9d023b6
 +});
 diff --git a/calendar/providers/jmap/test/test_jmapCalendarRandom.js b/calendar/providers/jmap/test/test_jmapCalendarRandom.js
 new file mode 100644
-index 00000000..b50fa70a
+index 00000000..45e70f2e
 --- /dev/null
 +++ b/calendar/providers/jmap/test/test_jmapCalendarRandom.js
-@@ -0,0 +1,2398 @@
+@@ -0,0 +1,2587 @@
 +/* Any copyright is dedicated to the Public Domain.
 + * http://creativecommons.org/publicdomain/zero/1.0/ */
 +
@@ -11529,6 +11579,195 @@ index 00000000..b50fa70a
 + * are written here, with the same checks as the random ones.
 + */
 +const ONCE_FAILED = {
++  // Seed 108919
++  restore_the_queued_occurrence_after_a_lost_series_edit: [
++    { t: "add", n: 1, uid: "u1", series: true, guests: true, silent: false, day: 14 },
++    { t: "lose" },
++    { t: "meanwhile", when: "after", sync: true, action: { t: "o-share", uid: "u1" } },
++    { t: "edit", uid: "u1", what: "title", value: 2 },
++    { t: "edit-occ", uid: "u1", day: 9, value: 4 },
++    { t: "delete", uid: "u1" },
++    { t: "add", n: 5, uid: "u5", series: false, guests: true, silent: false, day: 12 },
++    { t: "check" },
++    { t: "add", n: 6, uid: "u6", series: true, guests: true, silent: true, day: 12 },
++    { t: "copy", uid: "u6", how: "paste", shift: 4, newUid: "u7", silent: false },
++    { t: "undo" },
++    { t: "undo" },
++    { t: "undo" },
++    { t: "undo" },
++  ],
++  // Seed 110084
++  redo_add_after_lost_deletion_uses_the_transaction_not_an_intermediate_note: [
++    { t: "add", n: 1, uid: "u1", series: false, guests: true, silent: true, day: 9 },
++    { t: "o-edit", uid: "u1", value: 2 },
++    { t: "o-create", n: 3, uid: "u3", series: true, guests: false, day: 14 },
++    { t: "copy", uid: "u1", how: "drag", shift: 3, newUid: "u4", silent: false },
++    { t: "copy", uid: "u4", how: "drag", shift: 3, newUid: "u5", silent: false },
++    { t: "undo" },
++    { t: "sync" },
++    { t: "delete", uid: "u3" },
++    { t: "o-edit", uid: "u1", value: 6 },
++    { t: "undo" },
++    { t: "undo" },
++    { t: "lose" },
++    { t: "undo" },
++    { t: "redo" },
++  ],
++  // Seed 110084
++  offline_redo_add_after_lost_deletion_uses_the_transaction_not_an_intermediate_note: [
++    { t: "add", n: 1, uid: "u1", series: false, guests: true, silent: true, day: 9 },
++    { t: "o-edit", uid: "u1", value: 2 },
++    { t: "o-create", n: 3, uid: "u3", series: true, guests: false, day: 14 },
++    { t: "copy", uid: "u1", how: "drag", shift: 3, newUid: "u4", silent: false },
++    { t: "copy", uid: "u4", how: "drag", shift: 3, newUid: "u5", silent: false },
++    { t: "undo" },
++    { t: "sync" },
++    { t: "delete", uid: "u3" },
++    { t: "o-edit", uid: "u1", value: 6 },
++    { t: "undo" },
++    { t: "undo" },
++    { t: "lose" },
++    { t: "undo" },
++    { t: "offline" },
++    { t: "redo" },
++  ],
++  // Seed 112756
++  restore_the_unsent_time_after_detaching: [
++    { t: "add", n: 1, uid: "u1", series: false, guests: false, silent: false, day: 15 },
++    { t: "o-share", uid: "u1" },
++    { t: "fail" },
++    { t: "edit", uid: "u1", what: "hour", value: 4 },
++    { t: "delete", uid: "u1" },
++    { t: "sync" },
++    { t: "undo" },
++  ],
++  // Seed 118701
++  reattach_the_edited_date_twice: [
++    { t: "o-create", n: 2, uid: "u2", series: true, guests: false, day: 14 },
++    { t: "fail" },
++    { t: "sync" },
++    { t: "edit-occ", uid: "u2", day: 9, value: 4 },
++    { t: "delete", uid: "u2" },
++    { t: "o-share", uid: "u2" },
++    { t: "check" },
++    { t: "add", n: 6, uid: "u6", series: false, guests: false, silent: false, day: 16 },
++    { t: "undo" },
++    { t: "undo" },
++    { t: "redo" },
++    { t: "undo" },
++  ],
++  // Seed 119929. Redo is refused, so share after Undo restores the replacement.
++  an_old_add_cannot_claim_a_deleted_replacements_uid: [
++    { t: "add", n: 1, uid: "u1", series: true, guests: false, silent: false, day: 14 },
++    { t: "o-replace", uid: "u1", n: 2 },
++    { t: "undo" },
++    { t: "sync" },
++    { t: "delete", uid: "u1" },
++    { t: "redo" },
++    { t: "undo" },
++    { t: "o-share", uid: "u1" },
++  ],
++  // Seed 137367
++  restore_an_unsent_exception_after_sharing: [
++    { t: "add", n: 2, uid: "u2", series: true, guests: true, silent: true, day: 13 },
++    { t: "fail" },
++    { t: "edit-occ", uid: "u2", day: 9, value: 4 },
++    { t: "o-share", uid: "u2" },
++    { t: "delete", uid: "u2" },
++    { t: "sync" },
++    { t: "undo" },
++  ],
++  // Seed 141377
++  undo_detach_restores_a_queued_series_title: [
++    { t: "fail" },
++    { t: "o-create", n: 1, uid: "u1", series: true, guests: true, day: 12 },
++    { t: "sync" },
++    { t: "edit", uid: "u1", what: "title", value: 3 },
++    { t: "o-share", uid: "u1" },
++    { t: "delete", uid: "u1" },
++    { t: "check" },
++    { t: "undo" },
++  ],
++  // Seed 152500
++  restore_the_edit_after_the_one_that_lost_its_answer: [
++    { t: "lose" },
++    { t: "o-create", n: 1, uid: "u1", series: false, guests: false, day: 16 },
++    { t: "o-share", uid: "u1" },
++    { t: "sync" },
++    { t: "edit", uid: "u1", what: "title", value: 2 },
++    { t: "edit", uid: "u1", what: "title", value: 4 },
++    { t: "delete", uid: "u1" },
++    { t: "sync" },
++    { t: "undo" },
++  ],
++  // Seed 154350
++  redo_cannot_revive_the_series_before_the_replacement: [
++    { t: "add", n: 1, uid: "u1", series: true, guests: false, silent: false, day: 15 },
++    { t: "o-replace", uid: "u1", n: 2 },
++    { t: "sync" },
++    { t: "delete", uid: "u1" },
++    { t: "undo" },
++    { t: "undo" },
++    { t: "delete", uid: "u1" },
++    { t: "redo" },
++    { t: "redo" },
++  ],
++  // Seed 177867
++  undo_delete_while_reattachment_and_exception_are_queued: [
++    { t: "add", n: 1, uid: "u1", series: true, guests: true, silent: true, day: 9 },
++    { t: "o-share", uid: "u1" },
++    { t: "delete", uid: "u1" },
++    { t: "offline" },
++    { t: "undo" },
++    { t: "edit-occ", uid: "u1", day: 12, value: 2 },
++    { t: "delete", uid: "u1" },
++    { t: "undo" },
++  ],
++  // Seed 178614
++  undo_a_second_detach_after_a_share_race: [
++    { t: "add", n: 1, uid: "u1", series: true, guests: true, silent: true, day: 12 },
++    { t: "meanwhile", when: "before", sync: false, action: { t: "o-share", uid: "u1" } },
++    { t: "delete", uid: "u1" },
++    { t: "offline" },
++    { t: "undo" },
++    { t: "edit-occ", uid: "u1", day: 9, value: 2 },
++    { t: "delete", uid: "u1" },
++    { t: "undo" },
++  ],
++  // Seed 186117
++  redo_a_shared_add_after_two_offline_undos: [
++    { t: "add", n: 4, uid: "u4", series: false, guests: true, silent: true, day: 10 },
++    { t: "o-share", uid: "u4" },
++    { t: "edit", uid: "u4", what: "title", value: 5 },
++    { t: "offline" },
++    { t: "undo" },
++    { t: "undo" },
++    { t: "online" },
++    { t: "sync" },
++    { t: "redo" },
++  ],
++  // Seed 199243
++  restore_a_queued_time_when_sharing_precedes_the_edit: [
++    { t: "add", n: 2, uid: "u2", series: false, guests: false, silent: false, day: 11 },
++    { t: "fail" },
++    { t: "o-share", uid: "u2" },
++    { t: "edit", uid: "u2", what: "hour", value: 3 },
++    { t: "delete", uid: "u2" },
++    { t: "sync" },
++    { t: "undo" },
++  ],
++  // Seed 199730
++  undo_cannot_revive_the_meeting_before_the_replacement: [
++    { t: "add", n: 1, uid: "u1", series: false, guests: true, silent: true, day: 11 },
++    { t: "delete", uid: "u1" },
++    { t: "undo" },
++    { t: "o-replace", uid: "u1", n: 3 },
++    { t: "check" },
++    { t: "delete", uid: "u1" },
++    { t: "redo" },
++    { t: "undo" },
++    { t: "undo" },
++  ],
 +  // Seed 14221
 +  deleting_an_absent_series_does_not_hide_its_replacement: [
 +    { t: "lose" },
@@ -12276,10 +12515,10 @@ index 00000000..b50fa70a
 +});
 diff --git a/calendar/providers/jmap/test/test_jmapEventRecords.js b/calendar/providers/jmap/test/test_jmapEventRecords.js
 new file mode 100644
-index 00000000..27d51215
+index 00000000..7ad481e6
 --- /dev/null
 +++ b/calendar/providers/jmap/test/test_jmapEventRecords.js
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,200 @@
 +/* Any copyright is dedicated to the Public Domain.
 + * http://creativecommons.org/publicdomain/zero/1.0/ */
 +
@@ -12371,6 +12610,13 @@ index 00000000..27d51215
 +      const replacement = store.make(record.uid);
 +      Assert.notEqual(replacement.key, key);
 +      Assert.ok(!replacement.ids.length);
++      Assert.ok(!store.wasReplaced(record));
++      store.absent(record);
++      store.live(replacement, { ...event, id: "c" });
++      store.absent(replacement);
++      read();
++      Assert.ok(store.wasReplaced(record), "Undo cannot bring back the old event");
++      Assert.ok(!store.wasReplaced(replacement), "the replacement can still be restored");
 +      Assert.equal(record.notice, "invited");
 +    }
 +  }
