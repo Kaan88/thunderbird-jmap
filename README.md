@@ -1,4 +1,4 @@
-# Thunderbird with native JMAP, for Stalwart
+# Thunderbird for Stalwart (unofficial)
 
 The Thunderbird desktop email client you know, with [JMAP](https://jmap.io) built in. Sign in to your
 [Stalwart](https://stalw.art) mail server once, and your **mail, calendars, contacts and files** are
