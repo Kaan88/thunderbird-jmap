@@ -14227,41 +14227,71 @@ index eadee419..b984d897 100644
    <link rel="localization" href="toolkit/global/textActions.ftl" />
    <link rel="localization" href="calendar/calendar.ftl" />
 diff --git a/mail/base/content/mailContext.inc.xhtml b/mail/base/content/mailContext.inc.xhtml
-index 403737cb..1c992a54 100644
+index 403737cb..71b4d7c7 100644
 --- a/mail/base/content/mailContext.inc.xhtml
 +++ b/mail/base/content/mailContext.inc.xhtml
-@@ -191,6 +191,8 @@
+@@ -191,6 +191,12 @@
                accesskey="&contextEditMsgAsNew.accesskey;"/>
      <menuseparator/>
  
 +    <menuitem id="mailContext-jmapAlwaysMove" hidden="true"
 +              data-l10n-id="mail-context-jmap-always-move"/>
++    <menuitem id="mailContext-jmapBlockedSender" hidden="true"
++              data-l10n-id="mail-context-jmap-block"/>
++    <menuitem id="mailContext-jmapSafeSender" hidden="true"
++              data-l10n-id="mail-context-jmap-safe"/>
      <menuitem id="mailContext-moveToFolderAgain"
                data-l10n-id="menu-move-again"
                class="menuitem-iconic"/>
 diff --git a/mail/base/content/mailContext.js b/mail/base/content/mailContext.js
-index a6b9a2cb..eb5acdf4 100644
+index a6b9a2cb..ee57305e 100644
 --- a/mail/base/content/mailContext.js
 +++ b/mail/base/content/mailContext.js
-@@ -431,6 +431,8 @@ var mailContextMenu = {
+@@ -431,6 +431,27 @@ var mailContextMenu = {
      checkItem("mailContext-markFlagged", message?.isFlagged);
  
      // Disable move if we can't delete message(s) from this folder.
-+    setSingleSelection("mailContext-jmapAlwaysMove",
-+      !onSpecialItem && message?.folder?.server?.type == "jmap" && !!message.author);
++    const fromJmap =
++      !onSpecialItem && message?.folder?.server?.type == "jmap" && !!message.author;
++    setSingleSelection("mailContext-jmapAlwaysMove", fromJmap);
++    setSingleSelection("mailContext-jmapBlockedSender", false);
++    setSingleSelection("mailContext-jmapSafeSender", false);
++    const selection = (this.jmapSelection = {});
++    if (fromJmap && numSelectedMessages == 1) {
++      const { JmapAccountRegistry } = ChromeUtils.importESModule(
++        "resource:///modules/jmap/JmapAccountRegistry.sys.mjs"
++      );
++      JmapAccountRegistry.cachedClient(message.folder.server.key)?.then(client => {
++        const id = client.getAccountId("urn:ietf:params:jmap:mail");
++        if (
++          selection == this.jmapSelection &&
++          id && client.supportsAccount("urn:stalwart:jmap", id)
++        ) {
++          setSingleSelection("mailContext-jmapBlockedSender");
++          setSingleSelection("mailContext-jmapSafeSender");
++        }
++      }, () => {});
++    }
      showItem("mailContext-moveMenu", canMove && !onSpecialItem);
      showItem("mailContext-copyMenu", canCopy && !onSpecialItem);
  
-@@ -702,6 +704,15 @@ var mailContextMenu = {
+@@ -702,6 +723,22 @@ var mailContextMenu = {
            false
          );
          break;
++      case "mailContext-jmapBlockedSender":
++      case "mailContext-jmapSafeSender":
 +      case "mailContext-jmapAlwaysMove": {
 +        const hdr = gDBView.hdrForFirstSelectedMessage;
 +        const [sender] = MailServices.headerParser.parseEncodedHeader(hdr.author);
 +        const server = hdr.folder.server;
 +        if (server.type == "jmap" && sender?.email) {
-+          top.MsgAccountManager("am-jmap.xhtml", server, { sender: sender.email, key: server.key });
++          const kind = event.target.id.slice("mailContext-jmap".length);
++          top.MsgAccountManager("am-jmap.xhtml", server, {
++            sender: sender.email,
++            key: server.key,
++            list: kind == "AlwaysMove" ? null : kind,
++          });
 +        }
 +        break;
 +      }
@@ -31283,10 +31313,10 @@ index 00000000..c0266b9c
 +    content/messenger/jmapserver/server.svg             (content/server.svg)
 diff --git a/mail/components/jmapserver/modules/JmapPersonal.sys.mjs b/mail/components/jmapserver/modules/JmapPersonal.sys.mjs
 new file mode 100644
-index 00000000..c4ab3433
+index 00000000..1f3a1560
 --- /dev/null
 +++ b/mail/components/jmapserver/modules/JmapPersonal.sys.mjs
-@@ -0,0 +1,192 @@
+@@ -0,0 +1,201 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -31346,7 +31376,9 @@ index 00000000..c4ab3433
 +      const scopes = this.#server.getStringValue("oauth2.scopes").split(/\s+/);
 +      if (
 +        !scopes.includes("urn:stalwart:oauth:scope:full") &&
-+        !scopes.includes("urn:stalwart:oauth:scope:" + scope)
++        !scopes.includes(
++          (scope == "mail" ? "urn:ietf:params:oauth:scope:" : "urn:stalwart:oauth:scope:") + scope
++        )
 +      )
 +        throw new Error(scope == "full" ? "full" : "scope");
 +    }
@@ -31448,6 +31480,13 @@ index 00000000..c4ab3433
 +        throw new Error("unknown");
 +      }
 +    }
++  }
++
++  changeSender(type, id, address) {
++    if (!["BlockedSender", "SafeSender"].includes(type)) throw new Error("invalid");
++    return id
++      ? this.change(type, "destroy", id, null, "mail")
++      : this.change(type, "create", "sender", { address }, "mail");
 +  }
 +
 +  addresses() {
@@ -38957,10 +38996,10 @@ index 00000000..8016d9e6
 +}
 diff --git a/mail/components/jmapserver/test/unit/test_jmapPersonal.js b/mail/components/jmapserver/test/unit/test_jmapPersonal.js
 new file mode 100644
-index 00000000..22e1b966
+index 00000000..75dd9fc4
 --- /dev/null
 +++ b/mail/components/jmapserver/test/unit/test_jmapPersonal.js
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,244 @@
 +/* Any copyright is dedicated to the Public Domain.
 + * http://creativecommons.org/publicdomain/zero/1.0/ */
 +
@@ -39155,6 +39194,55 @@ index 00000000..22e1b966
 +    async () => ({ permissions: [], edition: "enterprise" })
 +  );
 +  await Assert.rejects(oauth.archived(0), /full/);
++});
++
++add_task(async function test_sender_lists() {
++  const types = ["BlockedSender", "SafeSender"];
++  const entries = new Map();
++  const send = async (s, c, calls) => {
++    if (!calls)
++      return {
++        edition: "community",
++        permissions: types.flatMap(type =>
++          ["Query", "Create", "Get", "Destroy"].map(v => "sys" + type + v)
++        ),
++      };
++    const [[method, args, tag]] = calls;
++    const [type, operation] = method.slice(2).split("/");
++    Assert.ok(types.includes(type));
++    const result = { accountId: "one" };
++    if (operation == "query") result.ids = entries.has(type) && !args.position ? ["1"] : [];
++    if (operation == "get") result.list = [{ id: "1", address: entries.get(type) }];
++    if (operation == "set") {
++      if (args.create && !entries.has(type)) {
++        entries.set(type, args.create.sender.address);
++        result.created = { sender: { id: "1" } };
++      } else if (args.destroy?.includes("1")) {
++        entries.delete(type);
++        result.destroyed = ["1"];
++      } else result.notCreated = { sender: { type: "alreadyExists" } };
++    }
++    return [[method, result, tag]];
++  };
++  const api = new JmapPersonal(server, (active.client = session()), send);
++  for (const type of types) {
++    const sender = "orders@example.org";
++    const { id } = await api.changeSender(type, null, sender);
++    await Assert.rejects(api.changeSender(type, null, sender), /refused/);
++    Assert.equal((await api.list(type, "mail"))[0].address, sender);
++    await api.changeSender(type, id);
++    Assert.deepEqual(await api.list(type, "mail"), []);
++  }
++  const oauth = new JmapPersonal(
++    {
++      ...server,
++      authMethod: Ci.nsMsgAuthMethod.OAuth2,
++      getStringValue: () => "urn:ietf:params:oauth:scope:mail",
++    },
++    (active.client = session()),
++    async () => ({ edition: "community", permissions: [] })
++  );
++  await Assert.rejects(oauth.list("BlockedSender", "mail"), /permission/);
 +});
 diff --git a/mail/components/jmapserver/test/unit/test_jmapServerAdmin.js b/mail/components/jmapserver/test/unit/test_jmapServerAdmin.js
 new file mode 100644
@@ -45230,7 +45318,7 @@ index 171a6ce3..5cda9db7 100644
 +# $server - name of the default outgoing server
 +jmap-send-other-server-text = The account of { $email } can’t send messages, and no outgoing server was chosen for it. Send messages from { $email } through “{ $server }” from now on? You can change this in the account settings.
 diff --git a/mail/locales/en-US/messenger/messenger.ftl b/mail/locales/en-US/messenger/messenger.ftl
-index c67413e1..d65d3d80 100644
+index c67413e1..9816a7e6 100644
 --- a/mail/locales/en-US/messenger/messenger.ftl
 +++ b/mail/locales/en-US/messenger/messenger.ftl
 @@ -645,6 +645,36 @@ spaces-pinned-button-menuitem-calendar2 =
@@ -45270,18 +45358,23 @@ index c67413e1..d65d3d80 100644
  spaces-pinned-button-menuitem-chat2 =
      .label = { spaces-toolbar-button-chat2.title }
  
-@@ -916,3 +946,5 @@ tags-format-with-accesskey =
+@@ -916,3 +946,10 @@ tags-format-with-accesskey =
  #   $name (String) - The default or user-defined name of the tag.
  tags-format-without-accesskey =
      .label = { $name }
 +
-+mail-context-jmap-always-move = Always move mail from this sender…
++mail-context-jmap-always-move =
++    .label = Always move mail from this sender…
++mail-context-jmap-block =
++    .label = Block this sender…
++mail-context-jmap-safe =
++    .label = Add to safe senders…
 diff --git a/mail/locales/en-US/messenger/preferences/am-jmap.ftl b/mail/locales/en-US/messenger/preferences/am-jmap.ftl
 new file mode 100644
-index 00000000..b23256f8
+index 00000000..b9b84dbe
 --- /dev/null
 +++ b/mail/locales/en-US/messenger/preferences/am-jmap.ftl
-@@ -0,0 +1,225 @@
+@@ -0,0 +1,234 @@
 +# This Source Code Form is subject to the terms of the Mozilla Public
 +# License, v. 2.0. If a copy of the MPL was not distributed with this
 +# file, You can obtain one at http://mozilla.org/MPL/2.0/.
@@ -45507,6 +45600,15 @@ index 00000000..b23256f8
 +jmap-personal-item-filenode = File
 +jmap-personal-item-sievescript = Sieve script
 +jmap-personal-until-recovery = Can be restored until { $date }
++
++jmap-page-senders = Blocked & safe senders
++jmap-personal-blocked = Blocked senders
++jmap-personal-safe = Safe senders
++jmap-personal-sender = Sender’s email address
++jmap-personal-block = Block sender
++jmap-personal-allow = Add to safe senders
++jmap-personal-remove = Remove
++jmap-personal-sender-permission = Ask your administrator to grant sender list permissions, which can be missing after a server upgrade.
 diff --git a/mail/modules/AttachmentInfo.sys.mjs b/mail/modules/AttachmentInfo.sys.mjs
 index a9003439..38b3f18e 100644
 --- a/mail/modules/AttachmentInfo.sys.mjs
@@ -50574,10 +50676,10 @@ index 4033c95f..8bba2b99 100644
        browser.contentDocument.getElementById("accounttree").focus();
 diff --git a/mailnews/base/prefs/content/am-jmap-pages.js b/mailnews/base/prefs/content/am-jmap-pages.js
 new file mode 100644
-index 00000000..0b19fd0b
+index 00000000..4e7dcd35
 --- /dev/null
 +++ b/mailnews/base/prefs/content/am-jmap-pages.js
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,102 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -50672,14 +50774,20 @@ index 00000000..0b19fd0b
 +    view.personalClient = client;
 +  }
 +  JmapPages.showStalwart(supported);
++  const root = parent.document.documentElement;
++  if (supported && root.jmapAction?.list && root.jmapAction.key == view.server.key) {
++    view.senderAction = root.jmapAction;
++    root.jmapAction = null;
++    JmapPages.select(document.getElementById("jmapTabSenders"));
++  }
 +  await updatePageTitle(view, supported);
 +}
 diff --git a/mailnews/base/prefs/content/am-jmap-personal.js b/mailnews/base/prefs/content/am-jmap-personal.js
 new file mode 100644
-index 00000000..06ee1c35
+index 00000000..738a0557
 --- /dev/null
 +++ b/mailnews/base/prefs/content/am-jmap-personal.js
-@@ -0,0 +1,287 @@
+@@ -0,0 +1,339 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -50740,6 +50848,14 @@ index 00000000..06ee1c35
 +  }
 +
 +  error(error) {
++    if (error.managed) {
++      if (this.current) document.l10n.setAttributes(this.status, "jmap-rule-managed");
++      return;
++    }
++    if (error.message == "permission" && this.name == "Senders") {
++      this.say("sender-permission");
++      return;
++    }
 +    const id = [
 +      "session",
 +      "scope",
@@ -50777,6 +50893,50 @@ index 00000000..06ee1c35
 +        );
 +      }
 +    }
++  }
++
++  async senders() {
++    const action = this.view.senderAction;
++    let focus;
++    for (const type of ["BlockedSender", "SafeSender"]) {
++      const blocked = type == "BlockedSender";
++      const rows = await this.api.list(type, "mail");
++      if (!this.current) return;
++      this.body.append(this.node("h2", blocked ? "blocked" : "safe"));
++      const address = this.input("sender", "email");
++      address.required = true;
++      if (action?.list == type) {
++        address.value = action.sender;
++        focus = address;
++      }
++      const change = (id, value) =>
++        this.change(() =>
++          saveInOrder("sieve " + this.view.server.key, async () => {
++            if (!this.current) throw new Error("session");
++            await checkManaged(this.view);
++            return this.api.changeSender(type, id, value);
++          })
++        );
++      this.body.append(
++        this.button(blocked ? "block" : "allow", () => {
++          if (address.reportValidity()) return change(null, address.value.trim());
++          return undefined;
++        })
++      );
++      const list = this.node("ul");
++      for (const row of rows) {
++        const entry = this.node("li");
++        entry.append(
++          row.address,
++          this.button("remove", () => change(row.id))
++        );
++        list.append(entry);
++      }
++      if (!rows.length) list.append(this.node("li", "empty"));
++      this.body.append(list);
++    }
++    this.view.senderAction = null;
++    focus?.focus();
 +  }
 +
 +  async recovery() {
@@ -51609,10 +51769,10 @@ index 00000000..8492eeef
 +};
 diff --git a/mailnews/base/prefs/content/am-jmap-sieve.js b/mailnews/base/prefs/content/am-jmap-sieve.js
 new file mode 100644
-index 00000000..428613ef
+index 00000000..27222e82
 --- /dev/null
 +++ b/mailnews/base/prefs/content/am-jmap-sieve.js
-@@ -0,0 +1,472 @@
+@@ -0,0 +1,478 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -51669,7 +51829,11 @@ index 00000000..428613ef
 +    renderScripts(list ?? []);
 +    setStatus("jmapSieveStatus", null);
 +    const root = parent.document.documentElement;
-+    if (root.jmapAction?.sender && root.jmapAction.key == view.server.key) {
++    if (
++      root.jmapAction?.sender &&
++      !root.jmapAction.list &&
++      root.jmapAction.key == view.server.key
++    ) {
 +      const { sender } = root.jmapAction;
 +      root.jmapAction = null;
 +      await prepareMoveRule(sender);
@@ -51753,7 +51917,9 @@ index 00000000..428613ef
 +  if (script && script.name != MANAGED_SCRIPT) {
 +    const { blob } = await client.download(script.blobId, { accountId, type: "application/sieve" });
 +    if (!JmapFilters.includesManaged(await blob.text())) {
-+      throw new Error(await document.l10n.formatValue("jmap-rule-managed"));
++      throw Object.assign(new Error(await document.l10n.formatValue("jmap-rule-managed")), {
++        managed: true,
++      });
 +    }
 +  }
 +  return state;
@@ -53044,10 +53210,10 @@ index 00000000..9800ca38
 +});
 diff --git a/mailnews/base/prefs/content/am-jmap.xhtml b/mailnews/base/prefs/content/am-jmap.xhtml
 new file mode 100644
-index 00000000..9e1f81c3
+index 00000000..9da897ed
 --- /dev/null
 +++ b/mailnews/base/prefs/content/am-jmap.xhtml
-@@ -0,0 +1,268 @@
+@@ -0,0 +1,272 @@
 +<?xml version="1.0"?>
 +
 +<!-- This Source Code Form is subject to the terms of the Mozilla Public
@@ -53152,6 +53318,8 @@ index 00000000..9e1f81c3
 +                data-l10n-id="jmap-page-masks" data-personal="Masks" hidden="hidden"></button>
 +        <button type="button" id="jmapTabSignIn" role="tab" aria-controls="jmapPageSignIn"
 +                data-l10n-id="jmap-page-signin"></button>
++        <button type="button" id="jmapTabSenders" role="tab" aria-controls="jmapPageSenders"
++                data-l10n-id="jmap-page-senders" data-personal="Senders" hidden="hidden"></button>
 +        <button type="button" id="jmapTabRecovery" role="tab" aria-controls="jmapPageRecovery"
 +                data-l10n-id="jmap-page-recovery" data-personal="Recovery" hidden="hidden"></button>
 +        <button type="button" id="jmapTabServer" role="tab" aria-controls="jmapPageServer"
@@ -53289,6 +53457,8 @@ index 00000000..9e1f81c3
 +          </details>
 +        </fieldset>
 +      </section>
++
++      <section id="jmapPageSenders" class="personal" role="tabpanel" aria-labelledby="jmapTabSenders" hidden="hidden"></section>
 +
 +      <section id="jmapPageRecovery" class="personal" role="tabpanel" aria-labelledby="jmapTabRecovery" hidden="hidden"></section>
 +
@@ -79126,10 +79296,10 @@ index 00000000..87253b13
 +});
 diff --git a/mailnews/protocols/jmap/test/live/test_live_settings_push.js b/mailnews/protocols/jmap/test/live/test_live_settings_push.js
 new file mode 100644
-index 00000000..d992e966
+index 00000000..bbc46bf3
 --- /dev/null
 +++ b/mailnews/protocols/jmap/test/live/test_live_settings_push.js
-@@ -0,0 +1,233 @@
+@@ -0,0 +1,248 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -79317,6 +79487,21 @@ index 00000000..d992e966
 +      id = result.created?.test?.id;
 +      Assert.ok(id);
 +      if (!first) await setAway(true);
++      const { JmapPersonal } = ChromeUtils.importESModule(
++        "resource:///modules/jmapserver/JmapPersonal.sys.mjs"
++      );
++      const api = new JmapPersonal(alice.server, client);
++      for (const type of ["BlockedSender", "SafeSender"]) {
++        const sender = "orders@example.org";
++        const entry = await api.changeSender(type, null, sender);
++        try {
++          Assert.ok((await api.list(type, "mail")).some(row => row.address == sender));
++          const current = await call("SieveScript/get", { ids: null });
++          Assert.equal(current.list.find(s => s.isActive)?.id, id);
++        } finally {
++          await api.changeSender(type, entry.id);
++        }
++      }
 +      const scripts = await call("SieveScript/get", { ids: null });
 +      Assert.equal(scripts.list.find(s => s.isActive)?.id, id);
 +      Assert.ok(scripts.list.some(s => s.name == "managed"));
