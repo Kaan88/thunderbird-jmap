@@ -32,7 +32,8 @@ if [ -f "$src/python/mozboot/mozboot/util.py" ]; then
   export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:?no Rust version found}"
 fi
 
-mach() { (cd "$src" && ./mach --no-interactive "$@"); }
+mach_prefix=()
+mach() { (cd "$src" && "${mach_prefix[@]}" ./mach --no-interactive "$@"); }
 
 case "$stage" in
   source)
@@ -169,11 +170,16 @@ case "$stage" in
       comm/mail/components/accountcreation/test/browser/browser_accountHubEmailJmapSignIn.js \
       comm/mail/components/jmapfiles/test/browser/browser_jmapFilesTab.js \
       comm/mail/components/jmapserver/test/browser/browser_jmapServerTab.js
-    run browser-jmap mochitest --headless \
+    # The GTK drag service needs a display even for synthetic drops.
+    if [ -z "${DISPLAY:-}" ]; then
+      mach_prefix=(xvfb-run -a)
+    fi
+    run browser-jmap mochitest \
       comm/calendar/test/browser/browser_jmapDragCopy.js \
       comm/mail/test/browser/account/browser_jmapSettings.js \
       comm/mail/test/browser/composition/browser_jmapAttachment.js \
       comm/mail/components/jmapserver/test/browser/browser_jmapServerSettings.js
+    mach_prefix=()
     echo "== ai-assistant"
     node --test "$repo"/ai-assistant/test/*.test.mjs | tee "$work/test-ai-assistant.log" || failed=1
     if [ "${#flaky[@]}" -gt 0 ]; then

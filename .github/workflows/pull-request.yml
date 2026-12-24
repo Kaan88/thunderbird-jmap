@@ -40,7 +40,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libgtk-3-0t64 libdbus-glib-1-2 libasound2t64 libx11-xcb1 libxtst6 libpci3
+            libgtk-3-0t64 libdbus-glib-1-2 libasound2t64 libx11-xcb1 libxtst6 libpci3 xvfb xauth
           name="sccache-$SCCACHE_VERSION-x86_64-unknown-linux-musl"
           cd "$RUNNER_TEMP"
           curl -fsSLO --retry 5 "https://github.com/mozilla/sccache/releases/download/$SCCACHE_VERSION/$name.tar.gz"
