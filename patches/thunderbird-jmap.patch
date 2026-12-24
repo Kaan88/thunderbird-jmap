@@ -811,10 +811,10 @@ index 8dd64538..452a457f 100644
 +jmap-calendar-unknown-timezone = “{ $title }” repeats in the time zone “{ $zone }”, which this calendar can’t store. Nothing was sent to the server. Choose another time zone for the event and try again.
 diff --git a/calendar/providers/jmap/CalJmapCalendar.sys.mjs b/calendar/providers/jmap/CalJmapCalendar.sys.mjs
 new file mode 100644
-index 00000000..148c8a70
+index 00000000..5a5060fa
 --- /dev/null
 +++ b/calendar/providers/jmap/CalJmapCalendar.sys.mjs
-@@ -0,0 +1,3070 @@
+@@ -0,0 +1,3099 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -1916,14 +1916,28 @@ index 00000000..148c8a70
 +    // Remembered here, as the event may only be sent after a restart. Also
 +    // when Undo or Redo adds an event again that nobody was told about:
 +    // after a restart nothing else says so.
-+    const noteIfUnnotified = () => {
-+      if (isMarked || (isOffline && item.id && this.#isUnnotifiedNew(item.id, carriedId))) {
-+        this.#setUnnotified(item.id, carriedId);
++    const noteIfUnnotified = (id = carriedId) => {
++      if (isMarked || (isOffline && item.id && this.#isUnnotifiedNew(item.id, id))) {
++        this.#setUnnotified(item.id, id);
 +      }
 +    };
 +    const existing = item.id && (await this.backingCalendar.getItem(item.id));
 +    if (!existing) {
-+      noteIfUnnotified();
++      let idNow = carriedId;
++      if (isOffline && item.id && !carriedId) {
++        // An item without an id, like the one Redo adds again after Undo of
++        // the adding. If its event is gone from this calendar, the item is
++        // stored with the id of that event: after a restart nothing else
++        // says which event it was, and one that is still in another calendar
++        // could not be put back for it (see #putBack).
++        const last = this.#idsOf(item.id, null).at(-1);
++        if (last && this.#goneUidOf(last) == item.id) {
++          item = item.isMutable ? item : item.clone();
++          item.setProperty(JMAP_ID_PROPERTY, last);
++          idNow = last;
++        }
++      }
++      noteIfUnnotified(idNow);
 +      if (isOffline && item.id) {
 +        this.#noteAddedAgain(item);
 +      }
@@ -2787,67 +2801,83 @@ index 00000000..148c8a70
 +    // what an item that waits to be sent was sent as before. An item that is
 +    // added is never an event that is shown: adding it would give back that
 +    // event, and Undo of the adding would delete it.
-+    let id =
-+      putBackId ??
-+      (isUndeleted || isPlayback ? await this.#eventIdOf(item.id, carriedId) : null);
++    let id = null;
 +    let found = null;
-+    if (!id && (unsure || isPlayback)) {
-+      // The only place where the server is asked by UID. For an item we sent
-+      // before, to see whether that arrived: the answer was lost (`unsure`),
-+      // or we stopped between the answer and storing it (it has a base then,
-+      // which only an event has that was created or read as the one of this
-+      // UID). It gets what the user changed since, never the whole item. Any
-+      // other event with this UID is someone else's: nothing is sent to it.
-+      found = await this.#findByUid(events, item.id);
-+      const here = found && this.#isHere(found) ? found : null;
-+      if (unsure) {
-+        const isAsSent = !!found && this.#isWhatWeSent(found, unsure.js);
-+        if (found && (!here || !isAsSent)) {
-+          // What we sent is in another calendar by now, and so gone from
-+          // here. Or the event is not what we sent: changed by someone, or
-+          // another one that got this UID while ours never arrived, and
-+          // nobody can tell which. It is read and shown as it is. What the
-+          // user changed here since it was sent is kept beside it, when the
-+          // item waits in the cache: see #createKept.
-+          const isChanged = Object.keys(
-+            toJSCalendarPatch(item, fromJSCalendar({ ...unsure.js, id: found.id }, this.superCalendar))
-+          ).some(name => name != "sequence");
-+          if (!isPlayback || !isChanged) {
-+            this.#setUnsure(item.id, null);
++    // Twice at most: see where it goes round.
++    for (let isSecondLook = false; ; isSecondLook = true) {
++      id =
++        putBackId ??
++        (isUndeleted || isPlayback ? await this.#eventIdOf(item.id, carriedId) : null);
++      const wasNoted = !!id;
++      if (!id && (unsure || isPlayback)) {
++        // The only place where the server is asked by UID. For an item we sent
++        // before, to see whether that arrived: the answer was lost (`unsure`),
++        // or we stopped between the answer and storing it (it has a base then,
++        // which only an event has that was created or read as the one of this
++        // UID). It gets what the user changed since, never the whole item. Any
++        // other event with this UID is someone else's: nothing is sent to it.
++        found = await this.#findByUid(events, item.id);
++        const here = found && this.#isHere(found) ? found : null;
++        if (unsure) {
++          const isAsSent = !!found && this.#isWhatWeSent(found, unsure.js);
++          if (found && (!here || !isAsSent)) {
++            // What we sent is in another calendar by now, and so gone from
++            // here. Or the event is not what we sent: changed by someone, or
++            // another one that got this UID while ours never arrived, and
++            // nobody can tell which. It is read and shown as it is. What the
++            // user changed here since it was sent is kept beside it, when the
++            // item waits in the cache: see #createKept.
++            const isChanged = Object.keys(
++              toJSCalendarPatch(
++                item,
++                fromJSCalendar({ ...unsure.js, id: found.id }, this.superCalendar)
++              )
++            ).some(name => name != "sequence");
++            if (!isPlayback || !isChanged) {
++              this.#setUnsure(item.id, null);
++            }
++            if (this.#notes.getMetaData(UNNOTIFIED_METADATA_PREFIX + item.id) == UNNOTIFIED_NEW) {
++              // Nothing waits to be created under this UID any more.
++              this.#notes.deleteMetaData(UNNOTIFIED_METADATA_PREFIX + item.id);
++            }
++            this.resetLog();
++            throw new UidConflictError(item.id, isPlayback && isChanged);
 +          }
-+          if (this.#notes.getMetaData(UNNOTIFIED_METADATA_PREFIX + item.id) == UNNOTIFIED_NEW) {
-+            // Nothing waits to be created under this UID any more.
-+            this.#notes.deleteMetaData(UNNOTIFIED_METADATA_PREFIX + item.id);
-+          }
++        } else if (here && (isChange || !this.#getBase(here.id))) {
++          // Someone else added it, or it was imported from an older copy. Get
++          // the server's version, which may be newer. A change of an event that
++          // is gone is never sent to the event that has its UID now.
 +          this.resetLog();
-+          throw new UidConflictError(item.id, isPlayback && isChanged);
++          throw new UidConflictError(item.id, isChange);
 +        }
-+      } else if (here && (isChange || !this.#getBase(here.id))) {
-+        // Someone else added it, or it was imported from an older copy. Get
-+        // the server's version, which may be newer. A change of an event that
-+        // is gone is never sent to the event that has its UID now.
-+        this.resetLog();
-+        throw new UidConflictError(item.id, isChange);
++        id = here?.id ?? null;
 +      }
-+      id = here?.id ?? null;
-+    }
-+    if (id && !putBackId) {
-+      // An earlier try reached the server, although its answer didn't reach us.
-+      if (unsure && !this.#getBase(id)) {
-+        this.#setBase(id, { ...unsure.js, id });
-+      }
-+      try {
-+        await this.#update(events, id, item, null, { isUnnotified });
-+      } catch (error) {
-+        if (error.type != "notFound") {
-+          throw error;
++      if (id && !putBackId) {
++        // An earlier try reached the server, although its answer didn't reach us.
++        if (unsure && !this.#getBase(id)) {
++          this.#setBase(id, { ...unsure.js, id });
 +        }
-+        // Deleted by someone else meanwhile, or moved to another calendar.
-+        // The user wants it back.
-+        this.#setGone(id);
-+        id = isChange ? null : await this.#putBack(events, item, carriedId);
-+        wasPutBack = !!id;
++        try {
++          await this.#update(events, id, item, null, { isUnnotified });
++        } catch (error) {
++          if (error.type != "notFound") {
++            throw error;
++          }
++          // Deleted by someone else meanwhile, or moved to another calendar.
++          // The user wants it back.
++          this.#setGone(id);
++          id = isChange ? null : await this.#putBack(events, item, carriedId);
++          wasPutBack = !!id;
++          if (!id && wasNoted && unsure && !isSecondLook) {
++            // The id was still noted for an event whose deletion arrived
++            // without an answer. What was sent for the item after that, without
++            // an answer too, may be there under another id: it is looked for
++            // as above, instead of being sent a second time.
++            continue;
++          }
++        }
 +      }
++      break;
 +    }
 +    if (id && wasPutBack) {
 +      item = await this.#afterPutBack(events, id, item, isPlayback);
@@ -2868,16 +2898,15 @@ index 00000000..148c8a70
 +          // with it: the mark of the event may be for the id it had before.
 +          // And the id the item had, for whoever still has that item.
 +          this.#setUnsure(item.id, { js, silent: isUnnotified, carried: carriedId ?? null });
-+        } else if (
-+          (isChange ||
-+            (isPlayback && (unsure || (carriedId && this.#goneUidOf(carriedId) == item.id)))) &&
-+          !isTemporary(error) &&
-+          !error.result
-+        ) {
-+          // The event this is a change of, or that Undo adds again, or that
-+          // we sent before, is gone from this calendar, but the account has
-+          // it or another one with its UID, so the server takes no second
-+          // one. The item would stay here for ever without being sent.
++        } else if ((isChange || isPlayback) && !isTemporary(error) && !error.result) {
++          // The server said no to an item that was kept for later. If the
++          // account has an event with its UID, that is why: the event this
++          // is a change of, or that Undo adds again, or that we sent before,
++          // is gone from this calendar and in another one, or someone else
++          // made one with this UID. The server takes no second one, and the
++          // item would stay here for ever without being sent. What the user
++          // has in it is kept as an event of its own (see #createKept), and
++          // the other event is left as it is.
 +          found = await this.#findByUid(events, item.id).catch(() => null);
 +          if (found) {
 +            this.#setUnsure(item.id, null);
@@ -10072,10 +10101,10 @@ index 00000000..c2fb7a8a
 \ No newline at end of file
 diff --git a/calendar/providers/jmap/test/test_jmapCalendarRandom.js b/calendar/providers/jmap/test/test_jmapCalendarRandom.js
 new file mode 100644
-index 00000000..c2285cfe
+index 00000000..19507a2d
 --- /dev/null
 +++ b/calendar/providers/jmap/test/test_jmapCalendarRandom.js
-@@ -0,0 +1,2015 @@
+@@ -0,0 +1,2052 @@
 +/* Any copyright is dedicated to the Public Domain.
 + * http://creativecommons.org/publicdomain/zero/1.0/ */
 +
@@ -12020,6 +12049,43 @@ index 00000000..c2285cfe
 +    { t: "delete", uid: "u1" },
 +    { t: "sync" },
 +    { t: "undo" },
++    { t: "undo" },
++  ],
++  // Seed 14172: a second event with the UID of u1 "E1 v0" was sent
++  redo_of_adding_after_lost_answers_to_creation_deletion_and_creation: [
++    { t: "lose" },
++    { t: "add", n: 1, uid: "u1", series: false, guests: false, silent: false, day: 9 },
++    { t: "delete", uid: "u1" },
++    { t: "lose" },
++    { t: "sync" },
++    { t: "fail" },
++    { t: "undo" },
++    { t: "lose" },
++    { t: "undo" },
++    { t: "redo" },
++  ],
++  // Seed 15740: u1 "E1 v0" is shown and not on the server
++  redo_while_unreachable_of_adding_an_event_that_was_moved_away_then_restart: [
++    { t: "fail" },
++    { t: "add", n: 1, uid: "u1", series: false, guests: true, silent: true, day: 13 },
++    { t: "sync" },
++    { t: "o-move", uid: "u1" },
++    { t: "undo" },
++    { t: "down" },
++    { t: "redo" },
++    { t: "restart" },
++  ],
++  // Seed 18935: u1 "E1 v0" is shown and not on the server
++  undo_offline_of_deleting_a_series_never_answered_that_was_moved_away: [
++    { t: "lose" },
++    { t: "add", n: 1, uid: "u1", series: true, guests: false, silent: false, day: 11 },
++    { t: "o-move", uid: "u1" },
++    { t: "delete", uid: "u1" },
++    { t: "undo" },
++    { t: "redo" },
++    { t: "add", n: 3, uid: "u3", series: false, guests: false, silent: false, day: 12 },
++    { t: "undo" },
++    { t: "offline" },
 +    { t: "undo" },
 +  ],
 +};
@@ -80327,10 +80393,10 @@ index 00000000..faad15e4
 +});
 diff --git a/mailnews/protocols/jmap/test/unit/test_jmap_oauth_flow.js b/mailnews/protocols/jmap/test/unit/test_jmap_oauth_flow.js
 new file mode 100644
-index 00000000..dd3b9af4
+index 00000000..cce9bad9
 --- /dev/null
 +++ b/mailnews/protocols/jmap/test/unit/test_jmap_oauth_flow.js
-@@ -0,0 +1,553 @@
+@@ -0,0 +1,625 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -80765,6 +80831,66 @@ index 00000000..dd3b9af4
 +});
 +
 +/**
++ * The address of the account is changed to another server. The tokens are
++ * not sent there before the user said so, and then they are.
++ */
++add_task(async function test_tokens_and_a_changed_address() {
++  const { signInAskedFor } = ChromeUtils.importESModule(
++    "resource:///modules/jmap/JmapAuth.sys.mjs"
++  );
++  const headers = { Authorization: `Bearer ${oAuth2Server.accessToken}` };
++  Assert.deepEqual(await getAuthHeaders(fakeServer), headers);
++  Assert.equal(prefBranch.getStringPref("jmap_auth_origin"), `https://${ISSUER}`);
++
++  const realPrompt = Services.prompt;
++  const questions = [];
++  let button = 1;
++  Services.prompt = {
++    QueryInterface: ChromeUtils.generateQI(["nsIPromptService"]),
++    confirmEx(parent, title, text, flags, button0, button1, button2) {
++      questions.push({ text, hasThird: !!button2 });
++      return button;
++    },
++  };
++  try {
++    prefBranch.setStringPref(
++      "jmap_session_url",
++      "https://other.test.test/jmap/session"
++    );
++    // What nobody asked for asks nobody, and gets nothing.
++    await Assert.rejects(
++      getAuthHeaders(fakeServer, { interactive: false }),
++      isAuthError
++    );
++    Assert.equal(questions.length, 0);
++    // "Cancel".
++    await Assert.rejects(getAuthHeaders(fakeServer), isAuthError);
++    Assert.equal(questions.length, 1);
++    Assert.ok(questions[0].text.includes("other.test.test"), questions[0].text);
++    Assert.ok(!questions[0].hasThird, "there is no password to enter");
++    await Assert.rejects(getAuthHeaders(fakeServer), isAuthError);
++    Assert.equal(questions.length, 1, "not asked again at once");
++
++    // The user begins something, and says that it is the same account.
++    signInAskedFor(fakeServer);
++    button = 0;
++    Assert.deepEqual(await getAuthHeaders(fakeServer), headers);
++    Assert.equal(questions.length, 2);
++    Assert.equal(
++      prefBranch.getStringPref("jmap_auth_origin"),
++      "https://other.test.test"
++    );
++    Assert.deepEqual(await getAuthHeaders(fakeServer), headers);
++    Assert.equal(questions.length, 2, "asked once");
++  } finally {
++    Services.prompt = realPrompt;
++    prefBranch.clearUserPref("jmap_session_url");
++    prefBranch.clearUserPref("jmap_auth_origin");
++    signInAskedFor(fakeServer);
++  }
++});
++
++/**
 + * E4. The primary password is not given. The account does not ask for it
 + * again at every sync. With its tokens in memory it needs no store at all.
 + * (As before, the first request then leads to the sign-in page.)
@@ -80876,6 +81002,18 @@ index 00000000..dd3b9af4
 +    asked = 0;
 +    Assert.deepEqual(await getAuthHeaders(fakeServer), headers);
 +    Assert.equal(asked, 0);
++
++    // As after a restart, and this time the primary password is given when
++    // it is asked for: the saved sign-in is read and used, without a page.
++    await token.logout();
++    OAuth2TestUtils.forgetObjects();
++    signInAskedFor(fakeServer);
++    asked = 0;
++    answer = LoginTestUtils.primaryPassword.primaryPassword;
++    const given = getAuthHeaders(fakeServer);
++    Assert.equal(await outcomeOf(given), "token", "no sign-in page");
++    Assert.deepEqual(await given, headers);
++    Assert.equal(asked, 1, "asked for the primary password once");
 +  } finally {
 +    MockExternalProtocolService.cleanup();
 +    answer = LoginTestUtils.primaryPassword.primaryPassword;
