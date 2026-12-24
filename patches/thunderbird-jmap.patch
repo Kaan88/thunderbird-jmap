@@ -379,7 +379,7 @@ index 47775056..3f05a256 100644
 +  },
  };
 diff --git a/calendar/base/src/CalCachedCalendar.sys.mjs b/calendar/base/src/CalCachedCalendar.sys.mjs
-index a05b0ce1..c487e05f 100644
+index a05b0ce1..ee8bc5a9 100644
 --- a/calendar/base/src/CalCachedCalendar.sys.mjs
 +++ b/calendar/base/src/CalCachedCalendar.sys.mjs
 @@ -122,6 +122,10 @@ export function calCachedCalendar(uncachedCalendar) {
@@ -737,14 +737,16 @@ index a05b0ce1..c487e05f 100644
            }
          }
        }
-@@ -1034,7 +1158,12 @@ calCachedCalendar.prototype = {
+@@ -1034,7 +1158,14 @@ calCachedCalendar.prototype = {
  
    async deleteOfflineItem(item) {
      /* We do not delete the item from the cache, as we will need it when reconciling the cache content and the server content. */
 -    return this.mCachedCalendar.QueryInterface(Ci.calIOfflineStorage).deleteOfflineItem(item);
 +    return this._withOfflineLock(item.id, async () => {
 +      // Lets the provider refuse an item that is not the one in the cache.
-+      await this.mUncachedCalendar.wrappedJSObject?.onOfflineDelete?.(item);
++      if ((await this.mUncachedCalendar.wrappedJSObject?.onOfflineDelete?.(item)) === false) {
++        return;
++      }
 +      this._countOfflineChange(item.id);
 +      return this.mCachedCalendar.QueryInterface(Ci.calIOfflineStorage).deleteOfflineItem(item);
 +    });
@@ -925,10 +927,10 @@ index 8dd64538..a3a63375 100644
 +jmap-calendar-sync-before-move = Sync “{ $title }” before moving it to another calendar.
 diff --git a/calendar/providers/jmap/CalJmapCalendar.sys.mjs b/calendar/providers/jmap/CalJmapCalendar.sys.mjs
 new file mode 100644
-index 00000000..549119fb
+index 00000000..2c8bb102
 --- /dev/null
 +++ b/calendar/providers/jmap/CalJmapCalendar.sys.mjs
-@@ -0,0 +1,2100 @@
+@@ -0,0 +1,2119 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -1189,6 +1191,18 @@ index 00000000..549119fb
 +  }
 +  own.calendar = item.calendar;
 +  return own;
++}
++
++// A transaction may hold a modified occurrence whose parent is still the
++// series from before that edit. Compare both sides as complete snapshots.
++function seriesOf(item) {
++  if (!item?.parentItem || item.parentItem == item) {
++    return item;
++  }
++  const parent = item.parentItem.clone();
++  parent.recurrenceInfo.modifyException(item, false);
++  dropUnchangedException(parent, item.recurrenceId);
++  return parent;
 +}
 +
 +export class CalJmapCalendar extends cal.provider.BaseClass {
@@ -1710,7 +1724,7 @@ index 00000000..549119fb
 +      parent.recurrenceInfo.modifyException(newItem, false);
 +      isPlainAgain = dropUnchangedException(parent, newItem.recurrenceId);
 +    }
-+    const oldParent = oldItem ? (oldItem.parentItem ?? oldItem) : null;
++    const oldParent = seriesOf(oldItem);
 +
 +    const { stored, record } = await this.#checked(parent, oldParent);
 +    const jmapId = record.live;
@@ -1782,7 +1796,9 @@ index 00000000..549119fb
 +  async onOfflineDelete(item) {
 +    const parent = item.parentItem ?? item;
 +    if (!(await this.backingCalendar.getItem(parent.id))) {
-+      return;
++      // Redo after the offline add was already removed. Writing a flag
++      // for a missing row would hide the next series with the same UID.
++      return false;
 +    }
 +    try {
 +      const { record, stored } = await this.#checked(parent);
@@ -2046,6 +2062,11 @@ index 00000000..549119fb
 +        this.resetLog();
 +        this.#records.finish(record);
 +      } else {
++        if (js) {
++          // Creation established a new base. The snapshot for rejoining
++          // an existing event predates any queued edits sent at creation.
++          delete record.added;
++        }
 +        this.#records.finish(record, js && { ...sent, id: js.id });
 +      }
 +      return;
@@ -2691,7 +2712,7 @@ index 00000000..549119fb
 +      parent.recurrenceInfo.modifyException(newItem, false);
 +      dropUnchangedException(parent, newItem.recurrenceId);
 +    }
-+    const oldParent = oldItem ? (oldItem.parentItem ?? oldItem) : null;
++    const oldParent = seriesOf(oldItem);
 +
 +    const { record, stored } = await this.#checked(parent, oldParent);
 +    const events = await this.#typeClient();
@@ -9846,10 +9867,10 @@ index 00000000..c9d023b6
 +});
 diff --git a/calendar/providers/jmap/test/test_jmapCalendarRandom.js b/calendar/providers/jmap/test/test_jmapCalendarRandom.js
 new file mode 100644
-index 00000000..9c1c2dfe
+index 00000000..62e9fef9
 --- /dev/null
 +++ b/calendar/providers/jmap/test/test_jmapCalendarRandom.js
-@@ -0,0 +1,2348 @@
+@@ -0,0 +1,2393 @@
 +/* Any copyright is dedicated to the Public Domain.
 + * http://creativecommons.org/publicdomain/zero/1.0/ */
 +
@@ -11498,6 +11519,51 @@ index 00000000..9c1c2dfe
 + * are written here, with the same checks as the random ones.
 + */
 +const ONCE_FAILED = {
++  // Seed 14221
++  deleting_an_absent_series_does_not_hide_its_replacement: [
++    { t: "lose" },
++    { t: "add", n: 3, uid: "u3", series: true, guests: true, silent: true, day: 9 },
++    { t: "delete", uid: "u3" },
++    { t: "offline" },
++    { t: "undo" },
++    { t: "undo" },
++    { t: "redo" },
++    { t: "delete", uid: "u3" },
++    { t: "redo" },
++    { t: "o-replace", uid: "u3", n: 9 },
++  ],
++  // Seed 16772
++  undo_after_lost_exclusion_compares_the_edited_date: [
++    { t: "lose" },
++    { t: "add", n: 1, uid: "u1", series: true, guests: false, silent: false, day: 14 },
++    { t: "take-out", uid: "u1", day: 9 },
++    { t: "lose" },
++    { t: "sync" },
++    { t: "edit-occ", uid: "u1", day: 11, value: 4 },
++    { t: "undo" },
++  ],
++  // Seed 24198
++  undo_an_exception_after_the_series_gets_its_id: [
++    { t: "lose" },
++    { t: "lose" },
++    { t: "add", n: 4, uid: "u4", series: true, guests: false, silent: false, day: 12 },
++    { t: "take-out", uid: "u4", day: 11 },
++    { t: "sync" },
++    { t: "edit-occ", uid: "u4", day: 13, value: 7 },
++    { t: "undo" },
++  ],
++  // Seed 28187
++  lost_creation_establishes_the_base_for_undo_of_a_date: [
++    { t: "add", n: 1, uid: "u1", series: true, guests: false, silent: false, day: 12 },
++    { t: "delete", uid: "u1" },
++    { t: "offline" },
++    { t: "undo" },
++    { t: "lose" },
++    { t: "edit-occ", uid: "u1", day: 11, value: 10 },
++    { t: "online" },
++    { t: "sync" },
++    { t: "undo" },
++  ],
 +  // A failed move must not delete the source before the destination exists.
 +  move_before_the_destination_answers: [{ t: "account", seed: 80 }],
 +  // Seed 10311
