@@ -35368,10 +35368,10 @@ index 00000000..60200a14
 +});
 diff --git a/mail/components/jmapserver/test/browser/browser_jmapServerSettings.js b/mail/components/jmapserver/test/browser/browser_jmapServerSettings.js
 new file mode 100644
-index 00000000..a69eb375
+index 00000000..800d7e99
 --- /dev/null
 +++ b/mail/components/jmapserver/test/browser/browser_jmapServerSettings.js
-@@ -0,0 +1,581 @@
+@@ -0,0 +1,585 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -35438,9 +35438,11 @@ index 00000000..a69eb375
 + * What the tests do with the settings page.
 + *
 + * @param {Document} doc - The page.
-+ * @returns {object}
++ * @returns {Promise<object>}
 + */
-+function paneOf(doc) {
++async function paneOf(doc) {
++  await wait(() => !doc.getElementById("jmapTabServer").hidden, "Server page available");
++  doc.getElementById("jmapTabServer").click();
 +  const win = doc.defaultView;
 +  const id = name => doc.getElementById(name);
 +  const l10n = name => id(name).dataset.l10nId;
@@ -35476,7 +35478,7 @@ index 00000000..a69eb375
 +
 +add_task(async function test_key_field() {
 +  const { tab, doc } = await openAccountSettings(server);
-+  const { win, id, l10n, field, done, click, type } = paneOf(doc);
++  const { win, id, l10n, field, done, click, type } = await paneOf(doc);
 +
 +  Assert.equal(
 +    l10n("jmapServerReason"),
@@ -35613,7 +35615,7 @@ index 00000000..a69eb375
 +
 +add_task(async function test_a_key_is_for_the_address_that_is_shown() {
 +  const { tab, doc } = await openAccountSettings(server);
-+  const { win, id, l10n, field, done, click, type } = paneOf(doc);
++  const { win, id, l10n, field, done, click, type } = await paneOf(doc);
 +  const address = id("jmapSessionUrl");
 +  const stored = () => server.getStringValue("jmap_session_url");
 +  const realPrompt = Services.prompt;
@@ -35658,9 +35660,11 @@ index 00000000..a69eb375
 +    // An address that can't be used is typed, then the key. Going on to
 +    // the key saves the page, as every change does: the address is refused,
 +    // and the field shows the one in use again, which the key is for.
++    id("jmapTabConnection").click();
 +    address.focus();
 +    address.select();
 +    EventUtils.sendString("mail.test.invalid/jmap", win);
++    click("jmapTabServer");
 +    await type(KEY);
 +    Assert.equal(alerts.length, 1, "it is said that it can't be used");
 +    Assert.equal(stored(), fake.sessionUrl, "it is not stored");
@@ -35689,7 +35693,7 @@ index 00000000..a69eb375
 +
 +add_task(async function test_it_is_said_when_the_server_was_not_asked() {
 +  const { tab, doc } = await openAccountSettings(server);
-+  const { id, l10n, done, click, type } = paneOf(doc);
++  const { id, l10n, done, click, type } = await paneOf(doc);
 +  const { removeKey } = JmapServerAdmin;
 +  registerCleanupFunction(() => {
 +    fake.mode = "stalwart";
@@ -35751,7 +35755,7 @@ index 00000000..a69eb375
 +  const second = makeServerAccount(fake, { role: "user" });
 +  second.account.addIdentity(MailServices.accounts.createIdentity());
 +  let { tab, doc } = await openAccountSettings(server);
-+  let { id, l10n, click } = paneOf(doc);
++  let { id, l10n, click } = await paneOf(doc);
 +  const buttons = () =>
 +    ["jmapServerKeySave", "jmapServerCheck"].map(name => id(name).disabled);
 +  registerCleanupFunction(() => fake.release());
@@ -35766,7 +35770,7 @@ index 00000000..a69eb375
 +
 +  // The other account is chosen meanwhile.
 +  ({ tab, doc } = await openAccountSettings(second.server));
-+  ({ id, l10n, click } = paneOf(doc));
++  ({ id, l10n, click } = await paneOf(doc));
 +  await wait(
 +    () => buttons().every(disabled => !disabled),
 +    "its buttons can be used"
@@ -35802,7 +35806,7 @@ index 00000000..a69eb375
 +    const second = makeServerAccount(fake, { role: "user" });
 +    second.account.addIdentity(MailServices.accounts.createIdentity());
 +    let { tab, doc } = await openAccountSettings(server);
-+    let { id, l10n, click } = paneOf(doc);
++    let { id, l10n, click } = await paneOf(doc);
 +    const buttons = () =>
 +      ["jmapServerKeySave", "jmapServerCheck"].map(name => id(name).disabled);
 +    registerCleanupFunction(() => fake.release());
@@ -35817,10 +35821,10 @@ index 00000000..a69eb375
 +
 +    // The other account, and back.
 +    ({ tab, doc } = await openAccountSettings(second.server));
-+    ({ id, l10n, click } = paneOf(doc));
++    ({ id, l10n, click } = await paneOf(doc));
 +    await wait(() => buttons().every(disabled => !disabled), "its own buttons");
 +    ({ tab, doc } = await openAccountSettings(server));
-+    ({ id, l10n, click } = paneOf(doc));
++    ({ id, l10n, click } = await paneOf(doc));
 +    await wait(
 +      () => l10n("jmapServerKeyStatus") == "jmap-server-checking",
 +      "it is said that the check still runs"
@@ -43706,16 +43710,17 @@ index 566bbee8..c3ec6ee6 100644
      "prompts",
      "search",
 diff --git a/mail/locales/en-US/messenger/accountManager.ftl b/mail/locales/en-US/messenger/accountManager.ftl
-index 04e0ed6c..f74fface 100644
+index 04e0ed6c..64dfc79c 100644
 --- a/mail/locales/en-US/messenger/accountManager.ftl
 +++ b/mail/locales/en-US/messenger/accountManager.ftl
-@@ -49,3 +49,40 @@ panel-manage-spam = Manage spam
+@@ -49,3 +49,41 @@ panel-manage-spam = Manage spam
  # Variables:
  # $account (String) - The account name.
  spam-settings-alert-message = Problem detected with the spam settings for { $account }. Would you like to review them before saving the changes?
 +
 +# Title of the JMAP account settings panel (vacation, filters, quota).
-+jmap-panel-title = JMAP Settings
++jmap-panel-standard = JMAP
++jmap-panel-stalwart = Stalwart
 +
 +## JMAP account settings: sign-in method (OAuth2 with Stalwart).
 +
@@ -44799,16 +44804,22 @@ index c67413e1..67cf2c1c 100644
  
 diff --git a/mail/locales/en-US/messenger/preferences/am-jmap.ftl b/mail/locales/en-US/messenger/preferences/am-jmap.ftl
 new file mode 100644
-index 00000000..02c7fed2
+index 00000000..3d695405
 --- /dev/null
 +++ b/mail/locales/en-US/messenger/preferences/am-jmap.ftl
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,96 @@
 +# This Source Code Form is subject to the terms of the Mozilla Public
 +# License, v. 2.0. If a copy of the MPL was not distributed with this
 +# file, You can obtain one at http://mozilla.org/MPL/2.0/.
 +
-+jmap-pane-title = JMAP Settings
-+jmap-pane-header = JMAP Settings
++jmap-settings-standard = JMAP
++jmap-settings-stalwart = Stalwart
++jmap-page-connection = Connection
++jmap-page-filters = Filters
++jmap-page-vacation = Out of office
++jmap-page-signin = Password & sign-in
++jmap-page-server = Server
++jmap-script-source = Sieve script
 +jmap-connection-legend = Connection
 +jmap-session-url-label = Session URL:
 +# $url (String) - What was typed as the session URL.
@@ -44921,10 +44932,10 @@ index 8a6e5738..61eb9fa2 100644
  ["browser_offlineSettings.js"]
 diff --git a/mail/test/browser/account/browser_jmapSettings.js b/mail/test/browser/account/browser_jmapSettings.js
 new file mode 100644
-index 00000000..66a47f0c
+index 00000000..abea19bd
 --- /dev/null
 +++ b/mail/test/browser/account/browser_jmapSettings.js
-@@ -0,0 +1,610 @@
+@@ -0,0 +1,650 @@
 +/* Any copyright is dedicated to the Public Domain.
 + * http://creativecommons.org/publicdomain/zero/1.0/ */
 +
@@ -45534,6 +45545,46 @@ index 00000000..66a47f0c
 +  } finally {
 +    MailServices.accounts.removeAccount(imap, false);
 +  }
++});
++
++add_task(async function test_account_pages() {
++  const [first, second] = reset();
++  first.supportsAccount = (capability, id) => capability == "urn:stalwart:jmap" && id == "a1";
++  second.supportsAccount = () => false;
++  await open_advanced_settings(async tab => {
++    const doc = await show(tab, 0);
++    const id = name => doc.getElementById(name);
++    await ready(doc);
++    await wait(() => !id("jmapTabServer").hidden, "the account supports Stalwart");
++    Assert.equal(doc.querySelector("h1").dataset.l10nId, "jmap-settings-stalwart");
++    const connection = id("jmapTabConnection");
++    Assert.equal(connection.getAttribute("aria-selected"), "true");
++    const push = id("jmapPushEnabled").checked;
++    connection.focus();
++    EventUtils.synthesizeKey("KEY_End", {}, doc.defaultView);
++    Assert.equal(doc.activeElement, id("jmapTabServer"));
++    Assert.ok(BrowserTestUtils.isVisible(id("jmapServerAdmin")));
++    Assert.ok(!BrowserTestUtils.isVisible(id("jmapConnection")));
++    EventUtils.synthesizeKey("KEY_Home", {}, doc.defaultView);
++    Assert.equal(doc.activeElement, connection);
++    id("jmapTabFilters").click();
++    Assert.ok(BrowserTestUtils.isVisible(id("jmapSieve")));
++    id("jmapTabVacation").click();
++    Assert.ok(BrowserTestUtils.isVisible(id("jmapVacation")));
++    Assert.equal(id("jmapPushEnabled").checked, push);
++    id("jmapServerKey").value = "not-a-key";
++    await show(tab, 1);
++    await ready(doc);
++    Assert.equal(id("jmapServerKey").value, "");
++    Assert.ok(id("jmapTabServer").hidden);
++    Assert.equal(doc.querySelector("h1").dataset.l10nId, "jmap-settings-standard");
++    Assert.ok(BrowserTestUtils.isVisible(id("jmapConnection")));
++    for (const button of doc.querySelectorAll('[role="tab"]')) {
++      const panel = id(button.getAttribute("aria-controls"));
++      Assert.equal(panel.getAttribute("aria-labelledby"), button.id);
++      Assert.equal(panel.hidden, button != connection);
++    }
++  });
 +});
 diff --git a/mail/test/browser/composition/browser4.toml b/mail/test/browser/composition/browser4.toml
 index 42d26571..58ab3215 100644
@@ -49759,7 +49810,7 @@ index 767cccc4..c50c8e25 100644
 +  "jmap",
 +]
 diff --git a/mailnews/base/prefs/content/AccountManager.js b/mailnews/base/prefs/content/AccountManager.js
-index ad8a63c3..4342e889 100644
+index ad8a63c3..be2b76ad 100644
 --- a/mailnews/base/prefs/content/AccountManager.js
 +++ b/mailnews/base/prefs/content/AccountManager.js
 @@ -1842,6 +1842,14 @@ var gAccountTree = {
@@ -49769,7 +49820,7 @@ index ad8a63c3..4342e889 100644
 +        // JMAP accounts: vacation responder, Sieve filters, quota, push.
 +        if (server.type == "jmap") {
 +          panels.push({
-+            string: await document.l10n.formatValue("jmap-panel-title"),
++            string: await document.l10n.formatValue("jmap-panel-standard"),
 +            src: "am-jmap.xhtml",
 +          });
 +        }
@@ -49777,52 +49828,323 @@ index ad8a63c3..4342e889 100644
          // Add the synchronization/diskspace panel?
          if (server.type != "im") {
            // EWS looks like a special case here, but really it's just that
-diff --git a/mailnews/base/prefs/content/am-jmap.js b/mailnews/base/prefs/content/am-jmap.js
+@@ -1941,6 +1949,20 @@ var gAccountTree = {
+           kidtreeitem.setAttribute("PageTag", panel.src);
+           kidtreeitem._account = account;
+           kidtreeitem.id = `${accountKey}/${panel.src}`;
++          if (panel.src == "am-jmap.xhtml") {
++            // Use only an existing session. Opening the settings of a
++            // different account must not prompt this one to sign in.
++            const { JmapAccountRegistry } = ChromeUtils.importESModule(
++              "resource:///modules/jmap/JmapAccountRegistry.sys.mjs"
++            );
++            JmapAccountRegistry.cachedClient(server.key)?.then(async client => {
++              const id = client.getAccountId("urn:ietf:params:jmap:mail");
++              if (client.supportsAccount("urn:stalwart:jmap", id)) {
++                const label = await document.l10n.formatValue("jmap-panel-stalwart");
++                kidtreecell.textContent = kidtreeitem.title = label;
++              }
++            }).catch(() => {});
++          }
+         }
+         treeitem.id = accountKey;
+         // Load the 'open' state of the account from XULStore.json.
+diff --git a/mailnews/base/prefs/content/am-jmap-pages.js b/mailnews/base/prefs/content/am-jmap-pages.js
 new file mode 100644
-index 00000000..5f7cc012
+index 00000000..2276cf25
 --- /dev/null
-+++ b/mailnews/base/prefs/content/am-jmap.js
-@@ -0,0 +1,1475 @@
++++ b/mailnews/base/prefs/content/am-jmap-pages.js
+@@ -0,0 +1,79 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 +
-+/* import-globals-from am-prefs.js */
-+/* import-globals-from amUtils.js */
++/* import-globals-from am-jmap.js */
 +
-+/**
-+ * Account settings pane for JMAP accounts: sign-in method, quota, push, vacation responder
-+ * and Sieve filter scripts.
-+ */
++const JmapPages = {
++  init() {
++    this.tabs = Array.from(document.querySelectorAll("#jmapTabs button"));
++    for (const tab of this.tabs) {
++      tab.addEventListener("click", () => this.select(tab));
++      tab.addEventListener("keydown", event => {
++        const visible = this.tabs.filter(button => !button.hidden);
++        const here = visible.indexOf(tab);
++        const direction = getComputedStyle(tab).direction == "rtl" ? -1 : 1;
++        const next = {
++          Home: 0,
++          End: visible.length - 1,
++          ArrowLeft: here - direction,
++          ArrowRight: here + direction,
++        }[event.key];
++        if (typeof next == "number" && !event.altKey && !event.ctrlKey) {
++          event.preventDefault();
++          const button = visible[(next + visible.length) % visible.length];
++          this.select(button);
++          button.focus();
++        }
++      });
++    }
++  },
 +
-+var { MailServices } = ChromeUtils.importESModule(
-+  "resource:///modules/MailServices.sys.mjs"
-+);
++  select(current) {
++    for (const tab of this.tabs) {
++      tab.tabIndex = tab == current ? 0 : -1;
++      tab.setAttribute("aria-selected", tab == current);
++      document.getElementById(tab.getAttribute("aria-controls")).hidden = tab != current;
++    }
++  },
 +
-+const CAP = {
-+  Mail: "urn:ietf:params:jmap:mail",
-+  Vacation: "urn:ietf:params:jmap:vacationresponse",
-+  Sieve: "urn:ietf:params:jmap:sieve",
-+  Quota: "urn:ietf:params:jmap:quota",
++  reset() {
++    this.select(this.tabs[0]);
++    this.showStalwart(false);
++  },
++
++  showStalwart(supported) {
++    const server = document.getElementById("jmapTabServer");
++    server.hidden = !supported;
++    if (!supported && server.tabIndex == 0) {
++      this.select(this.tabs[0]);
++    }
++    const name = supported ? "jmap-settings-stalwart" : "jmap-settings-standard";
++    document.l10n.setAttributes(document.getElementById("jmapTitle"), name);
++    document.l10n.setAttributes(document.querySelector("title"), name);
++  },
 +};
 +
-+/** @type {nsIMsgIncomingServer} */
-+var gServer = null;
-+/**
-+ * Name of the script Stalwart generates from its mail rules and the vacation
-+ * response. It can't be edited or deleted.
-+ */
-+const MANAGED_SCRIPT = "managed";
++async function updatePageTitle(view, supported) {
++  const account = MailServices.accounts.findAccountForServer(view.server);
++  const row = parent.document.getElementById(account?.key + "/am-jmap.xhtml");
++  if (row) {
++    const label = await parent.document.l10n.formatValue(
++      supported ? "jmap-panel-stalwart" : "jmap-panel-standard"
++    );
++    if (view == gView) {
++      row.querySelector(".name").textContent = row.title = label;
++    }
++  }
++}
++
++async function loadPages(view) {
++  const client = await getJsClient(view.server);
++  if (view != gView) {
++    return;
++  }
++  const id = client?.getAccountId(CAP.Mail);
++  const supported = !!id && !!client.supportsAccount?.("urn:stalwart:jmap", id);
++  JmapPages.showStalwart(supported);
++  await updatePageTitle(view, supported);
++}
+diff --git a/mailnews/base/prefs/content/am-jmap-server.js b/mailnews/base/prefs/content/am-jmap-server.js
+new file mode 100644
+index 00000000..8492eeef
+--- /dev/null
++++ b/mailnews/base/prefs/content/am-jmap-server.js
+@@ -0,0 +1,194 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++/* import-globals-from am-jmap.js */
++
++// Server administration: the admin API key, and why there is or is no
++// Server tab. The key is only ever handed to JmapServerAdmin, which keeps it
++// in the password store. This page never reads it back: it shows whether
++// one is saved, not what it is.
++
++const SERVER_TAB_TOPIC = "jmap-server-tab-changed";
 +
 +/**
-+ * What the page shows. The page stays loaded when the user selects another
-+ * account, so answers can arrive for the account shown before. Each time the
-+ * page is filled there is a new object: code that waited for something may only
-+ * touch the page if this is still the same one.
++ * The accounts (by the key of their server) for which something begun here
++ * still runs: a check, or a change of the key. Kept by account, not by what
++ * is shown: the page shows another account meanwhile, and this one again.
 + *
-+ * @type {?{server: nsIMsgIncomingServer}}
++ * @type {Set<string>}
 + */
-+var gView = null;
++const gServerBusy = new Set();
++
++/** @returns {object} JmapServerAdmin. */
++function getServerAdmin() {
++  return ChromeUtils.importESModule(
++    "resource:///modules/jmapserver/JmapServerAdmin.sys.mjs"
++  ).JmapServerAdmin;
++}
++
++/** Say whether a key is saved and why the Server tab is shown or not. */
++async function loadServerAdmin({ keepStatus = false } = {}) {
++  const view = gView;
++  const field = document.getElementById("jmapServerKey");
++  const isBusy = gServerBusy.has(view.server.key);
++  if (!keepStatus) {
++    // Typed for the account shown before.
++    field.value = "";
++    // What was begun for this account before another was shown still runs.
++    setStatus("jmapServerKeyStatus", isBusy ? "jmap-server-checking" : null);
++  }
++  // The buttons follow what is shown: off while something begun here runs
++  // for this account, whatever runs for the account shown before.
++  for (const id of ["jmapServerKeySave", "jmapServerCheck"]) {
++    document.getElementById(id).disabled = isBusy;
++  }
++  const admin = getServerAdmin();
++  const state = admin.state(view.server);
++  document.l10n.setAttributes(
++    document.getElementById("jmapServerReason"),
++    state.shown
++      ? `jmap-server-reason-shown-${state.via == "key" ? "key" : "signin"}`
++      : `jmap-server-reason-${
++          [
++            "unlicensed",
++            "no-key",
++            "key-other-origin",
++            "key-refused",
++            "key-no-metrics",
++            "not-stalwart",
++            "other-origin",
++          ].includes(state.reason)
++            ? state.reason
++            : "unknown"
++        }`
++  );
++  const keyStatus = await admin.keyStatus(view.server);
++  if (view != gView) {
++    return;
++  }
++  document.l10n.setAttributes(
++    document.getElementById("jmapServerKeyState"),
++    `jmap-server-key-state-${keyStatus}`
++  );
++  document.getElementById("jmapServerKeyRemove").disabled =
++    gServerBusy.has(view.server.key) || keyStatus == "none";
++}
++
++/** What went wrong with the key, by the code of the error. */
++const SERVER_KEY_FAILURES = {
++  "key-invalid": "jmap-server-key-invalid",
++  "key-kept": "jmap-server-key-kept",
++};
++
++/**
++ * Run something for the Server tab of the account shown, with its buttons
++ * off meanwhile.
++ *
++ * @param {Function} task - Gets the server. It can return the id of a
++ *   message that says what did not work.
++ * @param {string} [doneId] - The message when it worked.
++ */
++async function serverAdminTask(task, doneId = null) {
++  const { server } = gView;
++  const { key } = server;
++  if (gServerBusy.has(key)) {
++    return;
++  }
++  gServerBusy.add(key);
++  for (const id of [
++    "jmapServerKeySave",
++    "jmapServerKeyRemove",
++    "jmapServerCheck",
++  ]) {
++    document.getElementById(id).disabled = true;
++  }
++  setStatus("jmapServerKeyStatus", "jmap-server-checking");
++  let failedId = null;
++  try {
++    failedId = (await task(server)) ?? null;
++  } catch (e) {
++    // Its message is made of fixed words: nothing of the key is in it.
++    console.error(e?.code ?? "The admin API key could not be changed");
++    failedId = SERVER_KEY_FAILURES[e?.code] ?? "jmap-server-key-failed";
++  }
++  gServerBusy.delete(key);
++  if (gView?.server?.key != key) {
++    // Another account is shown now. Its buttons are its own.
++    return;
++  }
++  setStatus("jmapServerKeyStatus", failedId ?? doneId, undefined, !!failedId);
++  await loadServerAdmin({ keepStatus: true });
++}
++
++/**
++ * A key is for the server the page names, and "Check again" asks that one.
++ * While the field shows an address that is not the saved one, nothing is
++ * saved or sent. (The account manager saves the page at every change, but
++ * not while one of its own checks fails.)
++ *
++ * @returns {boolean} Whether the session URL shown is the one in use.
++ */
++function isSessionUrlSaved() {
++  if (
++    document.getElementById("jmapSessionUrl").value.trim() ==
++    (gView.server.getStringValue("jmap_session_url") || "")
++  ) {
++    return true;
++  }
++  setStatus(
++    "jmapServerKeyStatus",
++    "jmap-server-address-not-saved",
++    undefined,
++    true
++  );
++  return false;
++}
++
++function saveServerKey(event) {
++  event.preventDefault();
++  const field = document.getElementById("jmapServerKey");
++  const key = field.value;
++  // Out of the page before anything else happens.
++  field.value = "";
++  if (!key.trim()) {
++    setStatus("jmapServerKeyStatus", "jmap-server-key-empty", undefined, true);
++    return;
++  }
++  if (!isSessionUrlSaved()) {
++    return;
++  }
++  serverAdminTask(async server => {
++    await getServerAdmin().setKey(server, key);
++    return (await getServerAdmin().ask(server))
++      ? null
++      : "jmap-server-key-saved-not-asked";
++  }, "jmap-server-key-saved");
++}
++
++function removeServerKey() {
++  document.getElementById("jmapServerKey").value = "";
++  serverAdminTask(async server => {
++    await getServerAdmin().removeKey(server);
++  }, "jmap-server-key-removed");
++}
++
++function checkServerTab() {
++  if (!isSessionUrlSaved()) {
++    return;
++  }
++  serverAdminTask(
++    async server =>
++      (await getServerAdmin().ask(server)) ? null : "jmap-server-not-asked",
++    "jmap-server-checked"
++  );
++}
++
++var gServerTabObserver = {
++  QueryInterface: ChromeUtils.generateQI(["nsIObserver"]),
++  observe(subject, topic, serverKey) {
++    if (gView?.server?.key == serverKey) {
++      loadServerAdmin({ keepStatus: true });
++    }
++  },
++};
+diff --git a/mailnews/base/prefs/content/am-jmap-sieve.js b/mailnews/base/prefs/content/am-jmap-sieve.js
+new file mode 100644
+index 00000000..27d6f16a
+--- /dev/null
++++ b/mailnews/base/prefs/content/am-jmap-sieve.js
+@@ -0,0 +1,367 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++/* import-globals-from am-jmap.js */
 +
 +/**
 + * The open Sieve editor, if any. `script` is null for a new script.
@@ -49832,840 +50154,12 @@ index 00000000..5f7cc012
 +var gEditor = null;
 +
 +/**
-+ * Get the shared JS JMAP client for a server.
-+ *
-+ * @param {nsIMsgIncomingServer} server
-+ * @returns {Promise<object>}
++ * Name of the script Stalwart generates from its mail rules and the vacation
++ * response. It can't be edited or deleted.
 + */
-+async function connect(server) {
-+  const { JmapAccountRegistry } = ChromeUtils.importESModule(
-+    "resource:///modules/jmap/JmapAccountRegistry.sys.mjs"
-+  );
-+  return JmapAccountRegistry.getClient(server.key);
-+}
++const MANAGED_SCRIPT = "managed";
 +
-+/**
-+ * Get the shared JS JMAP client for a server (null if unavailable).
-+ *
-+ * @param {nsIMsgIncomingServer} server
-+ * @returns {Promise<?object>}
-+ */
-+async function getJsClient(server) {
-+  try {
-+    return await connect(server);
-+  } catch (e) {
-+    console.warn("JMAP: JS client unavailable", e);
-+    return null;
-+  }
-+}
 +
-+/**
-+ * Get the XPCOM IJmapClient for a server.
-+ *
-+ * @param {nsIMsgIncomingServer} server
-+ * @returns {?IJmapClient}
-+ */
-+function getXpcomClient(server) {
-+  try {
-+    return server.QueryInterface(Ci.IJmapIncomingServer).getProtocolClient();
-+  } catch (e) {
-+    return null;
-+  }
-+}
-+/**
-+ * Wrap an IJmapOperationListener call in a promise.
-+ *
-+ * @param {Function} fn - Called with the listener.
-+ * @returns {Promise<any>} Parsed JSON result.
-+ */
-+function xpcomOperation(fn) {
-+  return new Promise((resolve, reject) => {
-+    fn({
-+      QueryInterface: ChromeUtils.generateQI(["IJmapOperationListener"]),
-+      onSuccess(result) {
-+        try {
-+          resolve(result ? JSON.parse(result) : null);
-+        } catch (e) {
-+          resolve(result);
-+        }
-+      },
-+      onFailure(status, message) {
-+        reject(new Error(message || `JMAP error 0x${status.toString(16)}`));
-+      },
-+    });
-+  });
-+}
-+
-+/**
-+ * Call a JMAP method.
-+ *
-+ * @param {nsIMsgIncomingServer} server
-+ * @param {string} method - e.g. "VacationResponse/get".
-+ * @param {object} args - Method arguments (without accountId).
-+ * @param {string} capability - Capability for the accountId lookup.
-+ * @param {?string} [expectedKey] - The account the page was filled from, see
-+ *   `checkAccount`.
-+ * @returns {Promise<object>} The method response arguments.
-+ */
-+async function jmapCall(server, method, args, capability, expectedKey = null) {
-+  if (!expectedKey && method.endsWith("/set")) {
-+    // Nothing on the page was loaded from an account yet.
-+    throw new Error("The account is not known yet. Reopen the settings.");
-+  }
-+  const client = await connect(server);
-+  const accountId = checkAccount(client, capability, expectedKey);
-+  const response = await client.call(method, { accountId, ...args }, {
-+    using: [capability],
-+  });
-+  if (response.method == "error" || response.name == "error") {
-+    // (The client throws these itself, with the type.)
-+    const error = new Error(response.args?.description || response.args?.type);
-+    error.type = response.args?.type;
-+    throw error;
-+  }
-+  return response.args;
-+}
-+
-+/**
-+ * Identifies a JMAP account. The same id can be used on another server, or
-+ * for another user of the same one.
-+ *
-+ * @param {object} client - The JS JMAP client.
-+ * @param {string} capability
-+ * @returns {string}
-+ */
-+function accountKey(client, capability) {
-+  const { JmapAccountRegistry } = ChromeUtils.importESModule(
-+    "resource:///modules/jmap/JmapAccountRegistry.sys.mjs"
-+  );
-+  return JmapAccountRegistry.accountOf({
-+    client,
-+    accountId: client.getAccountId(capability) ?? client.getAccountId(CAP.Mail),
-+  });
-+}
-+
-+/**
-+ * Get the JMAP account for a capability. Signing in can replace the session
-+ * while the page still shows data of another JMAP account. That must not be
-+ * saved to this one, where the same ids can exist.
-+ *
-+ * @param {object} client - The JS JMAP client.
-+ * @param {string} capability
-+ * @param {?string} [expectedKey] - The `accountKey` the data was loaded from.
-+ * @returns {string} The account id.
-+ */
-+function checkAccount(client, capability, expectedKey = null) {
-+  const key = accountKey(client, capability);
-+  if (expectedKey && (!key || key != expectedKey)) {
-+    throw new Error(
-+      "You are now signed in to another account. Reopen the settings."
-+    );
-+  }
-+  return client.getAccountId(capability) ?? client.getAccountId(CAP.Mail);
-+}
-+
-+/**
-+ * @param {nsIMsgIncomingServer} server
-+ * @param {string} capability
-+ * @returns {Promise<string>} See `accountKey`.
-+ */
-+async function currentAccountKey(server, capability) {
-+  return accountKey(await connect(server), capability);
-+}
-+
-+/**
-+ * The last change sent for each thing that can be saved.
-+ *
-+ * @type {Map<string, Promise>}
-+ */
-+const gSaves = new Map();
-+
-+/**
-+ * Save something once earlier saves of the same thing are done, so that an
-+ * older version can't arrive last.
-+ *
-+ * @param {string} key
-+ * @param {Function} task
-+ * @returns {Promise<any>} The result of the task.
-+ */
-+function saveInOrder(key, task) {
-+  const save = savesDone(key).then(task);
-+  gSaves.set(key, save);
-+  return save;
-+}
-+
-+/**
-+ * @param {string} key
-+ * @returns {Promise<void>} Resolved after the running saves, also failed ones.
-+ */
-+async function savesDone(key) {
-+  try {
-+    await gSaves.get(key);
-+  } catch (e) {
-+    // Reported by whoever saved.
-+  }
-+}
-+
-+/**
-+ * Whether the session advertises a capability (true if unknown).
-+ *
-+ * @param {nsIMsgIncomingServer} server
-+ * @param {string} capability
-+ * @returns {Promise<boolean>}
-+ */
-+async function supports(server, capability) {
-+  const client = await getJsClient(server);
-+  if (!client) {
-+    return true;
-+  }
-+  try {
-+    return client.supports(capability);
-+  } catch (e) {
-+    return true;
-+  }
-+}
-+
-+function setStatus(id, l10nId, args, isError = false) {
-+  const el = document.getElementById(id);
-+  if (!l10nId) {
-+    el.textContent = "";
-+    el.removeAttribute("data-l10n-id");
-+    return;
-+  }
-+  document.l10n.setAttributes(el, l10nId, args);
-+  el.classList.toggle("error", isError);
-+}
-+
-+function setErrorStatus(id, error) {
-+  console.error(error);
-+  setStatus(id, "jmap-error", { message: String(error?.message ?? error) }, true);
-+}
-+
-+// ---------------------------------------------------------------------------
-+// Account manager hooks.
-+
-+function onPreInit(account) {
-+  gServer = account.incomingServer;
-+}
-+
-+/**
-+ * @param {nsIMsgIncomingServer} server
-+ * @returns {boolean}
-+ */
-+function isPushEnabled(server) {
-+  return Services.prefs.getBoolPref(
-+    `mail.server.${server.key}.jmap_push_enabled`,
-+    Services.prefs.getBoolPref("mail.jmap.push.enabled", true)
-+  );
-+}
-+
-+function onInit() {
-+  gView = { server: gServer };
-+  document.getElementById("jmapPushEnabled").checked = isPushEnabled(gServer);
-+  setStatus("jmapRestoreStatus", null);
-+  document.getElementById("jmapSessionUrl").value =
-+    gServer.getStringValue("jmap_session_url") || "";
-+
-+  // Typed for the account shown before.
-+  document.getElementById("jmapSignInPassword").value = "";
-+  document.getElementById("jmapSignInTotp").value = "";
-+  closeEditor();
-+  renderScripts([]);
-+
-+  loadServerAdmin();
-+  loadSignIn();
-+  loadQuota();
-+  loadVacation();
-+  loadSieve();
-+}
-+
-+function onSave() {
-+  const push = document.getElementById("jmapPushEnabled").checked;
-+  let changed = push != isPushEnabled(gServer);
-+  gServer.setBoolValue("jmap_push_enabled", push);
-+  const field = document.getElementById("jmapSessionUrl");
-+  const sessionUrl = field.value.trim();
-+  const stored = gServer.getStringValue("jmap_session_url") || "";
-+  // The rule of the connection itself: what it would refuse is not stored.
-+  // An empty field means the address that goes with the server name.
-+  const { assertSecureUrl, getWellKnownSessionUrl } =
-+    ChromeUtils.importESModule("resource:///modules/jmap/JmapClient.sys.mjs");
-+  let address = sessionUrl;
-+  let isUsable = false;
-+  try {
-+    address ||= getWellKnownSessionUrl(gServer.hostname);
-+    assertSecureUrl(address, "sessionUrl");
-+    isUsable = true;
-+  } catch (e) {}
-+  if (!isUsable) {
-+    // For example without https:// in front. It is not stored, so say so,
-+    // and show the address that is still used: what is entered below (an
-+    // admin API key) is for the server this field names.
-+    field.value = stored;
-+    Services.prompt.alert(
-+      window,
-+      null,
-+      new Localization(
-+        ["messenger/preferences/am-jmap.ftl"],
-+        true
-+      ).formatValueSync("jmap-session-url-invalid", { url: address })
-+    );
-+  }
-+  if (isUsable && sessionUrl != stored) {
-+    changed = true;
-+    // Note the address used so far, so that this counts as a change of it:
-+    // what is stored may then be of another account.
-+    ChromeUtils.importESModule(
-+      "resource:///modules/jmap/JmapAccountRegistry.sys.mjs"
-+    ).JmapAccountRegistry.loginChanges(gServer);
-+    try {
-+      gServer.QueryInterface(Ci.IJmapIncomingServer).jmapSessionUrl =
-+        sessionUrl;
-+    } catch (e) {
-+      gServer.setStringValue("jmap_session_url", sessionUrl);
-+    }
-+    if (!gServer.getStringValue("jmap_mail_account")) {
-+      // What is stored for this account was never matched to one on a server,
-+      // and the new address may lead to another. See UNKNOWN_ACCOUNT in
-+      // JmapXPCOMClient.sys.mjs.
-+      gServer.setStringValue("jmap_mail_account", "?");
-+    }
-+  }
-+  if (changed) {
-+    // The user changed how the account connects: a question about its
-+    // sign-in that was dismissed before is asked again.
-+    ChromeUtils.importESModule(
-+      "resource:///modules/jmap/JmapAuth.sys.mjs"
-+    ).signInAskedFor(gServer);
-+    getAccountServices().reconnect(gServer);
-+  }
-+  if (isUsable && sessionUrl != stored) {
-+    // Whether the server offers a sign-in was asked at the address before.
-+    loadSignIn();
-+  }
-+}
-+
-+/** @returns {object} JmapAccountServices. */
-+function getAccountServices() {
-+  return ChromeUtils.importESModule(
-+    "resource:///modules/jmap/JmapAccountServices.sys.mjs"
-+  ).JmapAccountServices;
-+}
-+
-+/** Add removed address books and calendars again. */
-+async function restoreRemoved() {
-+  const view = gView;
-+  const button = document.getElementById("jmapRestoreButton");
-+  button.disabled = true;
-+  setStatus("jmapRestoreStatus", "jmap-loading");
-+  try {
-+    await getAccountServices().restoreRemoved(view.server);
-+    if (view == gView) {
-+      setStatus("jmapRestoreStatus", "jmap-restore-done");
-+    }
-+  } catch (e) {
-+    if (view == gView) {
-+      setErrorStatus("jmapRestoreStatus", e);
-+    }
-+  } finally {
-+    button.disabled = false;
-+  }
-+}
-+
-+// ---------------------------------------------------------------------------
-+// Sign-in (OAuth2 with Stalwart).
-+
-+/** Whether discovery found a usable OAuth2 server. */
-+var gOAuthAvailable = false;
-+/** Counts the checks for that: only the answer to the newest one is used. */
-+var gSignInLoads = 0;
-+/** Whether a sign-in or sign-out is running. */
-+var gSignInBusy = false;
-+
-+/**
-+ * Import the JMAP OAuth helper module.
-+ *
-+ * @returns {object} JmapOAuth.
-+ */
-+function getJmapOAuth() {
-+  return ChromeUtils.importESModule(
-+    "resource:///modules/jmap/JmapOAuth.sys.mjs"
-+  ).JmapOAuth;
-+}
-+
-+/**
-+ * Update the current-method label and the button states.
-+ */
-+function updateSignInUI() {
-+  const oauth = gServer.authMethod == Ci.nsMsgAuthMethod.OAuth2;
-+  document.l10n.setAttributes(
-+    document.getElementById("jmapSignInMethod"),
-+    oauth ? "jmap-signin-method-oauth" : "jmap-signin-method-password"
-+  );
-+  document.getElementById("jmapSignInButton").disabled =
-+    gSignInBusy || !gOAuthAvailable;
-+  document.getElementById("jmapPasswordSignInButton").disabled =
-+    gSignInBusy || !gOAuthAvailable;
-+  document.getElementById("jmapSignOutButton").disabled =
-+    gSignInBusy || !oauth;
-+  document.getElementById("jmapSignInUnavailable").hidden =
-+    gOAuthAvailable || gSignInBusy;
-+}
-+
-+/**
-+ * Fill in the registration help and check whether the server offers OAuth2.
-+ */
-+async function loadSignIn() {
-+  const view = gView;
-+  const load = ++gSignInLoads;
-+  let JmapOAuth;
-+  try {
-+    JmapOAuth = getJmapOAuth();
-+  } catch (e) {
-+    console.warn("JMAP: OAuth module unavailable", e);
-+    document.getElementById("jmapSignIn").hidden = true;
-+    return;
-+  }
-+
-+  const help = JmapOAuth.registrationHelp();
-+  document.getElementById("jmapOAuthClientId").textContent = help.clientId;
-+  document.getElementById("jmapOAuthRedirectUris").textContent =
-+    help.redirectUris.join("\n");
-+  document.getElementById("jmapOAuthScopes").textContent =
-+    help.scopes.join(", ");
-+
-+  gOAuthAvailable = false;
-+  gSignInBusy = true;
-+  updateSignInUI();
-+  setStatus("jmapSignInStatus", "jmap-signin-checking");
-+  let available = false;
-+  let error = null;
-+  try {
-+    // The address in use: an account without one of its own has the one
-+    // that goes with its server name.
-+    const sessionUrl = ChromeUtils.importESModule(
-+      "resource:///modules/jmap/JmapAuth.sys.mjs"
-+    ).sessionUrlOf(view.server);
-+    available = !!sessionUrl && !!(await JmapOAuth.discover(sessionUrl));
-+  } catch (e) {
-+    error = e;
-+  }
-+  if (view != gView || load != gSignInLoads) {
-+    // Another account is shown, or the address was changed meanwhile.
-+    return;
-+  }
-+  gOAuthAvailable = available;
-+  gSignInBusy = !!gSignInAbort;
-+  if (error) {
-+    setErrorStatus("jmapSignInStatus", error);
-+  } else {
-+    setStatus("jmapSignInStatus", null);
-+  }
-+  updateSignInUI();
-+}
-+/**
-+ * Run an OAuth operation with progress and error reporting.
-+ *
-+ * @param {string} progressId - l10n id shown while running.
-+ * @param {string} doneId - l10n id shown on success.
-+ * @param {Function} fn - Async operation, called with the server.
-+ * @param {Function} [onError] - Called with the error; returns true if it
-+ *   showed its own message.
-+ * @param {Function} [onDone] - Updates the page afterwards.
-+ */
-+async function runSignInOperation(
-+  progressId,
-+  doneId,
-+  fn,
-+  onError,
-+  onDone = loadMissing
-+) {
-+  const view = gView;
-+  gSignInBusy = true;
-+  updateSignInUI();
-+  setStatus("jmapSignInStatus", progressId);
-+  try {
-+    await fn(view.server);
-+    forgetCachedSignInValues(view.server);
-+    if (view == gView) {
-+      setStatus("jmapSignInStatus", doneId);
-+      onDone();
-+    }
-+  } catch (e) {
-+    if (view != gView) {
-+      console.error(e);
-+    } else if (e?.name == "AbortError") {
-+      setStatus("jmapSignInStatus", "jmap-signin-cancelled");
-+    } else if (onError?.(e)) {
-+      // Handled.
-+    } else {
-+      setErrorStatus("jmapSignInStatus", e);
-+    }
-+  } finally {
-+    gSignInBusy = false;
-+    updateSignInUI();
-+  }
-+}
-+
-+/**
-+ * Show what could not be loaded before, but keep what the user may be editing.
-+ * Saving that checks the account.
-+ */
-+function loadMissing() {
-+  loadQuota();
-+  if (document.getElementById("jmapVacation").disabled) {
-+    loadVacation();
-+  }
-+  if (!gEditor) {
-+    loadSieve();
-+  }
-+}
-+
-+/** Show nothing of the account. Loading it would mean signing in again. */
-+function clearAccountData() {
-+  // Answers can still be on the way.
-+  gView = { server: gView.server };
-+  document.getElementById("jmapQuotaList").replaceChildren();
-+  document.getElementById("jmapVacation").disabled = true;
-+  fillVacation({});
-+  document.getElementById("jmapSieve").disabled = true;
-+  closeEditor();
-+  renderScripts([]);
-+  for (const id of ["jmapQuotaStatus", "jmapVacationStatus", "jmapSieveStatus"]) {
-+    setStatus(id, null);
-+  }
-+  // Its buttons were those of the view before.
-+  loadServerAdmin({ keepStatus: true });
-+}
-+
-+/**
-+ * The account manager keeps the values of every pane it has shown and writes
-+ * them all back on OK. Drop the cached sign-in values so that a Server
-+ * Settings pane opened earlier does not undo the change just made.
-+ *
-+ * @param {nsIMsgIncomingServer} incomingServer
-+ */
-+function forgetCachedSignInValues(incomingServer) {
-+  try {
-+    const account =
-+      MailServices.accounts.findAccountForServer(incomingServer);
-+    const values = parent.getValueArrayFor?.(account);
-+    const server = values?.server;
-+    if (!server) {
-+      return;
-+    }
-+    for (const slot of Object.keys(server)) {
-+      if (slot == "authMethod" || slot.startsWith("oauth2.")) {
-+        delete server[slot];
-+      }
-+    }
-+  } catch (e) {
-+    console.error(e);
-+  }
-+}
-+
-+// Sign-in in the browser gives up after this long.
-+const SIGN_IN_TIMEOUT_MS = 10 * 60 * 1000;
-+let gSignInAbort = null;
-+
-+async function signIn() {
-+  gSignInAbort = new AbortController();
-+  const timer = setTimeout(() => gSignInAbort?.abort(), SIGN_IN_TIMEOUT_MS);
-+  document.getElementById("jmapSignInCancelButton").hidden = false;
-+  try {
-+    await runSignInOperation(
-+      "jmap-signin-progress",
-+      "jmap-signin-done",
-+      server =>
-+        getJmapOAuth().setupServer(server, { signal: gSignInAbort.signal })
-+    );
-+  } finally {
-+    clearTimeout(timer);
-+    gSignInAbort = null;
-+    document.getElementById("jmapSignInCancelButton").hidden = true;
-+  }
-+}
-+
-+// Messages for JmapSignInError codes.
-+const PASSWORD_SIGN_IN_ERRORS = {
-+  mfaRequired: "jmap-signin-totp-required",
-+  badCode: "jmap-signin-totp-invalid",
-+  failure: "jmap-signin-password-failure",
-+  unavailable: "jmap-signin-password-unavailable",
-+};
-+
-+/**
-+ * Sign in with the password (and optional two-factor code) through the
-+ * server's own login API, without a browser.
-+ *
-+ * @param {Event} [event]
-+ */
-+async function signInWithPassword(event) {
-+  const view = gView;
-+  event?.preventDefault();
-+  if (gSignInBusy) {
-+    return;
-+  }
-+  const passwordInput = document.getElementById("jmapSignInPassword");
-+  const totpInput = document.getElementById("jmapSignInTotp");
-+  const totpDetails = document.getElementById("jmapSignInTotpDetails");
-+  const password = passwordInput.value;
-+  if (!password) {
-+    passwordInput.focus();
-+    return;
-+  }
-+  const totp = (totpDetails.open && totpInput.value.trim()) || null;
-+
-+  gSignInAbort = new AbortController();
-+  const timer = setTimeout(() => gSignInAbort?.abort(), SIGN_IN_TIMEOUT_MS);
-+  let focusTotp = false;
-+  try {
-+    await runSignInOperation(
-+      "jmap-signin-password-progress",
-+      "jmap-signin-done",
-+      async server => {
-+        await getJmapOAuth().signInWithPassword(server, {
-+          password,
-+          totp,
-+          signal: gSignInAbort.signal,
-+        });
-+        if (view != gView) {
-+          return;
-+        }
-+        // Signed in: don't keep the password in the page any longer. On
-+        // failure it stays, so a requested code can be added without
-+        // typing the password again.
-+        passwordInput.value = "";
-+        totpInput.value = "";
-+        totpDetails.open = false;
-+      },
-+      e => {
-+        const l10nId = PASSWORD_SIGN_IN_ERRORS[e?.code];
-+        if (!l10nId) {
-+          return false;
-+        }
-+        console.warn(`JMAP: password sign-in failed: ${e.code}`);
-+        setStatus("jmapSignInStatus", l10nId, undefined, true);
-+        if (e.code == "mfaRequired" || e.code == "badCode") {
-+          focusTotp = true;
-+        }
-+        return true;
-+      }
-+    );
-+  } finally {
-+    clearTimeout(timer);
-+    gSignInAbort = null;
-+  }
-+  if (view != gView) {
-+    return;
-+  }
-+  if (focusTotp) {
-+    totpDetails.open = true;
-+    totpInput.select();
-+    totpInput.focus();
-+  } else if (!passwordInput.disabled) {
-+    passwordInput.focus();
-+  }
-+}
-+
-+function cancelSignIn() {
-+  gSignInAbort?.abort();
-+}
-+
-+function signOut() {
-+  return runSignInOperation(
-+    "jmap-signin-signing-out",
-+    "jmap-signin-signed-out",
-+    server => getJmapOAuth().signOut(server),
-+    null,
-+    clearAccountData
-+  );
-+}
-+
-+// ---------------------------------------------------------------------------
-+// Quota.
-+
-+function formatBytes(n) {
-+  const units = ["B", "KB", "MB", "GB", "TB"];
-+  let i = 0;
-+  while (n >= 1024 && i < units.length - 1) {
-+    n /= 1024;
-+    i++;
-+  }
-+  return `${n.toFixed(i ? 1 : 0)} ${units[i]}`;
-+}
-+
-+async function loadQuota() {
-+  const view = gView;
-+  const { server } = view;
-+  const list = document.getElementById("jmapQuotaList");
-+  list.replaceChildren();
-+  setStatus("jmapQuotaStatus", "jmap-loading");
-+  try {
-+    let quotas;
-+    const xpcom = getXpcomClient(server);
-+    if (xpcom) {
-+      const result = await xpcomOperation(l => xpcom.getQuota(l));
-+      quotas = result?.list ?? result;
-+    } else {
-+      quotas = (await supports(server, CAP.Quota))
-+        ? (await jmapCall(server, "Quota/get", { ids: null }, CAP.Quota)).list
-+        : null;
-+    }
-+    if (view != gView) {
-+      return;
-+    }
-+    if (!Array.isArray(quotas) || !quotas.length) {
-+      setStatus("jmapQuotaStatus", "jmap-quota-unsupported");
-+      return;
-+    }
-+    setStatus("jmapQuotaStatus", null);
-+    for (const q of quotas) {
-+      const row = document.createElement("li");
-+      const label = document.createElement("span");
-+      const meter = document.createElement("progress");
-+      const isOctets = (q.resourceType ?? "octets") == "octets";
-+      const fmt = v => (isOctets ? formatBytes(v) : String(v));
-+      label.textContent = `${q.name || q.resourceType || ""}: ${fmt(
-+        q.used ?? 0
-+      )}${q.hardLimit ? " / " + fmt(q.hardLimit) : ""}`;
-+      if (q.hardLimit) {
-+        meter.max = q.hardLimit;
-+        meter.value = q.used ?? 0;
-+      } else {
-+        meter.hidden = true;
-+      }
-+      row.append(label, meter);
-+      list.appendChild(row);
-+    }
-+  } catch (e) {
-+    if (view == gView) {
-+      setErrorStatus("jmapQuotaStatus", e);
-+    }
-+  }
-+}
-+
-+// ---------------------------------------------------------------------------
-+// Vacation responder (RFC 8621 section 8).
-+
-+function toLocalInput(utcDate) {
-+  if (!utcDate) {
-+    return "";
-+  }
-+  const d = new Date(utcDate);
-+  const pad = n => String(n).padStart(2, "0");
-+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(
-+    d.getDate()
-+  )}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
-+}
-+
-+function fromLocalInput(value) {
-+  return value ? new Date(value).toISOString().replace(/\.\d{3}Z$/, "Z") : null;
-+}
-+
-+function fillVacation(v) {
-+  document.getElementById("jmapVacationEnabled").checked = !!v.isEnabled;
-+  document.getElementById("jmapVacationSubject").value = v.subject ?? "";
-+  document.getElementById("jmapVacationText").value = v.textBody ?? "";
-+  document.getElementById("jmapVacationHtml").value = v.htmlBody ?? "";
-+  document.getElementById("jmapVacationFrom").value = toLocalInput(v.fromDate);
-+  document.getElementById("jmapVacationTo").value = toLocalInput(v.toDate);
-+}
-+
-+async function loadVacation() {
-+  const view = gView;
-+  const box = document.getElementById("jmapVacation");
-+  // Saving a form that is not filled in would clear the reply on the server.
-+  box.disabled = true;
-+  fillVacation({});
-+  setStatus("jmapVacationStatus", "jmap-loading");
-+  try {
-+    if (!(await supports(view.server, CAP.Vacation))) {
-+      if (view == gView) {
-+        setStatus("jmapVacationStatus", "jmap-vacation-unsupported");
-+      }
-+      return;
-+    }
-+    await savesDone(`vacation ${view.server.key}`);
-+    const account = await currentAccountKey(view.server, CAP.Vacation);
-+    const { list } = await jmapCall(
-+      view.server,
-+      "VacationResponse/get",
-+      { ids: ["singleton"] },
-+      CAP.Vacation,
-+      account
-+    );
-+    if (view != gView) {
-+      return;
-+    }
-+    view.vacationAccount = account;
-+    fillVacation(list?.[0] ?? {});
-+    box.disabled = false;
-+    setStatus("jmapVacationStatus", null);
-+  } catch (e) {
-+    if (view == gView) {
-+      setErrorStatus("jmapVacationStatus", e);
-+    }
-+  }
-+}
-+
-+async function saveVacation() {
-+  const view = gView;
-+  setStatus("jmapVacationStatus", "jmap-saving");
-+  try {
-+    const html = document.getElementById("jmapVacationHtml").value;
-+    const patch = {
-+      isEnabled: document.getElementById("jmapVacationEnabled").checked,
-+      subject: document.getElementById("jmapVacationSubject").value || null,
-+      textBody: document.getElementById("jmapVacationText").value || null,
-+      htmlBody: html || null,
-+      fromDate: fromLocalInput(
-+        document.getElementById("jmapVacationFrom").value
-+      ),
-+      toDate: fromLocalInput(document.getElementById("jmapVacationTo").value),
-+    };
-+    const result = await saveInOrder(`vacation ${view.server.key}`, () =>
-+      jmapCall(
-+        view.server,
-+        "VacationResponse/set",
-+        { update: { singleton: patch } },
-+        CAP.Vacation,
-+        view.vacationAccount
-+      )
-+    );
-+    const err = result?.notUpdated?.singleton;
-+    if (err) {
-+      throw new Error(err.description || err.type);
-+    }
-+    if (view == gView) {
-+      setStatus("jmapVacationStatus", "jmap-saved");
-+    }
-+  } catch (e) {
-+    reportFailedSave(view, "jmapVacationStatus", e);
-+  }
-+}
-+
-+/**
-+ * Report that something was not saved. If the user has selected another
-+ * account meanwhile, there is no place for it on the page.
-+ *
-+ * @param {object} view - The `gView` it was saved from.
-+ * @param {string} id - Id of the status element.
-+ * @param {Error} error
-+ */
-+function reportFailedSave(view, id, error) {
-+  if (view == gView) {
-+    setErrorStatus(id, error);
-+    return;
-+  }
-+  console.error(error);
-+  Services.prompt.alert(
-+    window,
-+    view.server.prettyName,
-+    String(error?.message ?? error)
-+  );
-+}
-+// ---------------------------------------------------------------------------
 +// Sieve scripts (RFC 9661).
 +
 +async function loadSieve() {
@@ -51013,198 +50507,909 @@ index 00000000..5f7cc012
 +    }
 +  }
 +}
+diff --git a/mailnews/base/prefs/content/am-jmap-signin.js b/mailnews/base/prefs/content/am-jmap-signin.js
+new file mode 100644
+index 00000000..eee54dea
+--- /dev/null
++++ b/mailnews/base/prefs/content/am-jmap-signin.js
+@@ -0,0 +1,317 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 +
-+// ---------------------------------------------------------------------------
-+// Server administration: the admin API key, and why there is or is no
-+// Server tab. The key is only ever handed to JmapServerAdmin, which keeps it
-+// in the password store. This page never reads it back: it shows whether
-+// one is saved, not what it is.
++/* import-globals-from am-jmap.js */
 +
-+const SERVER_TAB_TOPIC = "jmap-server-tab-changed";
++// Sign-in (OAuth2 with Stalwart).
++
++/** Whether discovery found a usable OAuth2 server. */
++var gOAuthAvailable = false;
++/** Counts the checks for that: only the answer to the newest one is used. */
++var gSignInLoads = 0;
++/** Whether a sign-in or sign-out is running. */
++var gSignInBusy = false;
 +
 +/**
-+ * The accounts (by the key of their server) for which something begun here
-+ * still runs: a check, or a change of the key. Kept by account, not by what
-+ * is shown: the page shows another account meanwhile, and this one again.
++ * Import the JMAP OAuth helper module.
 + *
-+ * @type {Set<string>}
++ * @returns {object} JmapOAuth.
 + */
-+const gServerBusy = new Set();
-+
-+/** @returns {object} JmapServerAdmin. */
-+function getServerAdmin() {
++function getJmapOAuth() {
 +  return ChromeUtils.importESModule(
-+    "resource:///modules/jmapserver/JmapServerAdmin.sys.mjs"
-+  ).JmapServerAdmin;
++    "resource:///modules/jmap/JmapOAuth.sys.mjs"
++  ).JmapOAuth;
 +}
 +
-+/** Say whether a key is saved and why the Server tab is shown or not. */
-+async function loadServerAdmin({ keepStatus = false } = {}) {
-+  const view = gView;
-+  const field = document.getElementById("jmapServerKey");
-+  const isBusy = gServerBusy.has(view.server.key);
-+  if (!keepStatus) {
-+    // Typed for the account shown before.
-+    field.value = "";
-+    // What was begun for this account before another was shown still runs.
-+    setStatus("jmapServerKeyStatus", isBusy ? "jmap-server-checking" : null);
-+  }
-+  // The buttons follow what is shown: off while something begun here runs
-+  // for this account, whatever runs for the account shown before.
-+  for (const id of ["jmapServerKeySave", "jmapServerCheck"]) {
-+    document.getElementById(id).disabled = isBusy;
-+  }
-+  const admin = getServerAdmin();
-+  const state = admin.state(view.server);
++/**
++ * Update the current-method label and the button states.
++ */
++function updateSignInUI() {
++  const oauth = gServer.authMethod == Ci.nsMsgAuthMethod.OAuth2;
 +  document.l10n.setAttributes(
-+    document.getElementById("jmapServerReason"),
-+    state.shown
-+      ? `jmap-server-reason-shown-${state.via == "key" ? "key" : "signin"}`
-+      : `jmap-server-reason-${
-+          [
-+            "unlicensed",
-+            "no-key",
-+            "key-other-origin",
-+            "key-refused",
-+            "key-no-metrics",
-+            "not-stalwart",
-+            "other-origin",
-+          ].includes(state.reason)
-+            ? state.reason
-+            : "unknown"
-+        }`
++    document.getElementById("jmapSignInMethod"),
++    oauth ? "jmap-signin-method-oauth" : "jmap-signin-method-password"
 +  );
-+  const keyStatus = await admin.keyStatus(view.server);
++  document.getElementById("jmapSignInButton").disabled =
++    gSignInBusy || !gOAuthAvailable;
++  document.getElementById("jmapPasswordSignInButton").disabled =
++    gSignInBusy || !gOAuthAvailable;
++  document.getElementById("jmapSignOutButton").disabled =
++    gSignInBusy || !oauth;
++  document.getElementById("jmapSignInUnavailable").hidden =
++    gOAuthAvailable || gSignInBusy;
++}
++
++/**
++ * Fill in the registration help and check whether the server offers OAuth2.
++ */
++async function loadSignIn() {
++  const view = gView;
++  const load = ++gSignInLoads;
++  let JmapOAuth;
++  try {
++    JmapOAuth = getJmapOAuth();
++  } catch (e) {
++    console.warn("JMAP: OAuth module unavailable", e);
++    document.getElementById("jmapSignIn").hidden = true;
++    return;
++  }
++
++  const help = JmapOAuth.registrationHelp();
++  document.getElementById("jmapOAuthClientId").textContent = help.clientId;
++  document.getElementById("jmapOAuthRedirectUris").textContent =
++    help.redirectUris.join("\n");
++  document.getElementById("jmapOAuthScopes").textContent =
++    help.scopes.join(", ");
++
++  gOAuthAvailable = false;
++  gSignInBusy = true;
++  updateSignInUI();
++  setStatus("jmapSignInStatus", "jmap-signin-checking");
++  let available = false;
++  let error = null;
++  try {
++    // The address in use: an account without one of its own has the one
++    // that goes with its server name.
++    const sessionUrl = ChromeUtils.importESModule(
++      "resource:///modules/jmap/JmapAuth.sys.mjs"
++    ).sessionUrlOf(view.server);
++    available = !!sessionUrl && !!(await JmapOAuth.discover(sessionUrl));
++  } catch (e) {
++    error = e;
++  }
++  if (view != gView || load != gSignInLoads) {
++    // Another account is shown, or the address was changed meanwhile.
++    return;
++  }
++  gOAuthAvailable = available;
++  gSignInBusy = !!gSignInAbort;
++  if (error) {
++    setErrorStatus("jmapSignInStatus", error);
++  } else {
++    setStatus("jmapSignInStatus", null);
++  }
++  updateSignInUI();
++}
++/**
++ * Run an OAuth operation with progress and error reporting.
++ *
++ * @param {string} progressId - l10n id shown while running.
++ * @param {string} doneId - l10n id shown on success.
++ * @param {Function} fn - Async operation, called with the server.
++ * @param {Function} [onError] - Called with the error; returns true if it
++ *   showed its own message.
++ * @param {Function} [onDone] - Updates the page afterwards.
++ */
++async function runSignInOperation(
++  progressId,
++  doneId,
++  fn,
++  onError,
++  onDone = loadMissing
++) {
++  const view = gView;
++  gSignInBusy = true;
++  updateSignInUI();
++  setStatus("jmapSignInStatus", progressId);
++  try {
++    await fn(view.server);
++    forgetCachedSignInValues(view.server);
++    if (view == gView) {
++      setStatus("jmapSignInStatus", doneId);
++      onDone();
++    }
++  } catch (e) {
++    if (view != gView) {
++      console.error(e);
++    } else if (e?.name == "AbortError") {
++      setStatus("jmapSignInStatus", "jmap-signin-cancelled");
++    } else if (onError?.(e)) {
++      // Handled.
++    } else {
++      setErrorStatus("jmapSignInStatus", e);
++    }
++  } finally {
++    gSignInBusy = false;
++    updateSignInUI();
++  }
++}
++
++/**
++ * Show what could not be loaded before, but keep what the user may be editing.
++ * Saving that checks the account.
++ */
++function loadMissing() {
++  loadPages(gView);
++  loadQuota();
++  if (document.getElementById("jmapVacation").disabled) {
++    loadVacation();
++  }
++  if (!gEditor) {
++    loadSieve();
++  }
++}
++
++/** Show nothing of the account. Loading it would mean signing in again. */
++function clearAccountData() {
++  // Answers can still be on the way.
++  gView = { server: gView.server };
++  JmapPages.reset();
++  updatePageTitle(gView, false);
++  document.getElementById("jmapQuotaList").replaceChildren();
++  document.getElementById("jmapVacation").disabled = true;
++  fillVacation({});
++  document.getElementById("jmapSieve").disabled = true;
++  closeEditor();
++  renderScripts([]);
++  for (const id of ["jmapQuotaStatus", "jmapVacationStatus", "jmapSieveStatus"]) {
++    setStatus(id, null);
++  }
++  // Its buttons were those of the view before.
++  loadServerAdmin({ keepStatus: true });
++}
++
++/**
++ * The account manager keeps the values of every pane it has shown and writes
++ * them all back on OK. Drop the cached sign-in values so that a Server
++ * Settings pane opened earlier does not undo the change just made.
++ *
++ * @param {nsIMsgIncomingServer} incomingServer
++ */
++function forgetCachedSignInValues(incomingServer) {
++  try {
++    const account =
++      MailServices.accounts.findAccountForServer(incomingServer);
++    const values = parent.getValueArrayFor?.(account);
++    const server = values?.server;
++    if (!server) {
++      return;
++    }
++    for (const slot of Object.keys(server)) {
++      if (slot == "authMethod" || slot.startsWith("oauth2.")) {
++        delete server[slot];
++      }
++    }
++  } catch (e) {
++    console.error(e);
++  }
++}
++
++// Sign-in in the browser gives up after this long.
++const SIGN_IN_TIMEOUT_MS = 10 * 60 * 1000;
++let gSignInAbort = null;
++
++async function signIn() {
++  gSignInAbort = new AbortController();
++  const timer = setTimeout(() => gSignInAbort?.abort(), SIGN_IN_TIMEOUT_MS);
++  document.getElementById("jmapSignInCancelButton").hidden = false;
++  try {
++    await runSignInOperation(
++      "jmap-signin-progress",
++      "jmap-signin-done",
++      server =>
++        getJmapOAuth().setupServer(server, { signal: gSignInAbort.signal })
++    );
++  } finally {
++    clearTimeout(timer);
++    gSignInAbort = null;
++    document.getElementById("jmapSignInCancelButton").hidden = true;
++  }
++}
++
++// Messages for JmapSignInError codes.
++const PASSWORD_SIGN_IN_ERRORS = {
++  mfaRequired: "jmap-signin-totp-required",
++  badCode: "jmap-signin-totp-invalid",
++  failure: "jmap-signin-password-failure",
++  unavailable: "jmap-signin-password-unavailable",
++};
++
++/**
++ * Sign in with the password (and optional two-factor code) through the
++ * server's own login API, without a browser.
++ *
++ * @param {Event} [event]
++ */
++async function signInWithPassword(event) {
++  const view = gView;
++  event?.preventDefault();
++  if (gSignInBusy) {
++    return;
++  }
++  const passwordInput = document.getElementById("jmapSignInPassword");
++  const totpInput = document.getElementById("jmapSignInTotp");
++  const totpDetails = document.getElementById("jmapSignInTotpDetails");
++  const password = passwordInput.value;
++  if (!password) {
++    passwordInput.focus();
++    return;
++  }
++  const totp = (totpDetails.open && totpInput.value.trim()) || null;
++
++  gSignInAbort = new AbortController();
++  const timer = setTimeout(() => gSignInAbort?.abort(), SIGN_IN_TIMEOUT_MS);
++  let focusTotp = false;
++  try {
++    await runSignInOperation(
++      "jmap-signin-password-progress",
++      "jmap-signin-done",
++      async server => {
++        await getJmapOAuth().signInWithPassword(server, {
++          password,
++          totp,
++          signal: gSignInAbort.signal,
++        });
++        if (view != gView) {
++          return;
++        }
++        // Signed in: don't keep the password in the page any longer. On
++        // failure it stays, so a requested code can be added without
++        // typing the password again.
++        passwordInput.value = "";
++        totpInput.value = "";
++        totpDetails.open = false;
++      },
++      e => {
++        const l10nId = PASSWORD_SIGN_IN_ERRORS[e?.code];
++        if (!l10nId) {
++          return false;
++        }
++        console.warn(`JMAP: password sign-in failed: ${e.code}`);
++        setStatus("jmapSignInStatus", l10nId, undefined, true);
++        if (e.code == "mfaRequired" || e.code == "badCode") {
++          focusTotp = true;
++        }
++        return true;
++      }
++    );
++  } finally {
++    clearTimeout(timer);
++    gSignInAbort = null;
++  }
 +  if (view != gView) {
 +    return;
 +  }
-+  document.l10n.setAttributes(
-+    document.getElementById("jmapServerKeyState"),
-+    `jmap-server-key-state-${keyStatus}`
-+  );
-+  document.getElementById("jmapServerKeyRemove").disabled =
-+    gServerBusy.has(view.server.key) || keyStatus == "none";
++  if (focusTotp) {
++    totpDetails.open = true;
++    totpInput.select();
++    totpInput.focus();
++  } else if (!passwordInput.disabled) {
++    passwordInput.focus();
++  }
 +}
 +
-+/** What went wrong with the key, by the code of the error. */
-+const SERVER_KEY_FAILURES = {
-+  "key-invalid": "jmap-server-key-invalid",
-+  "key-kept": "jmap-server-key-kept",
++function cancelSignIn() {
++  gSignInAbort?.abort();
++}
++
++function signOut() {
++  return runSignInOperation(
++    "jmap-signin-signing-out",
++    "jmap-signin-signed-out",
++    server => getJmapOAuth().signOut(server),
++    null,
++    clearAccountData
++  );
++}
+diff --git a/mailnews/base/prefs/content/am-jmap-vacation.js b/mailnews/base/prefs/content/am-jmap-vacation.js
+new file mode 100644
+index 00000000..621ca2b1
+--- /dev/null
++++ b/mailnews/base/prefs/content/am-jmap-vacation.js
+@@ -0,0 +1,104 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++/* import-globals-from am-jmap.js */
++
++// Vacation responder (RFC 8621 section 8).
++
++function toLocalInput(utcDate) {
++  if (!utcDate) {
++    return "";
++  }
++  const d = new Date(utcDate);
++  const pad = n => String(n).padStart(2, "0");
++  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(
++    d.getDate()
++  )}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
++}
++
++function fromLocalInput(value) {
++  return value ? new Date(value).toISOString().replace(/\.\d{3}Z$/, "Z") : null;
++}
++
++function fillVacation(v) {
++  document.getElementById("jmapVacationEnabled").checked = !!v.isEnabled;
++  document.getElementById("jmapVacationSubject").value = v.subject ?? "";
++  document.getElementById("jmapVacationText").value = v.textBody ?? "";
++  document.getElementById("jmapVacationHtml").value = v.htmlBody ?? "";
++  document.getElementById("jmapVacationFrom").value = toLocalInput(v.fromDate);
++  document.getElementById("jmapVacationTo").value = toLocalInput(v.toDate);
++}
++
++async function loadVacation() {
++  const view = gView;
++  const box = document.getElementById("jmapVacation");
++  // Saving a form that is not filled in would clear the reply on the server.
++  box.disabled = true;
++  fillVacation({});
++  setStatus("jmapVacationStatus", "jmap-loading");
++  try {
++    if (!(await supports(view.server, CAP.Vacation))) {
++      if (view == gView) {
++        setStatus("jmapVacationStatus", "jmap-vacation-unsupported");
++      }
++      return;
++    }
++    await savesDone(`vacation ${view.server.key}`);
++    const account = await currentAccountKey(view.server, CAP.Vacation);
++    const { list } = await jmapCall(
++      view.server,
++      "VacationResponse/get",
++      { ids: ["singleton"] },
++      CAP.Vacation,
++      account
++    );
++    if (view != gView) {
++      return;
++    }
++    view.vacationAccount = account;
++    fillVacation(list?.[0] ?? {});
++    box.disabled = false;
++    setStatus("jmapVacationStatus", null);
++  } catch (e) {
++    if (view == gView) {
++      setErrorStatus("jmapVacationStatus", e);
++    }
++  }
++}
++
++async function saveVacation() {
++  const view = gView;
++  setStatus("jmapVacationStatus", "jmap-saving");
++  try {
++    const html = document.getElementById("jmapVacationHtml").value;
++    const patch = {
++      isEnabled: document.getElementById("jmapVacationEnabled").checked,
++      subject: document.getElementById("jmapVacationSubject").value || null,
++      textBody: document.getElementById("jmapVacationText").value || null,
++      htmlBody: html || null,
++      fromDate: fromLocalInput(
++        document.getElementById("jmapVacationFrom").value
++      ),
++      toDate: fromLocalInput(document.getElementById("jmapVacationTo").value),
++    };
++    const result = await saveInOrder(`vacation ${view.server.key}`, () =>
++      jmapCall(
++        view.server,
++        "VacationResponse/set",
++        { update: { singleton: patch } },
++        CAP.Vacation,
++        view.vacationAccount
++      )
++    );
++    const err = result?.notUpdated?.singleton;
++    if (err) {
++      throw new Error(err.description || err.type);
++    }
++    if (view == gView) {
++      setStatus("jmapVacationStatus", "jmap-saved");
++    }
++  } catch (e) {
++    reportFailedSave(view, "jmapVacationStatus", e);
++  }
++}
+diff --git a/mailnews/base/prefs/content/am-jmap.js b/mailnews/base/prefs/content/am-jmap.js
+new file mode 100644
+index 00000000..9800ca38
+--- /dev/null
++++ b/mailnews/base/prefs/content/am-jmap.js
+@@ -0,0 +1,517 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++/* import-globals-from am-prefs.js */
++/* import-globals-from amUtils.js */
++
++/**
++ * Account settings pane for JMAP accounts: sign-in method, quota, push, vacation responder
++ * and Sieve filter scripts.
++ */
++
++var { MailServices } = ChromeUtils.importESModule(
++  "resource:///modules/MailServices.sys.mjs"
++);
++
++const CAP = {
++  Mail: "urn:ietf:params:jmap:mail",
++  Vacation: "urn:ietf:params:jmap:vacationresponse",
++  Sieve: "urn:ietf:params:jmap:sieve",
++  Quota: "urn:ietf:params:jmap:quota",
 +};
 +
++/** @type {nsIMsgIncomingServer} */
++var gServer = null;
 +/**
-+ * Run something for the Server tab of the account shown, with its buttons
-+ * off meanwhile.
++ * What the page shows. The page stays loaded when the user selects another
++ * account, so answers can arrive for the account shown before. Each time the
++ * page is filled there is a new object: code that waited for something may only
++ * touch the page if this is still the same one.
 + *
-+ * @param {Function} task - Gets the server. It can return the id of a
-+ *   message that says what did not work.
-+ * @param {string} [doneId] - The message when it worked.
++ * @type {?{server: nsIMsgIncomingServer}}
 + */
-+async function serverAdminTask(task, doneId = null) {
-+  const { server } = gView;
-+  const { key } = server;
-+  if (gServerBusy.has(key)) {
-+    return;
-+  }
-+  gServerBusy.add(key);
-+  for (const id of [
-+    "jmapServerKeySave",
-+    "jmapServerKeyRemove",
-+    "jmapServerCheck",
-+  ]) {
-+    document.getElementById(id).disabled = true;
-+  }
-+  setStatus("jmapServerKeyStatus", "jmap-server-checking");
-+  let failedId = null;
-+  try {
-+    failedId = (await task(server)) ?? null;
-+  } catch (e) {
-+    // Its message is made of fixed words: nothing of the key is in it.
-+    console.error(e?.code ?? "The admin API key could not be changed");
-+    failedId = SERVER_KEY_FAILURES[e?.code] ?? "jmap-server-key-failed";
-+  }
-+  gServerBusy.delete(key);
-+  if (gView?.server?.key != key) {
-+    // Another account is shown now. Its buttons are its own.
-+    return;
-+  }
-+  setStatus("jmapServerKeyStatus", failedId ?? doneId, undefined, !!failedId);
-+  await loadServerAdmin({ keepStatus: true });
++var gView = null;
++
++/**
++ * Get the shared JS JMAP client for a server.
++ *
++ * @param {nsIMsgIncomingServer} server
++ * @returns {Promise<object>}
++ */
++async function connect(server) {
++  const { JmapAccountRegistry } = ChromeUtils.importESModule(
++    "resource:///modules/jmap/JmapAccountRegistry.sys.mjs"
++  );
++  return JmapAccountRegistry.getClient(server.key);
 +}
 +
 +/**
-+ * A key is for the server the page names, and "Check again" asks that one.
-+ * While the field shows an address that is not the saved one, nothing is
-+ * saved or sent. (The account manager saves the page at every change, but
-+ * not while one of its own checks fails.)
++ * Get the shared JS JMAP client for a server (null if unavailable).
 + *
-+ * @returns {boolean} Whether the session URL shown is the one in use.
++ * @param {nsIMsgIncomingServer} server
++ * @returns {Promise<?object>}
 + */
-+function isSessionUrlSaved() {
-+  if (
-+    document.getElementById("jmapSessionUrl").value.trim() ==
-+    (gView.server.getStringValue("jmap_session_url") || "")
-+  ) {
++async function getJsClient(server) {
++  try {
++    return await connect(server);
++  } catch (e) {
++    console.warn("JMAP: JS client unavailable");
++    return null;
++  }
++}
++
++/**
++ * Get the XPCOM IJmapClient for a server.
++ *
++ * @param {nsIMsgIncomingServer} server
++ * @returns {?IJmapClient}
++ */
++function getXpcomClient(server) {
++  try {
++    return server.QueryInterface(Ci.IJmapIncomingServer).getProtocolClient();
++  } catch (e) {
++    return null;
++  }
++}
++/**
++ * Wrap an IJmapOperationListener call in a promise.
++ *
++ * @param {Function} fn - Called with the listener.
++ * @returns {Promise<any>} Parsed JSON result.
++ */
++function xpcomOperation(fn) {
++  return new Promise((resolve, reject) => {
++    fn({
++      QueryInterface: ChromeUtils.generateQI(["IJmapOperationListener"]),
++      onSuccess(result) {
++        try {
++          resolve(result ? JSON.parse(result) : null);
++        } catch (e) {
++          resolve(result);
++        }
++      },
++      onFailure(status, message) {
++        reject(new Error(message || `JMAP error 0x${status.toString(16)}`));
++      },
++    });
++  });
++}
++
++/**
++ * Call a JMAP method.
++ *
++ * @param {nsIMsgIncomingServer} server
++ * @param {string} method - e.g. "VacationResponse/get".
++ * @param {object} args - Method arguments (without accountId).
++ * @param {string} capability - Capability for the accountId lookup.
++ * @param {?string} [expectedKey] - The account the page was filled from, see
++ *   `checkAccount`.
++ * @returns {Promise<object>} The method response arguments.
++ */
++async function jmapCall(server, method, args, capability, expectedKey = null) {
++  if (!expectedKey && method.endsWith("/set")) {
++    // Nothing on the page was loaded from an account yet.
++    throw new Error("The account is not known yet. Reopen the settings.");
++  }
++  const client = await connect(server);
++  const accountId = checkAccount(client, capability, expectedKey);
++  const response = await client.call(method, { accountId, ...args }, {
++    using: [capability],
++  });
++  if (response.method == "error" || response.name == "error") {
++    // (The client throws these itself, with the type.)
++    const error = new Error(response.args?.description || response.args?.type);
++    error.type = response.args?.type;
++    throw error;
++  }
++  return response.args;
++}
++
++/**
++ * Identifies a JMAP account. The same id can be used on another server, or
++ * for another user of the same one.
++ *
++ * @param {object} client - The JS JMAP client.
++ * @param {string} capability
++ * @returns {string}
++ */
++function accountKey(client, capability) {
++  const { JmapAccountRegistry } = ChromeUtils.importESModule(
++    "resource:///modules/jmap/JmapAccountRegistry.sys.mjs"
++  );
++  return JmapAccountRegistry.accountOf({
++    client,
++    accountId: client.getAccountId(capability) ?? client.getAccountId(CAP.Mail),
++  });
++}
++
++/**
++ * Get the JMAP account for a capability. Signing in can replace the session
++ * while the page still shows data of another JMAP account. That must not be
++ * saved to this one, where the same ids can exist.
++ *
++ * @param {object} client - The JS JMAP client.
++ * @param {string} capability
++ * @param {?string} [expectedKey] - The `accountKey` the data was loaded from.
++ * @returns {string} The account id.
++ */
++function checkAccount(client, capability, expectedKey = null) {
++  const key = accountKey(client, capability);
++  if (expectedKey && (!key || key != expectedKey)) {
++    throw new Error(
++      "You are now signed in to another account. Reopen the settings."
++    );
++  }
++  return client.getAccountId(capability) ?? client.getAccountId(CAP.Mail);
++}
++
++/**
++ * @param {nsIMsgIncomingServer} server
++ * @param {string} capability
++ * @returns {Promise<string>} See `accountKey`.
++ */
++async function currentAccountKey(server, capability) {
++  return accountKey(await connect(server), capability);
++}
++
++/**
++ * The last change sent for each thing that can be saved.
++ *
++ * @type {Map<string, Promise>}
++ */
++const gSaves = new Map();
++
++/**
++ * Save something once earlier saves of the same thing are done, so that an
++ * older version can't arrive last.
++ *
++ * @param {string} key
++ * @param {Function} task
++ * @returns {Promise<any>} The result of the task.
++ */
++function saveInOrder(key, task) {
++  const save = savesDone(key).then(task);
++  gSaves.set(key, save);
++  return save;
++}
++
++/**
++ * @param {string} key
++ * @returns {Promise<void>} Resolved after the running saves, also failed ones.
++ */
++async function savesDone(key) {
++  try {
++    await gSaves.get(key);
++  } catch (e) {
++    // Reported by whoever saved.
++  }
++}
++
++/**
++ * Whether the session advertises a capability (true if unknown).
++ *
++ * @param {nsIMsgIncomingServer} server
++ * @param {string} capability
++ * @returns {Promise<boolean>}
++ */
++async function supports(server, capability) {
++  const client = await getJsClient(server);
++  if (!client) {
 +    return true;
 +  }
-+  setStatus(
-+    "jmapServerKeyStatus",
-+    "jmap-server-address-not-saved",
-+    undefined,
-+    true
-+  );
-+  return false;
++  try {
++    return client.supports(capability);
++  } catch (e) {
++    return true;
++  }
 +}
 +
-+function saveServerKey(event) {
-+  event.preventDefault();
-+  const field = document.getElementById("jmapServerKey");
-+  const key = field.value;
-+  // Out of the page before anything else happens.
-+  field.value = "";
-+  if (!key.trim()) {
-+    setStatus("jmapServerKeyStatus", "jmap-server-key-empty", undefined, true);
++function setStatus(id, l10nId, args, isError = false) {
++  const el = document.getElementById(id);
++  if (!l10nId) {
++    el.textContent = "";
++    el.removeAttribute("data-l10n-id");
 +    return;
 +  }
-+  if (!isSessionUrlSaved()) {
-+    return;
-+  }
-+  serverAdminTask(async server => {
-+    await getServerAdmin().setKey(server, key);
-+    return (await getServerAdmin().ask(server))
-+      ? null
-+      : "jmap-server-key-saved-not-asked";
-+  }, "jmap-server-key-saved");
++  document.l10n.setAttributes(el, l10nId, args);
++  el.classList.toggle("error", isError);
 +}
 +
-+function removeServerKey() {
-+  document.getElementById("jmapServerKey").value = "";
-+  serverAdminTask(async server => {
-+    await getServerAdmin().removeKey(server);
-+  }, "jmap-server-key-removed");
++function setErrorStatus(id, error) {
++  console.error(error);
++  setStatus(id, "jmap-error", { message: String(error?.message ?? error) }, true);
 +}
 +
-+function checkServerTab() {
-+  if (!isSessionUrlSaved()) {
-+    return;
-+  }
-+  serverAdminTask(
-+    async server =>
-+      (await getServerAdmin().ask(server)) ? null : "jmap-server-not-asked",
-+    "jmap-server-checked"
++// ---------------------------------------------------------------------------
++// Account manager hooks.
++
++function onPreInit(account) {
++  gServer = account.incomingServer;
++}
++
++/**
++ * @param {nsIMsgIncomingServer} server
++ * @returns {boolean}
++ */
++function isPushEnabled(server) {
++  return Services.prefs.getBoolPref(
++    `mail.server.${server.key}.jmap_push_enabled`,
++    Services.prefs.getBoolPref("mail.jmap.push.enabled", true)
 +  );
 +}
 +
-+var gServerTabObserver = {
-+  QueryInterface: ChromeUtils.generateQI(["nsIObserver"]),
-+  observe(subject, topic, serverKey) {
-+    if (gView?.server?.key == serverKey) {
-+      loadServerAdmin({ keepStatus: true });
++function onInit() {
++  gView = { server: gServer };
++  JmapPages.reset();
++  loadPages(gView);
++  document.getElementById("jmapPushEnabled").checked = isPushEnabled(gServer);
++  setStatus("jmapRestoreStatus", null);
++  document.getElementById("jmapSessionUrl").value =
++    gServer.getStringValue("jmap_session_url") || "";
++
++  // Typed for the account shown before.
++  document.getElementById("jmapSignInPassword").value = "";
++  document.getElementById("jmapSignInTotp").value = "";
++  closeEditor();
++  renderScripts([]);
++
++  loadServerAdmin();
++  loadSignIn();
++  loadQuota();
++  loadVacation();
++  loadSieve();
++}
++
++function onSave() {
++  const push = document.getElementById("jmapPushEnabled").checked;
++  let changed = push != isPushEnabled(gServer);
++  gServer.setBoolValue("jmap_push_enabled", push);
++  const field = document.getElementById("jmapSessionUrl");
++  const sessionUrl = field.value.trim();
++  const stored = gServer.getStringValue("jmap_session_url") || "";
++  // The rule of the connection itself: what it would refuse is not stored.
++  // An empty field means the address that goes with the server name.
++  const { assertSecureUrl, getWellKnownSessionUrl } =
++    ChromeUtils.importESModule("resource:///modules/jmap/JmapClient.sys.mjs");
++  let address = sessionUrl;
++  let isUsable = false;
++  try {
++    address ||= getWellKnownSessionUrl(gServer.hostname);
++    assertSecureUrl(address, "sessionUrl");
++    isUsable = true;
++  } catch (e) {}
++  if (!isUsable) {
++    // For example without https:// in front. It is not stored, so say so,
++    // and show the address that is still used: what is entered below (an
++    // admin API key) is for the server this field names.
++    field.value = stored;
++    Services.prompt.alert(
++      window,
++      null,
++      new Localization(
++        ["messenger/preferences/am-jmap.ftl"],
++        true
++      ).formatValueSync("jmap-session-url-invalid", { url: address })
++    );
++  }
++  if (isUsable && sessionUrl != stored) {
++    changed = true;
++    // Note the address used so far, so that this counts as a change of it:
++    // what is stored may then be of another account.
++    ChromeUtils.importESModule(
++      "resource:///modules/jmap/JmapAccountRegistry.sys.mjs"
++    ).JmapAccountRegistry.loginChanges(gServer);
++    try {
++      gServer.QueryInterface(Ci.IJmapIncomingServer).jmapSessionUrl =
++        sessionUrl;
++    } catch (e) {
++      gServer.setStringValue("jmap_session_url", sessionUrl);
 +    }
-+  },
-+};
++    if (!gServer.getStringValue("jmap_mail_account")) {
++      // What is stored for this account was never matched to one on a server,
++      // and the new address may lead to another. See UNKNOWN_ACCOUNT in
++      // JmapXPCOMClient.sys.mjs.
++      gServer.setStringValue("jmap_mail_account", "?");
++    }
++  }
++  if (changed) {
++    // The user changed how the account connects: a question about its
++    // sign-in that was dismissed before is asked again.
++    ChromeUtils.importESModule(
++      "resource:///modules/jmap/JmapAuth.sys.mjs"
++    ).signInAskedFor(gServer);
++    getAccountServices().reconnect(gServer);
++  }
++  if (isUsable && sessionUrl != stored) {
++    // Whether the server offers a sign-in was asked at the address before.
++    loadSignIn();
++  }
++}
++
++/** @returns {object} JmapAccountServices. */
++function getAccountServices() {
++  return ChromeUtils.importESModule(
++    "resource:///modules/jmap/JmapAccountServices.sys.mjs"
++  ).JmapAccountServices;
++}
++
++/** Add removed address books and calendars again. */
++async function restoreRemoved() {
++  const view = gView;
++  const button = document.getElementById("jmapRestoreButton");
++  button.disabled = true;
++  setStatus("jmapRestoreStatus", "jmap-loading");
++  try {
++    await getAccountServices().restoreRemoved(view.server);
++    if (view == gView) {
++      setStatus("jmapRestoreStatus", "jmap-restore-done");
++    }
++  } catch (e) {
++    if (view == gView) {
++      setErrorStatus("jmapRestoreStatus", e);
++    }
++  } finally {
++    button.disabled = false;
++  }
++}
++
++// ---------------------------------------------------------------------------
++// Quota.
++
++function formatBytes(n) {
++  const units = ["B", "KB", "MB", "GB", "TB"];
++  let i = 0;
++  while (n >= 1024 && i < units.length - 1) {
++    n /= 1024;
++    i++;
++  }
++  return `${n.toFixed(i ? 1 : 0)} ${units[i]}`;
++}
++
++async function loadQuota() {
++  const view = gView;
++  const { server } = view;
++  const list = document.getElementById("jmapQuotaList");
++  list.replaceChildren();
++  setStatus("jmapQuotaStatus", "jmap-loading");
++  try {
++    let quotas;
++    const xpcom = getXpcomClient(server);
++    if (xpcom) {
++      const result = await xpcomOperation(l => xpcom.getQuota(l));
++      quotas = result?.list ?? result;
++    } else {
++      quotas = (await supports(server, CAP.Quota))
++        ? (await jmapCall(server, "Quota/get", { ids: null }, CAP.Quota)).list
++        : null;
++    }
++    if (view != gView) {
++      return;
++    }
++    if (!Array.isArray(quotas) || !quotas.length) {
++      setStatus("jmapQuotaStatus", "jmap-quota-unsupported");
++      return;
++    }
++    setStatus("jmapQuotaStatus", null);
++    for (const q of quotas) {
++      const row = document.createElement("li");
++      const label = document.createElement("span");
++      const meter = document.createElement("progress");
++      const isOctets = (q.resourceType ?? "octets") == "octets";
++      const fmt = v => (isOctets ? formatBytes(v) : String(v));
++      label.textContent = `${q.name || q.resourceType || ""}: ${fmt(
++        q.used ?? 0
++      )}${q.hardLimit ? " / " + fmt(q.hardLimit) : ""}`;
++      if (q.hardLimit) {
++        meter.max = q.hardLimit;
++        meter.value = q.used ?? 0;
++      } else {
++        meter.hidden = true;
++      }
++      row.append(label, meter);
++      list.appendChild(row);
++    }
++  } catch (e) {
++    if (view == gView) {
++      setErrorStatus("jmapQuotaStatus", e);
++    }
++  }
++}
++
++/**
++ * Report that something was not saved. If the user has selected another
++ * account meanwhile, there is no place for it on the page.
++ *
++ * @param {object} view - The `gView` it was saved from.
++ * @param {string} id - Id of the status element.
++ * @param {Error} error
++ */
++function reportFailedSave(view, id, error) {
++  if (view == gView) {
++    setErrorStatus(id, error);
++    return;
++  }
++  console.error(error);
++  Services.prompt.alert(
++    window,
++    view.server.prettyName,
++    String(error?.message ?? error)
++  );
++}
 +
 +window.addEventListener("load", () => {
++  JmapPages.init();
 +  document
 +    .getElementById("jmapServerKeyForm")
 +    .addEventListener("submit", saveServerKey);
@@ -51260,10 +51465,10 @@ index 00000000..5f7cc012
 +});
 diff --git a/mailnews/base/prefs/content/am-jmap.xhtml b/mailnews/base/prefs/content/am-jmap.xhtml
 new file mode 100644
-index 00000000..8ea2ef7e
+index 00000000..32a71d53
 --- /dev/null
 +++ b/mailnews/base/prefs/content/am-jmap.xhtml
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,242 @@
 +<?xml version="1.0"?>
 +
 +<!-- This Source Code Form is subject to the terms of the Mozilla Public
@@ -51277,7 +51482,7 @@ index 00000000..8ea2ef7e
 +  xmlns:xul="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul"
 +>
 +  <head>
-+    <title data-l10n-id="jmap-pane-title"></title>
++    <title data-l10n-id="jmap-settings-standard"></title>
 +    <meta
 +      http-equiv="Content-Security-Policy"
 +      content="default-src chrome:; script-src chrome: 'unsafe-inline' moz-src:; style-src chrome: 'unsafe-inline'"
@@ -51291,12 +51496,16 @@ index 00000000..8ea2ef7e
 +    <link rel="localization" href="messenger/accountManager.ftl" />
 +    <script defer="defer" src="chrome://messenger/content/am-prefs.js"></script>
 +    <script defer="defer" src="chrome://messenger/content/amUtils.js"></script>
++    <script defer="defer" src="chrome://messenger/content/am-jmap-pages.js"></script>
++    <script defer="defer" src="chrome://messenger/content/am-jmap-signin.js"></script>
++    <script defer="defer" src="chrome://messenger/content/am-jmap-vacation.js"></script>
++    <script defer="defer" src="chrome://messenger/content/am-jmap-sieve.js"></script>
++    <script defer="defer" src="chrome://messenger/content/am-jmap-server.js"></script>
 +    <script defer="defer" src="chrome://messenger/content/am-jmap.js"></script>
 +    <style>
 +      fieldset { margin-block: 1em; }
 +      fieldset[disabled] { opacity: 0.6; }
 +      .row { display: flex; gap: 0.5em; align-items: center; margin-block: 0.3em; }
-+      .row > label { min-width: 10em; }
 +      textarea { width: 100%; min-height: 6em; font-family: monospace; }
 +      #jmapSieveEditor { min-height: 16em; }
 +      ul { padding-inline-start: 0; list-style: none; }
@@ -51308,152 +51517,197 @@ index 00000000..8ea2ef7e
 +      .hint { opacity: 0.8; }
 +      #jmapOAuthHelp dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.3em 1em; }
 +      #jmapOAuthHelp dd { margin: 0; user-select: text; font-family: monospace; white-space: pre-line; }
++      #jmapTabs { display: flex; gap: .25em; flex-wrap: wrap; }
++      #jmapTabs [aria-selected="true"] {
++        font-weight: bold;
++        border-block-end: 3px solid AccentColor;
++      }
++      [role="tabpanel"], fieldset, input, .row > *, li > * {
++        min-inline-size: 0;
++        max-inline-size: 100%;
++        overflow-wrap: anywhere;
++      }
++      textarea { box-sizing: border-box; }
++      .row, li { flex-wrap: wrap; }
++      .row > label { min-width: min(10em, 100%); }
++      input:is([type="text"], [type="url"]) { flex-basis: 12em; }
++      @media (max-width: 38em) {
++        #jmapOAuthHelp dl { grid-template-columns: minmax(0, 1fr); }
++      }
++      @media (forced-colors: active) {
++        #jmapTabs [aria-selected="true"] { border-color: Highlight; }
++        .status.error { color: CanvasText; font-weight: bold; }
++        fieldset[disabled], .hint { opacity: 1; }
++      }
 +    </style>
 +  </head>
 +  <body>
 +    <div id="containerBox">
 +      <div class="dialogheader">
-+        <h1 class="dialogheader-title" data-l10n-id="jmap-pane-header"></h1>
++        <h1 class="dialogheader-title" id="jmapTitle" data-l10n-id="jmap-settings-standard"></h1>
 +      </div>
 +
-+      <fieldset id="jmapConnection">
-+        <legend data-l10n-id="jmap-connection-legend"></legend>
-+        <div class="row">
-+          <label for="jmapSessionUrl" data-l10n-id="jmap-session-url-label"></label>
-+          <input id="jmapSessionUrl" type="url" />
-+        </div>
-+        <div class="row">
-+          <input id="jmapPushEnabled" type="checkbox" />
-+          <label for="jmapPushEnabled" data-l10n-id="jmap-push-label"></label>
-+        </div>
-+        <div class="row">
-+          <button id="jmapRestoreButton" data-l10n-id="jmap-restore-button"></button>
-+          <span id="jmapRestoreStatus" class="status"></span>
-+        </div>
-+      </fieldset>
++      <div id="jmapTabs" role="tablist" aria-labelledby="jmapTitle">
++        <button type="button" id="jmapTabConnection" role="tab" aria-controls="jmapPageConnection"
++                data-l10n-id="jmap-page-connection"></button>
++        <button type="button" id="jmapTabFilters" role="tab" aria-controls="jmapPageFilters"
++                data-l10n-id="jmap-page-filters"></button>
++        <button type="button" id="jmapTabVacation" role="tab" aria-controls="jmapPageVacation"
++                data-l10n-id="jmap-page-vacation"></button>
++        <button type="button" id="jmapTabSignIn" role="tab" aria-controls="jmapPageSignIn"
++                data-l10n-id="jmap-page-signin"></button>
++        <button type="button" id="jmapTabServer" role="tab" aria-controls="jmapPageServer"
++                data-l10n-id="jmap-page-server" hidden="hidden"></button>
++      </div>
 +
-+      <fieldset id="jmapSignIn">
-+        <legend data-l10n-id="jmap-signin-legend"></legend>
-+        <div class="row">
-+          <span data-l10n-id="jmap-signin-current-label"></span>
-+          <span id="jmapSignInMethod"></span>
-+        </div>
-+        <div class="row">
-+          <button id="jmapSignInButton" data-l10n-id="jmap-signin-button"></button>
-+          <button id="jmapSignOutButton" data-l10n-id="jmap-signout-button"></button>
-+          <button id="jmapSignInCancelButton" data-l10n-id="jmap-signin-cancel-button" hidden="hidden"></button>
-+          <span id="jmapSignInStatus" class="status"></span>
-+        </div>
-+        <p id="jmapSignInUnavailable" class="hint" hidden="hidden" data-l10n-id="jmap-signin-unavailable"></p>
-+        <form id="jmapPasswordSignInForm">
-+          <p class="hint" data-l10n-id="jmap-signin-password-intro"></p>
++      <section id="jmapPageConnection" role="tabpanel" aria-labelledby="jmapTabConnection" hidden="hidden">
++        <fieldset id="jmapConnection">
++          <legend data-l10n-id="jmap-connection-legend"></legend>
 +          <div class="row">
-+            <label for="jmapSignInPassword" data-l10n-id="jmap-signin-password-label"></label>
-+            <input id="jmapSignInPassword" type="password" autocomplete="current-password" />
++            <label for="jmapSessionUrl" data-l10n-id="jmap-session-url-label"></label>
++            <input id="jmapSessionUrl" type="url" />
 +          </div>
-+          <details id="jmapSignInTotpDetails">
-+            <summary data-l10n-id="jmap-signin-totp-summary"></summary>
++          <div class="row">
++            <input id="jmapPushEnabled" type="checkbox" />
++            <label for="jmapPushEnabled" data-l10n-id="jmap-push-label"></label>
++          </div>
++          <div class="row">
++            <button id="jmapRestoreButton" data-l10n-id="jmap-restore-button"></button>
++            <span id="jmapRestoreStatus" class="status" role="status"></span>
++          </div>
++        </fieldset>
++        <fieldset id="jmapQuota">
++          <legend data-l10n-id="jmap-quota-legend"></legend>
++          <ul id="jmapQuotaList"></ul>
++          <div class="row">
++            <span id="jmapQuotaStatus" class="status" role="status"></span>
++            <button id="jmapQuotaRefresh" data-l10n-id="jmap-refresh"></button>
++          </div>
++        </fieldset>
++      </section>
++
++      <section id="jmapPageFilters" role="tabpanel" aria-labelledby="jmapTabFilters" hidden="hidden">
++        <fieldset id="jmapSieve">
++          <legend data-l10n-id="jmap-sieve-legend"></legend>
++          <ul id="jmapSieveList"></ul>
++          <div class="row">
++            <span id="jmapSieveStatus" class="status" role="status"></span>
++            <button id="jmapSieveNew" data-l10n-id="jmap-sieve-new"></button>
++          </div>
++          <div id="jmapSieveEditBox" hidden="hidden">
 +            <div class="row">
-+              <label for="jmapSignInTotp" data-l10n-id="jmap-signin-totp-label"></label>
-+              <input id="jmapSignInTotp" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="8" pattern="[0-9]*" />
++              <label for="jmapSieveName" data-l10n-id="jmap-sieve-name"></label>
++              <input id="jmapSieveName" type="text" />
 +            </div>
++            <label for="jmapSieveEditor" data-l10n-id="jmap-script-source"></label>
++            <textarea id="jmapSieveEditor" spellcheck="false"></textarea>
++            <div class="row">
++              <button id="jmapSieveSave" data-l10n-id="jmap-sieve-validate-save"></button>
++              <button id="jmapSieveCancel" data-l10n-id="jmap-cancel"></button>
++            </div>
++          </div>
++        </fieldset>
++      </section>
++
++      <section id="jmapPageVacation" role="tabpanel" aria-labelledby="jmapTabVacation" hidden="hidden">
++        <fieldset id="jmapVacation">
++          <legend data-l10n-id="jmap-vacation-legend"></legend>
++          <div class="row">
++            <input id="jmapVacationEnabled" type="checkbox" />
++            <label for="jmapVacationEnabled" data-l10n-id="jmap-vacation-enabled"></label>
++          </div>
++          <div class="row">
++            <label for="jmapVacationFrom" data-l10n-id="jmap-vacation-from"></label>
++            <input id="jmapVacationFrom" type="datetime-local" />
++            <label for="jmapVacationTo" data-l10n-id="jmap-vacation-to"></label>
++            <input id="jmapVacationTo" type="datetime-local" />
++          </div>
++          <div class="row">
++            <label for="jmapVacationSubject" data-l10n-id="jmap-vacation-subject"></label>
++            <input id="jmapVacationSubject" type="text" />
++          </div>
++          <label for="jmapVacationText" data-l10n-id="jmap-vacation-text"></label>
++          <textarea id="jmapVacationText"></textarea>
++          <label for="jmapVacationHtml" data-l10n-id="jmap-vacation-html"></label>
++          <textarea id="jmapVacationHtml"></textarea>
++          <div class="row">
++            <span id="jmapVacationStatus" class="status" role="status"></span>
++            <button id="jmapVacationSave" data-l10n-id="jmap-save"></button>
++          </div>
++        </fieldset>
++      </section>
++
++      <section id="jmapPageSignIn" role="tabpanel" aria-labelledby="jmapTabSignIn" hidden="hidden">
++        <fieldset id="jmapSignIn">
++          <legend data-l10n-id="jmap-signin-legend"></legend>
++          <div class="row">
++            <span data-l10n-id="jmap-signin-current-label"></span>
++            <span id="jmapSignInMethod"></span>
++          </div>
++          <div class="row">
++            <button id="jmapSignInButton" data-l10n-id="jmap-signin-button"></button>
++            <button id="jmapSignOutButton" data-l10n-id="jmap-signout-button"></button>
++            <button id="jmapSignInCancelButton" data-l10n-id="jmap-signin-cancel-button" hidden="hidden"></button>
++            <span id="jmapSignInStatus" class="status" role="status"></span>
++          </div>
++          <p id="jmapSignInUnavailable" class="hint" hidden="hidden" data-l10n-id="jmap-signin-unavailable"></p>
++          <form id="jmapPasswordSignInForm">
++            <p class="hint" data-l10n-id="jmap-signin-password-intro"></p>
++            <div class="row">
++              <label for="jmapSignInPassword" data-l10n-id="jmap-signin-password-label"></label>
++              <input id="jmapSignInPassword" type="password" autocomplete="current-password" />
++            </div>
++            <details id="jmapSignInTotpDetails">
++              <summary data-l10n-id="jmap-signin-totp-summary"></summary>
++              <div class="row">
++                <label for="jmapSignInTotp" data-l10n-id="jmap-signin-totp-label"></label>
++                <input id="jmapSignInTotp" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="8" pattern="[0-9]*" />
++              </div>
++            </details>
++            <div class="row">
++              <button id="jmapPasswordSignInButton" type="submit" data-l10n-id="jmap-signin-password-button"></button>
++            </div>
++          </form>
++          <details id="jmapOAuthHelp">
++            <summary data-l10n-id="jmap-signin-setup-summary"></summary>
++            <p data-l10n-id="jmap-signin-setup-intro"></p>
++            <dl>
++              <dt data-l10n-id="jmap-signin-setup-client-id"></dt>
++              <dd>
++                <span id="jmapOAuthClientId"></span>
++                <button id="jmapOAuthCopyClientId" data-l10n-id="jmap-signin-copy"></button>
++              </dd>
++              <dt data-l10n-id="jmap-signin-setup-redirect-uris"></dt>
++              <dd id="jmapOAuthRedirectUris"></dd>
++              <dt data-l10n-id="jmap-signin-setup-scopes"></dt>
++              <dd id="jmapOAuthScopes"></dd>
++            </dl>
++            <p class="hint" data-l10n-id="jmap-signin-setup-note"></p>
 +          </details>
-+          <div class="row">
-+            <button id="jmapPasswordSignInButton" type="submit" data-l10n-id="jmap-signin-password-button"></button>
-+          </div>
-+        </form>
-+        <details id="jmapOAuthHelp">
-+          <summary data-l10n-id="jmap-signin-setup-summary"></summary>
-+          <p data-l10n-id="jmap-signin-setup-intro"></p>
-+          <dl>
-+            <dt data-l10n-id="jmap-signin-setup-client-id"></dt>
-+            <dd>
-+              <span id="jmapOAuthClientId"></span>
-+              <button id="jmapOAuthCopyClientId" data-l10n-id="jmap-signin-copy"></button>
-+            </dd>
-+            <dt data-l10n-id="jmap-signin-setup-redirect-uris"></dt>
-+            <dd id="jmapOAuthRedirectUris"></dd>
-+            <dt data-l10n-id="jmap-signin-setup-scopes"></dt>
-+            <dd id="jmapOAuthScopes"></dd>
-+          </dl>
-+          <p class="hint" data-l10n-id="jmap-signin-setup-note"></p>
-+        </details>
-+      </fieldset>
++        </fieldset>
++      </section>
 +
-+      <fieldset id="jmapServerAdmin">
-+        <legend data-l10n-id="jmap-server-admin-legend"></legend>
-+        <p id="jmapServerReason" role="status"></p>
-+        <p class="hint" data-l10n-id="jmap-server-key-intro"></p>
-+        <form id="jmapServerKeyForm">
-+          <div class="row">
-+            <label for="jmapServerKey" data-l10n-id="jmap-server-key-label"></label>
-+            <input id="jmapServerKey" type="password" autocomplete="off" spellcheck="false"
-+                   aria-describedby="jmapServerKeyState" />
-+          </div>
-+          <p id="jmapServerKeyState" class="hint"></p>
-+          <div class="row">
-+            <button id="jmapServerKeySave" type="submit" data-l10n-id="jmap-server-key-save"></button>
-+            <button id="jmapServerKeyRemove" type="button" data-l10n-id="jmap-server-key-remove"></button>
-+            <button id="jmapServerCheck" type="button" data-l10n-id="jmap-server-check"></button>
-+            <span id="jmapServerKeyStatus" class="status" role="status"></span>
-+          </div>
-+        </form>
-+      </fieldset>
-+
-+      <fieldset id="jmapQuota">
-+        <legend data-l10n-id="jmap-quota-legend"></legend>
-+        <ul id="jmapQuotaList"></ul>
-+        <div class="row">
-+          <span id="jmapQuotaStatus" class="status"></span>
-+          <button id="jmapQuotaRefresh" data-l10n-id="jmap-refresh"></button>
-+        </div>
-+      </fieldset>
-+
-+      <fieldset id="jmapVacation">
-+        <legend data-l10n-id="jmap-vacation-legend"></legend>
-+        <div class="row">
-+          <input id="jmapVacationEnabled" type="checkbox" />
-+          <label for="jmapVacationEnabled" data-l10n-id="jmap-vacation-enabled"></label>
-+        </div>
-+        <div class="row">
-+          <label for="jmapVacationFrom" data-l10n-id="jmap-vacation-from"></label>
-+          <input id="jmapVacationFrom" type="datetime-local" />
-+          <label for="jmapVacationTo" data-l10n-id="jmap-vacation-to"></label>
-+          <input id="jmapVacationTo" type="datetime-local" />
-+        </div>
-+        <div class="row">
-+          <label for="jmapVacationSubject" data-l10n-id="jmap-vacation-subject"></label>
-+          <input id="jmapVacationSubject" type="text" />
-+        </div>
-+        <label for="jmapVacationText" data-l10n-id="jmap-vacation-text"></label>
-+        <textarea id="jmapVacationText"></textarea>
-+        <label for="jmapVacationHtml" data-l10n-id="jmap-vacation-html"></label>
-+        <textarea id="jmapVacationHtml"></textarea>
-+        <div class="row">
-+          <span id="jmapVacationStatus" class="status"></span>
-+          <button id="jmapVacationSave" data-l10n-id="jmap-save"></button>
-+        </div>
-+      </fieldset>
-+
-+      <fieldset id="jmapSieve">
-+        <legend data-l10n-id="jmap-sieve-legend"></legend>
-+        <ul id="jmapSieveList"></ul>
-+        <div class="row">
-+          <span id="jmapSieveStatus" class="status"></span>
-+          <button id="jmapSieveNew" data-l10n-id="jmap-sieve-new"></button>
-+        </div>
-+        <div id="jmapSieveEditBox" hidden="hidden">
-+          <div class="row">
-+            <label for="jmapSieveName" data-l10n-id="jmap-sieve-name"></label>
-+            <input id="jmapSieveName" type="text" />
-+          </div>
-+          <textarea id="jmapSieveEditor" spellcheck="false"></textarea>
-+          <div class="row">
-+            <button id="jmapSieveSave" data-l10n-id="jmap-sieve-validate-save"></button>
-+            <button id="jmapSieveCancel" data-l10n-id="jmap-cancel"></button>
-+          </div>
-+        </div>
-+      </fieldset>
++      <section id="jmapPageServer" role="tabpanel" aria-labelledby="jmapTabServer" hidden="hidden">
++        <fieldset id="jmapServerAdmin">
++          <legend data-l10n-id="jmap-server-admin-legend"></legend>
++          <p id="jmapServerReason" role="status"></p>
++          <p class="hint" data-l10n-id="jmap-server-key-intro"></p>
++          <form id="jmapServerKeyForm">
++            <div class="row">
++              <label for="jmapServerKey" data-l10n-id="jmap-server-key-label"></label>
++              <input id="jmapServerKey" type="password" autocomplete="off" spellcheck="false"
++                     aria-describedby="jmapServerKeyState" />
++            </div>
++            <p id="jmapServerKeyState" class="hint"></p>
++            <div class="row">
++              <button id="jmapServerKeySave" type="submit" data-l10n-id="jmap-server-key-save"></button>
++              <button id="jmapServerKeyRemove" type="button" data-l10n-id="jmap-server-key-remove"></button>
++              <button id="jmapServerCheck" type="button" data-l10n-id="jmap-server-check"></button>
++              <span id="jmapServerKeyStatus" class="status" role="status"></span>
++            </div>
++          </form>
++        </fieldset>
++      </section>
 +    </div>
 +  </body>
 +</html>
@@ -52443,13 +52697,18 @@ index e766e764..c04ce134 100644
      if (this.listener) {
        this.listener.onQueryCompleted(aCollection);
 diff --git a/mailnews/jar.mn b/mailnews/jar.mn
-index 5661ae5f..40201d85 100644
+index 5661ae5f..51b1a6c0 100644
 --- a/mailnews/jar.mn
 +++ b/mailnews/jar.mn
-@@ -30,6 +30,8 @@ messenger.jar:
+@@ -30,6 +30,13 @@ messenger.jar:
      content/messenger/am-copies.js                                             (base/prefs/content/am-copies.js)
      content/messenger/am-junk.xhtml                                            (base/prefs/content/am-junk.xhtml)
      content/messenger/am-junk.js                                               (base/prefs/content/am-junk.js)
++    content/messenger/am-jmap-pages.js                                         (base/prefs/content/am-jmap-pages.js)
++    content/messenger/am-jmap-signin.js                                        (base/prefs/content/am-jmap-signin.js)
++    content/messenger/am-jmap-vacation.js                                      (base/prefs/content/am-jmap-vacation.js)
++    content/messenger/am-jmap-sieve.js                                         (base/prefs/content/am-jmap-sieve.js)
++    content/messenger/am-jmap-server.js                                        (base/prefs/content/am-jmap-server.js)
 +    content/messenger/am-jmap.js                                               (base/prefs/content/am-jmap.js)
 +    content/messenger/am-jmap.xhtml                                               (base/prefs/content/am-jmap.xhtml)
      content/messenger/am-offline.xhtml                                         (base/prefs/content/am-offline.xhtml)
