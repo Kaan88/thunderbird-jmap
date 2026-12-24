@@ -31283,10 +31283,10 @@ index 00000000..c0266b9c
 +    content/messenger/jmapserver/server.svg             (content/server.svg)
 diff --git a/mail/components/jmapserver/modules/JmapPersonal.sys.mjs b/mail/components/jmapserver/modules/JmapPersonal.sys.mjs
 new file mode 100644
-index 00000000..20588c0d
+index 00000000..c4ab3433
 --- /dev/null
 +++ b/mail/components/jmapserver/modules/JmapPersonal.sys.mjs
-@@ -0,0 +1,151 @@
+@@ -0,0 +1,192 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -31340,6 +31340,7 @@ index 00000000..20588c0d
 +    const info = await pending;
 +    if (!Array.isArray(info.permissions) || typeof info.edition != "string")
 +      throw new Error("invalid");
++    if (type == "ArchivedItem" && info.edition != "enterprise") throw new Error("enterprise");
 +    if (verbs.every(verb => info.permissions.includes("sys" + type + verb))) return;
 +    if (this.#server.authMethod == Ci.nsMsgAuthMethod.OAuth2) {
 +      const scopes = this.#server.getStringValue("oauth2.scopes").split(/\s+/);
@@ -31347,7 +31348,7 @@ index 00000000..20588c0d
 +        !scopes.includes("urn:stalwart:oauth:scope:full") &&
 +        !scopes.includes("urn:stalwart:oauth:scope:" + scope)
 +      )
-+        throw new Error("scope");
++        throw new Error(scope == "full" ? "full" : "scope");
 +    }
 +    throw new Error("permission");
 +  }
@@ -31407,6 +31408,46 @@ index 00000000..20588c0d
 +    if (kind == "update" && Object.hasOwn(result.updated ?? {}, id)) return;
 +    if (kind == "destroy" && result.destroyed?.includes(id)) return;
 +    throw new Error("unknown");
++  }
++
++  async archived(position) {
++    await this.access("ArchivedItem", ["Get", "Query", "Update"], "full");
++    const rows = await this.page("ArchivedItem", position);
++    const titles = {
++      Email: "subject",
++      CalendarEvent: "title",
++      ContactCard: "name",
++      FileNode: "name",
++      SieveScript: "name",
++    };
++    return rows.map(row => {
++      if (row.accountId != this.#id || !Object.hasOwn(titles, row["@type"]))
++        throw new Error("changed");
++      return {
++        id: row.id,
++        kind: row["@type"],
++        title: row[titles[row["@type"]]] || row.from || "",
++        until: row.archivedUntil,
++      };
++    });
++  }
++
++  async restore(ids) {
++    await this.access("ArchivedItem", ["Get", "Query", "Update"], "full");
++    for (let index = 0; index < ids.length; index += 50) {
++      const batch = ids.slice(index, index + 50);
++      // An administrator can see more than one account.
++      const { list } = await this.#call("ArchivedItem", "get", { ids: batch });
++      if (!batch.every(id => list.some(row => row.id == id && row.accountId == this.#id)))
++        throw new Error("changed");
++      const update = Object.fromEntries(batch.map(id => [id, { status: "requestRestore" }]));
++      try {
++        const answer = await this.#call("ArchivedItem", "set", { update });
++        if (!batch.every(id => Object.hasOwn(answer.updated ?? {}, id))) throw new Error("refused");
++      } catch {
++        throw new Error("unknown");
++      }
++    }
 +  }
 +
 +  addresses() {
@@ -38916,10 +38957,10 @@ index 00000000..8016d9e6
 +}
 diff --git a/mail/components/jmapserver/test/unit/test_jmapPersonal.js b/mail/components/jmapserver/test/unit/test_jmapPersonal.js
 new file mode 100644
-index 00000000..00dfb62a
+index 00000000..22e1b966
 --- /dev/null
 +++ b/mail/components/jmapserver/test/unit/test_jmapPersonal.js
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,195 @@
 +/* Any copyright is dedicated to the Public Domain.
 + * http://creativecommons.org/publicdomain/zero/1.0/ */
 +
@@ -39051,6 +39092,69 @@ index 00000000..00dfb62a
 +    () => new JmapPersonal(server, { ...client, supportsAccount: () => false }, send),
 +    /unavailable/
 +  );
++});
++
++add_task(async function test_archived_items() {
++  const rows = ["Email", "FileNode", "CalendarEvent", "ContactCard", "SieveScript"].map(
++    (kind, n) => ({
++      id: "id" + n,
++      accountId: "one",
++      "@type": kind,
++      subject: "mail",
++      title: "meeting",
++      name: "name" + n,
++      archivedUntil: "2099-12-01T00:00:00Z",
++    })
++  );
++  let restores = 0;
++  const send = async (server, client, calls) => {
++    if (!calls)
++      return {
++        permissions: ["sysArchivedItemQuery", "sysArchivedItemGet", "sysArchivedItemUpdate"],
++        edition: "enterprise",
++      };
++    const [[method, args, tag]] = calls;
++    const result = { accountId: "one" };
++    if (method.endsWith("/query")) {
++      result.ids = rows.slice(args.position, args.position + 3).map(r => r.id);
++    } else if (method.endsWith("/get")) {
++      result.list = rows.filter(row => args.ids.includes(row.id));
++    } else {
++      restores++;
++      Assert.deepEqual(Object.keys(args.update), ["id1", "id3"]);
++      for (const value of Object.values(args.update))
++        Assert.deepEqual(value, { status: "requestRestore" });
++      result.updated = { id1: null, id3: null };
++    }
++    return [[method, result, tag]];
++  };
++  const api = new JmapPersonal(server, (active.client = session()), send);
++  const first = await api.archived(0);
++  const all = [...first, ...(await api.archived(first.length))];
++  Assert.deepEqual(
++    all.map(r => r.title),
++    ["mail", "name1", "meeting", "name3", "name4"]
++  );
++  Assert.deepEqual(
++    all.map(r => r.kind),
++    rows.map(r => r["@type"])
++  );
++  Assert.equal(all[0].until, rows[0].archivedUntil);
++  await api.restore(["id1", "id3"]);
++  rows[1].accountId = "different";
++  await Assert.rejects(api.restore(["id1"]), /changed/);
++  Assert.equal(restores, 1);
++  const community = new JmapPersonal(server, (active.client = session()), async () => ({
++    permissions: [],
++    edition: "community",
++  }));
++  await Assert.rejects(community.archived(0), /enterprise/);
++  const oauth = new JmapPersonal(
++    { ...server, authMethod: Ci.nsMsgAuthMethod.OAuth2, getStringValue: () => "" },
++    (active.client = session()),
++    async () => ({ permissions: [], edition: "enterprise" })
++  );
++  await Assert.rejects(oauth.archived(0), /full/);
 +});
 diff --git a/mail/components/jmapserver/test/unit/test_jmapServerAdmin.js b/mail/components/jmapserver/test/unit/test_jmapServerAdmin.js
 new file mode 100644
@@ -45174,10 +45278,10 @@ index c67413e1..d65d3d80 100644
 +mail-context-jmap-always-move = Always move mail from this sender…
 diff --git a/mail/locales/en-US/messenger/preferences/am-jmap.ftl b/mail/locales/en-US/messenger/preferences/am-jmap.ftl
 new file mode 100644
-index 00000000..98d50333
+index 00000000..b23256f8
 --- /dev/null
 +++ b/mail/locales/en-US/messenger/preferences/am-jmap.ftl
-@@ -0,0 +1,210 @@
+@@ -0,0 +1,225 @@
 +# This Source Code Form is subject to the terms of the Mozilla Public
 +# License, v. 2.0. If a copy of the MPL was not distributed with this
 +# file, You can obtain one at http://mozilla.org/MPL/2.0/.
@@ -45388,6 +45492,21 @@ index 00000000..98d50333
 +jmap-personal-delete = Delete
 +jmap-personal-delete-confirm = Delete { $address }? Mail sent to this address will be refused.
 +jmap-personal-empty = No matches.
++
++jmap-page-recovery = Recover deleted items
++jmap-personal-enterprise = Recovery needs Stalwart Enterprise. Ask your administrator about enabling it.
++jmap-personal-full = Recovery requires the full OAuth scope. Use a sign-in that grants full access.
++jmap-personal-restore = Restore selected items
++jmap-personal-requested = Restore requested. The server may take a moment.
++jmap-personal-search-loaded = Search loaded items
++jmap-personal-more = Load more
++jmap-personal-untitled = Untitled
++jmap-personal-item-email = Message
++jmap-personal-item-calendarevent = Event
++jmap-personal-item-contactcard = Contact
++jmap-personal-item-filenode = File
++jmap-personal-item-sievescript = Sieve script
++jmap-personal-until-recovery = Can be restored until { $date }
 diff --git a/mail/modules/AttachmentInfo.sys.mjs b/mail/modules/AttachmentInfo.sys.mjs
 index a9003439..38b3f18e 100644
 --- a/mail/modules/AttachmentInfo.sys.mjs
@@ -50557,10 +50676,10 @@ index 00000000..0b19fd0b
 +}
 diff --git a/mailnews/base/prefs/content/am-jmap-personal.js b/mailnews/base/prefs/content/am-jmap-personal.js
 new file mode 100644
-index 00000000..6d8006b2
+index 00000000..06ee1c35
 --- /dev/null
 +++ b/mailnews/base/prefs/content/am-jmap-personal.js
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,287 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -50629,6 +50748,7 @@ index 00000000..6d8006b2
 +      "invalid",
 +      "refused",
 +      "enterprise",
++      "full",
 +    ].includes(error.message)
 +      ? error.message
 +      : "unavailable";
@@ -50651,9 +50771,71 @@ index 00000000..6d8006b2
 +        this.error(failure);
 +      } else {
 +        // Read after success and after a lost reply. Never replay a write.
-+        await personalPages.show(this.name, failure ? "unknown" : "saved");
++        await personalPages.show(
++          this.name,
++          failure ? "unknown" : this.name == "Recovery" ? "requested" : "saved"
++        );
 +      }
 +    }
++  }
++
++  async recovery() {
++    const rows = new Map();
++    const selected = new Set();
++    const search = this.input("search-loaded", "search");
++    const list = this.node("ul");
++    const restore = this.button("restore", () => {
++      const ids = Array.from(selected);
++      return this.change(() => this.api.restore(ids));
++    });
++    const render = () => {
++      list.replaceChildren();
++      for (const row of rows.values()) {
++        if (!row.title.toLowerCase().includes(search.value.toLowerCase())) continue;
++        const label = this.node("label");
++        const check = this.node("input");
++        check.type = "checkbox";
++        check.checked = selected.has(row.id);
++        check.addEventListener("change", () => {
++          if (check.checked) selected.add(row.id);
++          else selected.delete(row.id);
++          restore.disabled = !selected.size;
++        });
++        const li = this.node("li");
++        label.append(
++          check,
++          this.node("strong", "item-" + row.kind.toLowerCase()),
++          row.title || this.node("span", "untitled"),
++          this.node("span", "until-recovery", { date: new Date(row.until).toLocaleString() })
++        );
++        li.append(label);
++        list.append(li);
++      }
++      restore.disabled = !selected.size;
++      if (!list.childElementCount) list.append(this.node("li", "empty"));
++    };
++    const read = async () => {
++      more.disabled = true;
++      try {
++        const page = await this.api.archived(rows.size);
++        if (!this.current) return;
++        for (const row of page) {
++          if (rows.has(row.id)) throw new Error("changed");
++          rows.set(row.id, row);
++        }
++        more.hidden = !page.length;
++        render();
++      } finally {
++        more.disabled = false;
++      }
++    };
++    const more = this.button("more", read);
++    search.addEventListener("input", () => {
++      selected.clear();
++      render();
++    });
++    await read();
++    if (this.current) this.body.append(list, more, restore);
 +  }
 +
 +  async masks() {
@@ -52862,10 +53044,10 @@ index 00000000..9800ca38
 +});
 diff --git a/mailnews/base/prefs/content/am-jmap.xhtml b/mailnews/base/prefs/content/am-jmap.xhtml
 new file mode 100644
-index 00000000..85f565ec
+index 00000000..9e1f81c3
 --- /dev/null
 +++ b/mailnews/base/prefs/content/am-jmap.xhtml
-@@ -0,0 +1,264 @@
+@@ -0,0 +1,268 @@
 +<?xml version="1.0"?>
 +
 +<!-- This Source Code Form is subject to the terms of the Mozilla Public
@@ -52970,6 +53152,8 @@ index 00000000..85f565ec
 +                data-l10n-id="jmap-page-masks" data-personal="Masks" hidden="hidden"></button>
 +        <button type="button" id="jmapTabSignIn" role="tab" aria-controls="jmapPageSignIn"
 +                data-l10n-id="jmap-page-signin"></button>
++        <button type="button" id="jmapTabRecovery" role="tab" aria-controls="jmapPageRecovery"
++                data-l10n-id="jmap-page-recovery" data-personal="Recovery" hidden="hidden"></button>
 +        <button type="button" id="jmapTabServer" role="tab" aria-controls="jmapPageServer"
 +                data-l10n-id="jmap-page-server" hidden="hidden"></button>
 +      </div>
@@ -53105,6 +53289,8 @@ index 00000000..85f565ec
 +          </details>
 +        </fieldset>
 +      </section>
++
++      <section id="jmapPageRecovery" class="personal" role="tabpanel" aria-labelledby="jmapTabRecovery" hidden="hidden"></section>
 +
 +      <section id="jmapPageServer" role="tabpanel" aria-labelledby="jmapTabServer" hidden="hidden">
 +        <fieldset id="jmapServerAdmin">
