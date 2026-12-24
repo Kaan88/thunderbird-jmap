@@ -30037,10 +30037,10 @@ index 00000000..5dc0183d
 +</html>
 diff --git a/mail/components/jmapserver/content/jmapServerCharts.js b/mail/components/jmapserver/content/jmapServerCharts.js
 new file mode 100644
-index 00000000..499bbb74
+index 00000000..843fe817
 --- /dev/null
 +++ b/mail/components/jmapserver/content/jmapServerCharts.js
-@@ -0,0 +1,689 @@
+@@ -0,0 +1,693 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -30538,6 +30538,10 @@ index 00000000..499bbb74
 +    const rtl = () => graph.matches(":dir(rtl)");
 +    graph.addEventListener("pointermove", event => {
 +      const { left, width } = graph.getBoundingClientRect();
++      // A page change can hide the graph before the event is handled.
++      if (!width) {
++        return;
++      }
 +      const fraction = (event.clientX - left) / width;
 +      show(Math.floor((rtl() ? 1 - fraction : fraction) * dates.length));
 +    });
@@ -35626,10 +35630,10 @@ index 00000000..a69eb375
 +});
 diff --git a/mail/components/jmapserver/test/browser/browser_jmapServerTab.js b/mail/components/jmapserver/test/browser/browser_jmapServerTab.js
 new file mode 100644
-index 00000000..617ca3b4
+index 00000000..8f13a56c
 --- /dev/null
 +++ b/mail/components/jmapserver/test/browser/browser_jmapServerTab.js
-@@ -0,0 +1,1488 @@
+@@ -0,0 +1,1495 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -36795,6 +36799,8 @@ index 00000000..617ca3b4
 +  });
 +  Assert.equal(chart.querySelectorAll(".series-area").length, 2);
 +
++  // The previous test left a list open, with the dashboard hidden.
++  await goToPage(win, "overview");
 +  win.document.getElementById("dashboard").append(chart);
 +  const graph = chart.querySelector(".graph");
 +  const tip = graph.querySelector(".chart-tip");
@@ -36809,6 +36815,11 @@ index 00000000..617ca3b4
 +    );
 +  };
 +  Assert.ok(tip.hidden);
++  chart.hidden = true;
++  move(0);
++  Assert.ok(tip.hidden, "ignore movement while the graph has no width");
++  chart.hidden = false;
++  Assert.greater(graph.getBoundingClientRect().width, 0);
 +  move(2.5 / 60);
 +  Assert.deepEqual(values(), ["5", "2"], "the upper series is not the sum");
 +  Assert.equal(cursor.querySelectorAll(".chart-dot:not([hidden])").length, 2);
@@ -38339,10 +38350,10 @@ index 00000000..8016d9e6
 +}
 diff --git a/mail/components/jmapserver/test/unit/test_jmapServerAdmin.js b/mail/components/jmapserver/test/unit/test_jmapServerAdmin.js
 new file mode 100644
-index 00000000..d0dd0d4b
+index 00000000..bceb6c66
 --- /dev/null
 +++ b/mail/components/jmapserver/test/unit/test_jmapServerAdmin.js
-@@ -0,0 +1,2156 @@
+@@ -0,0 +1,2182 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -38883,8 +38894,34 @@ index 00000000..d0dd0d4b
 +  // An answer that changes what is known is one too.
 +  fake.users.set(basic, "admin");
 +  fake.licensed = false;
-+  Assert.ok(await JmapServerAdmin.ask(server));
-+  Assert.deepEqual(JmapServerAdmin.state(server), hidden("unlicensed"));
++  // A 401 marks the password as refused. Merely restoring the account
++  // on the server does not give permission to send it again.
++  fake.forget();
++  Assert.ok(!(await JmapServerAdmin.ask(server)), "still no Retry");
++  Assert.equal(fake.requests.length, 0);
++
++  const { JmapPasswordPrompts } = ChromeUtils.importESModule(
++    "resource:///modules/jmap/JmapAuth.sys.mjs"
++  );
++  const realWindow = JmapPasswordPrompts.window;
++  const realPrompt = Services.prompt;
++  let retries = 0;
++  JmapPasswordPrompts.window = () => ({});
++  Services.prompt = {
++    QueryInterface: ChromeUtils.generateQI(["nsIPromptService"]),
++    confirmEx() {
++      retries++;
++      return 0; // Retry
++    },
++  };
++  try {
++    Assert.ok(await JmapServerAdmin.ask(server));
++    Assert.equal(retries, 1);
++    Assert.deepEqual(JmapServerAdmin.state(server), hidden("unlicensed"));
++  } finally {
++    Services.prompt = realPrompt;
++    JmapPasswordPrompts.window = realWindow;
++  }
 +});
 +
 +add_task(async function test_other_account_types_cause_no_request() {
