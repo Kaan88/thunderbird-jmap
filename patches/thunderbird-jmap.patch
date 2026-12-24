@@ -45707,10 +45707,10 @@ index c67413e1..9816a7e6 100644
 +    .label = Add to safe senders…
 diff --git a/mail/locales/en-US/messenger/preferences/am-jmap.ftl b/mail/locales/en-US/messenger/preferences/am-jmap.ftl
 new file mode 100644
-index 00000000..bc89b6f6
+index 00000000..85cfb97e
 --- /dev/null
 +++ b/mail/locales/en-US/messenger/preferences/am-jmap.ftl
-@@ -0,0 +1,260 @@
+@@ -0,0 +1,261 @@
 +# This Source Code Form is subject to the terms of the Mozilla Public
 +# License, v. 2.0. If a copy of the MPL was not distributed with this
 +# file, You can obtain one at http://mozilla.org/MPL/2.0/.
@@ -45971,6 +45971,7 @@ index 00000000..bc89b6f6
 +jmap-personal-zone = Time zone
 +jmap-personal-language = Language tag (for example, en-GB)
 +jmap-personal-region-invalid = Use a valid language tag and time zone.
++jmap-signin-settings-scope = Request access to personal settings on sign-in. Select only if your administrator has allowed the Settings scope for this app.
 diff --git a/mail/modules/AttachmentInfo.sys.mjs b/mail/modules/AttachmentInfo.sys.mjs
 index a9003439..38b3f18e 100644
 --- a/mail/modules/AttachmentInfo.sys.mjs
@@ -52700,10 +52701,10 @@ index 00000000..27222e82
 +}
 diff --git a/mailnews/base/prefs/content/am-jmap-signin.js b/mailnews/base/prefs/content/am-jmap-signin.js
 new file mode 100644
-index 00000000..eee54dea
+index 00000000..5dbc9447
 --- /dev/null
 +++ b/mailnews/base/prefs/content/am-jmap-signin.js
-@@ -0,0 +1,317 @@
+@@ -0,0 +1,329 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -52755,6 +52756,9 @@ index 00000000..eee54dea
 +async function loadSignIn() {
 +  const view = gView;
 +  const load = ++gSignInLoads;
++  const scope = document.getElementById("jmapSettingsScope");
++  scope.checked = false;
++  scope.parentElement.hidden = true;
 +  let JmapOAuth;
 +  try {
 +    JmapOAuth = getJmapOAuth();
@@ -52776,6 +52780,7 @@ index 00000000..eee54dea
 +  updateSignInUI();
 +  setStatus("jmapSignInStatus", "jmap-signin-checking");
 +  let available = false;
++  let discovered;
 +  let error = null;
 +  try {
 +    // The address in use: an account without one of its own has the one
@@ -52783,7 +52788,8 @@ index 00000000..eee54dea
 +    const sessionUrl = ChromeUtils.importESModule(
 +      "resource:///modules/jmap/JmapAuth.sys.mjs"
 +    ).sessionUrlOf(view.server);
-+    available = !!sessionUrl && !!(await JmapOAuth.discover(sessionUrl));
++    discovered = sessionUrl && await JmapOAuth.discover(sessionUrl);
++    available = !!discovered;
 +  } catch (e) {
 +    error = e;
 +  }
@@ -52791,6 +52797,9 @@ index 00000000..eee54dea
 +    // Another account is shown, or the address was changed meanwhile.
 +    return;
 +  }
++  scope.parentElement.hidden = !discovered?.scopesSupported?.includes(
++    "urn:stalwart:oauth:scope:settings"
++  );
 +  gOAuthAvailable = available;
 +  gSignInBusy = !!gSignInAbort;
 +  if (error) {
@@ -52917,7 +52926,10 @@ index 00000000..eee54dea
 +      "jmap-signin-progress",
 +      "jmap-signin-done",
 +      server =>
-+        getJmapOAuth().setupServer(server, { signal: gSignInAbort.signal })
++        getJmapOAuth().setupServer(server, {
++          signal: gSignInAbort.signal,
++          settings: document.getElementById("jmapSettingsScope").checked,
++        })
 +    );
 +  } finally {
 +    clearTimeout(timer);
@@ -52967,6 +52979,7 @@ index 00000000..eee54dea
 +        await getJmapOAuth().signInWithPassword(server, {
 +          password,
 +          totp,
++          settings: document.getElementById("jmapSettingsScope").checked,
 +          signal: gSignInAbort.signal,
 +        });
 +        if (view != gView) {
@@ -53657,10 +53670,10 @@ index 00000000..9800ca38
 +});
 diff --git a/mailnews/base/prefs/content/am-jmap.xhtml b/mailnews/base/prefs/content/am-jmap.xhtml
 new file mode 100644
-index 00000000..ebe39570
+index 00000000..052fe249
 --- /dev/null
 +++ b/mailnews/base/prefs/content/am-jmap.xhtml
-@@ -0,0 +1,280 @@
+@@ -0,0 +1,284 @@
 +<?xml version="1.0"?>
 +
 +<!-- This Source Code Form is subject to the terms of the Mozilla Public
@@ -53873,6 +53886,10 @@ index 00000000..ebe39570
 +            <span id="jmapSignInStatus" class="status" role="status"></span>
 +          </div>
 +          <p id="jmapSignInUnavailable" class="hint" hidden="hidden" data-l10n-id="jmap-signin-unavailable"></p>
++          <label hidden="hidden">
++            <input type="checkbox" id="jmapSettingsScope" autocomplete="off" />
++            <span data-l10n-id="jmap-signin-settings-scope"></span>
++          </label>
 +          <form id="jmapPasswordSignInForm">
 +            <p class="hint" data-l10n-id="jmap-signin-password-intro"></p>
 +            <div class="row">
@@ -63693,10 +63710,10 @@ index 00000000..094e5ecb
 +}
 diff --git a/mailnews/protocols/jmap/modules/JmapOAuth.sys.mjs b/mailnews/protocols/jmap/modules/JmapOAuth.sys.mjs
 new file mode 100644
-index 00000000..3bc81f76
+index 00000000..088ee494
 --- /dev/null
 +++ b/mailnews/protocols/jmap/modules/JmapOAuth.sys.mjs
-@@ -0,0 +1,1047 @@
+@@ -0,0 +1,1053 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -63985,10 +64002,11 @@ index 00000000..3bc81f76
 +   * @param {object} [options.session] - Already fetched (unauthenticated)
 +   *   session JSON, used to pick scopes by capability.
 +   * @param {Function} [options.fetch] - Replacement for globalThis.fetch.
++   * @param {boolean} [options.settings] - Request settings only for a client registered for it.
 +   * @returns {Promise<?OAuthInfo>} null when OAuth is not usable.
 +   * @throws {DOMException} AbortError when aborted.
 +   */
-+  async discover(sessionUrl, { signal, session, fetch } = {}) {
++  async discover(sessionUrl, { signal, session, fetch, settings = false } = {}) {
 +    const fetchFn = fetch ?? globalThis.fetch;
 +    let origin;
 +    try {
@@ -64101,7 +64119,8 @@ index 00000000..3bc81f76
 +      scopes: this.chooseScopes(
 +        session?.capabilities,
 +        scopesSupported,
-+        !!Object.keys(session?.accounts ?? {}).length
++        !!Object.keys(session?.accounts ?? {}).length,
++        settings
 +      ),
 +    };
 +  },
@@ -64115,9 +64134,10 @@ index 00000000..3bc81f76
 +   *   unknown, in which case nothing is filtered out.
 +   * @param {boolean} [complete=true] - Whether the capabilities are those of
 +   *   an account.
++   * @param {boolean} [settings] - Request settings only for a client registered for it.
 +   * @returns {string} Space-separated scopes.
 +   */
-+  chooseScopes(capabilities, scopesSupported, complete = true) {
++  chooseScopes(capabilities, scopesSupported, complete = true, settings = false) {
 +    const caps = capabilitySet(capabilities);
 +    // Some servers only tell what they support once signed in. Then ask for all
 +    // scopes the sign-in service lists.
@@ -64131,7 +64151,7 @@ index 00000000..3bc81f76
 +      }
 +    }
 +    const supported = scopesSupported?.length ? new Set(scopesSupported) : null;
-+    if (supported?.has("urn:stalwart:oauth:scope:settings")) {
++    if (settings && supported?.has("urn:stalwart:oauth:scope:settings")) {
 +      scopes.push("urn:stalwart:oauth:scope:settings");
 +    }
 +    return scopes.filter(s => !supported || supported.has(s)).join(" ");
@@ -64305,14 +64325,15 @@ index 00000000..3bc81f76
 +   * @param {nsIMsgIncomingServer} server
 +   * @param {object} [options]
 +   * @param {AbortSignal} [options.signal]
++   * @param {boolean} [options.settings] - Request settings only for a client registered for it.
 +   * @returns {Promise<OAuthInfo>}
 +   * @throws {Error} If the server does not support OAuth sign-in.
 +   */
-+  async setupServer(server, { signal } = {}) {
++  async setupServer(server, { signal, settings = false } = {}) {
 +    // The server the user signs in to, also if the address is changed while
 +    // the browser is open.
 +    const origin = lazy.JmapAuth.sessionOrigin(server);
-+    const { info, client } = await this._discoverForServer(server, signal);
++    const { info, client } = await this._discoverForServer(server, signal, settings);
 +    const values = this.prefValues(info, client);
 +    // Nothing of the account is changed before the sign-in worked: mail,
 +    // contacts and calendars go on with the password meanwhile, and a sign-in
@@ -64373,10 +64394,11 @@ index 00000000..3bc81f76
 +   *
 +   * @param {nsIMsgIncomingServer} server
 +   * @param {?AbortSignal} signal
++   * @param {boolean} [settings] - Request settings only for a client registered for it.
 +   * @returns {Promise<{info: OAuthInfo, client: OAuthClient}>}
 +   * @throws {Error} If the server does not support OAuth sign-in.
 +   */
-+  async _discoverForServer(server, signal) {
++  async _discoverForServer(server, signal, settings) {
 +    // The address in use: an account without one of its own has the one
 +    // that goes with its server name.
 +    const sessionUrl = lazy.JmapAuth.sessionUrlOf(server);
@@ -64395,7 +64417,7 @@ index 00000000..3bc81f76
 +    } catch (e) {
 +      rethrowAbort(e, signal);
 +    }
-+    const info = await this.discover(sessionUrl, { signal, session });
++    const info = await this.discover(sessionUrl, { signal, session, settings });
 +    if (!info) {
 +      throw new Error("This server does not support OAuth sign-in");
 +    }
@@ -64630,14 +64652,15 @@ index 00000000..3bc81f76
 +   * @param {string} options.password
 +   * @param {?string} [options.totp]
 +   * @param {AbortSignal} [options.signal]
++   * @param {boolean} [options.settings] - Request settings only for a client registered for it.
 +   * @returns {Promise<OAuthInfo>}
 +   * @throws {JmapSignInError}
 +   */
-+  async signInWithPassword(server, { password, totp, signal } = {}) {
++  async signInWithPassword(server, { password, totp, signal, settings = false } = {}) {
 +    const origin = lazy.JmapAuth.sessionOrigin(server);
 +    let info, client;
 +    try {
-+      ({ info, client } = await this._discoverForServer(server, signal));
++      ({ info, client } = await this._discoverForServer(server, signal, settings));
 +    } catch (e) {
 +      rethrowAbort(e, signal);
 +      throw new JmapSignInError("unavailable", e.message, { cause: e });
@@ -84300,10 +84323,10 @@ index 00000000..5960aaaa
 +});
 diff --git a/mailnews/protocols/jmap/test/unit/test_jmap_oauth_discovery.js b/mailnews/protocols/jmap/test/unit/test_jmap_oauth_discovery.js
 new file mode 100644
-index 00000000..6ea5db2b
+index 00000000..4f28d1d4
 --- /dev/null
 +++ b/mailnews/protocols/jmap/test/unit/test_jmap_oauth_discovery.js
-@@ -0,0 +1,377 @@
+@@ -0,0 +1,381 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -84677,7 +84700,11 @@ index 00000000..6ea5db2b
 +add_task(function test_settings_without_full_access() {
 +  const settings = "urn:stalwart:oauth:scope:settings";
 +  const full = "urn:stalwart:oauth:scope:full";
-+  const requested = JmapOAuth.chooseScopes({}, [settings, full]).split(" ");
++  // Discovery lists scopes supported by the server, not necessarily by
++  // the registered client. Old registrations must still be able to sign in.
++  Assert.ok(!JmapOAuth.chooseScopes({}, [settings, full]).includes(settings));
++  Assert.ok(!JmapOAuth.chooseScopes({}, [full], true, true).includes(settings));
++  const requested = JmapOAuth.chooseScopes({}, [settings, full], true, true).split(" ");
 +  Assert.ok(requested.includes(settings));
 +  Assert.ok(!requested.includes(full));
 +});
