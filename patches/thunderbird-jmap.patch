@@ -21028,7 +21028,7 @@ index 83f6ae99..985295a3 100644
 +  console.error(e);
 +}
 diff --git a/mail/components/compose/content/MsgComposeCommands.js b/mail/components/compose/content/MsgComposeCommands.js
-index d5d0f97c..5303cc12 100644
+index d5d0f97c..73d5f1e8 100644
 --- a/mail/components/compose/content/MsgComposeCommands.js
 +++ b/mail/components/compose/content/MsgComposeCommands.js
 @@ -2195,6 +2195,12 @@ function updateOptionItems() {
@@ -21044,7 +21044,448 @@ index d5d0f97c..5303cc12 100644
    goUpdateCommand("cmd_toggleAttachmentPane");
    goUpdateCommand("cmd_attachCloud");
    goUpdateCommand("cmd_convertCloud");
-@@ -8219,6 +8225,19 @@ function AttachFile() {
+@@ -3124,6 +3130,10 @@ function DoCommandPrint() {
+  * @param {boolean} aDisable - true = lock the window. false = unlock the window.
+  */
+ function ToggleWindowLock(aDisable) {
++  if (!aDisable && gUndoSendOffered) {
++    // Sent already: the window only waits for Undo, and closes after that.
++    return;
++  }
+   if (aDisable) {
+     // Save the active element so we can focus it again.
+     ToggleWindowLock.activeElement = document.activeElement;
+@@ -6166,12 +6176,357 @@ function SetComposeDetails(newValues) {
+   gContentChanged = true;
+ }
+ 
++function scheduledSendModule() {
++  return ChromeUtils.importESModule(
++    "resource:///modules/jmap/JmapScheduledSend.sys.mjs"
++  );
++}
++
++function scheduledSendContext() {
++  const identity = gCurrentIdentity;
++  if (!identity) return null;
++  const outgoing = MailServices.outgoingServer.getServerByIdentity(identity);
++  if (outgoing?.type != "jmap") return null;
++  const server = outgoing.wrappedJSObject.incomingServer;
++  if (!server || server.key != MailServices.accounts.getAccount(getCurrentAccountKey())?.incomingServer?.key) {
++    return null;
++  }
++  return { server, outgoingKey: outgoing.key, identityKey: identity.key };
++}
++
++async function getScheduledDelivery() {
++  const context = scheduledSendContext();
++  if (!context || Services.io.offline) return null;
++  const { JmapAccountRegistry } = ChromeUtils.importESModule(
++    "resource:///modules/jmap/JmapAccountRegistry.sys.mjs"
++  );
++  const client = await JmapAccountRegistry.cachedClient(context.server.key);
++  if (!client || context.identityKey != gCurrentIdentity?.key) return null;
++  const api = new (scheduledSendModule().JmapScheduledSend)(context.server, client);
++  return api.maxSeconds ? { ...context, serverKey: context.server.key, client, api } : null;
++}
++
++async function getOptionalUndoDelivery() {
++  const context = scheduledSendContext();
++  if (!context?.server.getBoolValue("jmap_undo_send") || !gCurrentIdentity.doFcc ||
++      MailUtils.getExistingFolder(gCurrentIdentity.fccFolderURI)?.server.key != context.server.key) {
++    return null;
++  }
++  const delivery = await getScheduledDelivery();
++  if (!delivery || delivery.identityKey != context.identityKey) return null;
++  delivery.delaySeconds = Math.min(15, delivery.api.maxSeconds);
++  return delivery;
++}
++
++async function updateScheduledSendMenu(event) {
++  if (event.target.id != "menu_FilePopup") return;
++  const visible = !!(await getScheduledDelivery().catch(() => null));
++  document.getElementById("menu-jmap-schedule").hidden = !visible;
++  document.getElementById("menu-jmap-scheduled").hidden = !visible;
++  document.getElementById("menu-jmap-undo-delay").hidden = !visible;
++  document.getElementById("menu-jmap-schedule").disabled =
++    !defaultController.isCommandEnabled("cmd_sendNow");
++  document.getElementById("menu-jmap-undo-delay").setAttribute(
++    "checked",
++    visible && scheduledSendContext()?.server.getBoolValue("jmap_undo_send")
++  );
++}
++
++function toggleJmapUndoDelay() {
++  const context = scheduledSendContext();
++  if (context) {
++    context.server.setBoolValue("jmap_undo_send", !context.server.getBoolValue("jmap_undo_send"));
++  }
++}
++
++function scheduledStatus(dialog, id) {
++  document.l10n.setAttributes(dialog.querySelector("[role=status]"), id);
++}
++
++async function chooseScheduledDate(delivery) {
++  const dialog = document.getElementById("jmapScheduleDate");
++  const date = dialog.querySelector("input");
++  date.value = "";
++  dialog.querySelector("[role=status]").textContent = "";
++  dialog.querySelector("[role=status]").removeAttribute("data-l10n-id");
++  dialog.returnValue = "";
++  let result = null;
++  dialog.querySelector("form").onsubmit = event => {
++    event.preventDefault();
++    if (event.submitter.value != "accept") {
++      dialog.close();
++      return;
++    }
++    const time = new Date(date.value).getTime();
++    try {
++      scheduledSendModule().holdUntil(time, delivery.api.maxSeconds);
++      result = time;
++      dialog.close();
++    } catch {
++      scheduledStatus(dialog, "compose-jmap-schedule-time-error");
++      date.focus();
++    }
++  };
++  return new Promise(resolve => {
++    dialog.addEventListener("close", () => resolve(result), { once: true });
++    dialog.showModal();
++  });
++}
++
++async function scheduleCurrentMessage() {
++  if (document.getElementById("jmapScheduleDate").open) return;
++  const delivery = await getScheduledDelivery();
++  if (!delivery || !defaultController.isCommandEnabled("cmd_sendNow")) return;
++  const time = await chooseScheduledDate(delivery);
++  if (time == null || gCurrentIdentity?.key != delivery.identityKey) return;
++  await pillifyRecipients();
++  await GenericSendMessage(Ci.nsIMsgCompDeliverMode.Now, { ...delivery, time });
++}
++
++async function showScheduledMessages() {
++  const dialog = document.getElementById("jmapScheduled");
++  if (dialog.open) return;
++  const delivery = await getScheduledDelivery();
++  if (!delivery) return;
++  const list = dialog.querySelector("ul");
++  const isCurrent = () => dialog.open && gCurrentIdentity?.key == delivery.identityKey;
++  const load = async result => {
++    list.replaceChildren();
++    scheduledStatus(dialog, "compose-jmap-schedule-loading");
++    try {
++      const entries = await delivery.api.entries();
++      if (!isCurrent()) return;
++      scheduledStatus(dialog, result || (entries.length
++        ? "compose-jmap-schedule-ready" : "compose-jmap-schedule-empty"));
++      const makeButton = (label, action) => {
++        const button = document.createElementNS("http://www.w3.org/1999/xhtml", "button");
++        button.type = "button";
++        document.l10n.setAttributes(button, label);
++        button.addEventListener("click", action);
++        return button;
++      };
++      for (const entry of entries) {
++        const item = document.createElementNS("http://www.w3.org/1999/xhtml", "li");
++        const subject = document.createElementNS("http://www.w3.org/1999/xhtml", "span");
++        const recipients = (entry.envelope?.rcptTo ?? []).map(to => to.email).join(", ");
++        subject.textContent = entry.email?.subject || recipients;
++        const time = document.createElementNS("http://www.w3.org/1999/xhtml", "time");
++        time.textContent = new Date(entry.sendAt).toLocaleString();
++        const change = async reschedule => {
++          if (!isCurrent()) return;
++          const buttons = Array.from(list.querySelectorAll("button"));
++          for (const button of buttons) button.disabled = true;
++          try {
++            const date = reschedule ? await chooseScheduledDate(delivery) : null;
++            if (!isCurrent() || (reschedule && date == null)) return;
++            if (!reschedule) {
++              const message = await document.l10n.formatValue(entry.email
++                ? "compose-jmap-schedule-cancel-confirm" : "compose-jmap-schedule-stop-confirm");
++              if (!isCurrent() || !Services.prompt.confirm(window, null, message)) return;
++            }
++            const done = await delivery.api.change(entry.id, date);
++            if (isCurrent()) {
++              await load({
++                saved: "compose-jmap-schedule-saved",
++                stopped: "compose-jmap-schedule-stopped",
++              }[done] ?? "compose-jmap-schedule-back");
++              dialog.querySelector("form button").focus();
++            }
++          } catch (error) {
++            if (isCurrent()) {
++              await load({
++                "reschedule-unknown": "compose-jmap-schedule-unknown",
++                "reschedule-refused": "compose-jmap-schedule-refused",
++              }[error.message] ?? "compose-jmap-schedule-failed");
++            }
++          } finally {
++            for (const button of buttons) button.disabled = false;
++          }
++        };
++        item.append(subject, " — ", time, " ");
++        if (entry.email) {
++          item.append(makeButton("compose-jmap-schedule-cancel", () => change(false)),
++            makeButton("compose-jmap-schedule-reschedule", () => change(true)));
++        } else {
++          // Deleted, but still to be sent.
++          item.append(makeButton("compose-jmap-schedule-stop", () => change(false)));
++        }
++        list.append(item);
++      }
++    } catch {
++      if (isCurrent()) scheduledStatus(dialog, "compose-jmap-schedule-failed");
++    }
++  };
++  dialog.showModal();
++  await load();
++}
++
++var gUndoSendOffered = false;
++
++async function offerJmapUndo(delivery) {
++  if (!delivery.delaySeconds || !delivery.result?.sendAt) return;
++  const remaining = Date.parse(delivery.result.sendAt) - Date.now();
++  if (!(remaining > 0)) return;
++  // The end of sending unlocks the window, before or after this. The message
++  // must not be sent again from it.
++  gUndoSendOffered = true;
++  ToggleWindowLock(true);
++  const dialog = document.getElementById("jmapUndoSend");
++  const undo = dialog.querySelector("button[value=undo]");
++  undo.disabled = false;
++  const finished = new Promise(resolve =>
++    dialog.addEventListener("close", resolve, { once: true })
++  );
++  const timer = setTimeout(() => dialog.close(), remaining);
++  dialog.querySelector("form").onsubmit = async event => {
++    event.preventDefault();
++    if (event.submitter.value != "undo") {
++      dialog.close();
++      return;
++    }
++    undo.disabled = true;
++    clearTimeout(timer);
++    try {
++      await delivery.api.change(delivery.result.submissionId, null, { undo: true });
++      scheduledStatus(dialog, "compose-jmap-schedule-back");
++    } catch (error) {
++      scheduledStatus(dialog, "compose-jmap-schedule-failed");
++      // A connection that failed for a moment. The server still decides.
++      undo.disabled = error.message == "not-canceled";
++    }
++  };
++  dialog.showModal();
++  await finished;
++  clearTimeout(timer);
++}
++
++const RECIPIENT_TYPOS_PREF = "mail.compose.warn_recipient_domain_typos";
++
++function getRecipientDomainTools() {
++  return ChromeUtils.importESModule(
++    "moz-src:///comm/mail/components/compose/content/modules/recipientDomainTypos.mjs"
++  );
++}
++
++function recipientDomains(...headers) {
++  const { recipientDomain } = getRecipientDomainTools();
++  return headers.flatMap(header =>
++    MailServices.headerParser.parseEncodedHeaderW(header || "")
++      .map(address => recipientDomain(address.email || ""))
++      .filter(Boolean)
++  );
++}
++
++function readRecipientDomainHistory(server) {
++  try {
++    return new Set(JSON.parse(server.getStringValue("recipient_domain_history") || "[]"));
++  } catch {
++    return new Set();
++  }
++}
++
++function rememberRecipientDomains(server, fields) {
++  if (!server) return;
++  const { domainCorrections } = getRecipientDomainTools();
++  const history = readRecipientDomainHistory(server);
++  for (const domain of domainCorrections(recipientDomains(fields.to, fields.cc, fields.bcc)).keys()) {
++    history.add(domain);
++  }
++  if (history.size) {
++    server.setStringValue("recipient_domain_history", JSON.stringify([...history]));
++  }
++}
++
++/** How many of the messages in Sent are looked at for a domain. */
++const RECIPIENT_TYPOS_MAX_SENT = 20000;
++var gCheckingRecipientDomains = false;
++
++async function confirmRecipientDomains(fields) {
++  // The window is not locked yet: Send can be pressed again meanwhile.
++  if (gCheckingRecipientDomains) return false;
++  gCheckingRecipientDomains = true;
++  try {
++    return await checkRecipientDomains(fields);
++  } finally {
++    gCheckingRecipientDomains = false;
++  }
++}
++
++async function checkRecipientDomains(fields) {
++  if (!Services.prefs.getBoolPref(RECIPIENT_TYPOS_PREF, true)) return true;
++  const { domainCorrections, recipientDomain } = getRecipientDomainTools();
++  const corrections = domainCorrections(recipientDomains(fields.to, fields.cc, fields.bcc));
++  if (!corrections.size) return true;
++  const identity = gCurrentIdentity;
++  const server = MailServices.accounts.getAccount(getCurrentAccountKey())?.incomingServer;
++  if (!server) return true;
++  for (const domain of readRecipientDomainHistory(server)) corrections.delete(domain);
++  if (!corrections.size) return true;
++  for (const directory of MailServices.ab.directories) {
++    // A network directory cannot be searched by this check. Do not warn
++    // when we cannot determine whether the address book knows the domain.
++    if (directory.isRemote && directory.URI.startsWith("moz-abldapdirectory:")) {
++      return true;
++    }
++    try {
++      for (const card of directory.childCards) {
++        for (const email of card.emailAddresses) {
++          corrections.delete(recipientDomain(email));
++        }
++        if (!corrections.size) return true;
++      }
++    } catch {
++      return true;
++    }
++  }
++  // Earlier sends may predate this feature. Read message metadata locally;
++  // do not ask the account or run a network search.
++  try {
++    const sent = identity.fccFolderURI && MailUtils.getExistingFolder(identity.fccFolderURI);
++    if (sent && sent.server.key == server.key) {
++      let count = 0;
++      for (const message of sent.messages) {
++        for (const domain of recipientDomains(message.recipients, message.ccList, message.bccList)) {
++          corrections.delete(domain);
++        }
++        if (!corrections.size) return true;
++        if (++count >= RECIPIENT_TYPOS_MAX_SENT) break;
++        if (count % 250 == 0) {
++          await new Promise(resolve => Services.tm.dispatchToMainThread(resolve));
++        }
++      }
++    }
++  } catch {
++    return true;
++  }
++  const [title, send, edit, disable] = await document.l10n.formatValues([
++    "compose-domain-typo-title", "compose-domain-typo-send",
++    "compose-domain-typo-edit", "compose-domain-typo-disable",
++  ]);
++  const messages = await document.l10n.formatValues(
++    [...corrections].map(([entered, suggested]) => ({
++      id: "compose-domain-typo-question", args: { entered, suggested },
++    }))
++  );
++  if (identity != gCurrentIdentity) return false;
++  const unchecked = { value: false };
++  const { BUTTON_TITLE_IS_STRING, BUTTON_POS_0, BUTTON_POS_1, BUTTON_POS_1_DEFAULT } = Ci.nsIPrompt;
++  const choice = Services.prompt.confirmEx(
++    window, title, messages.join("\n"),
++    BUTTON_POS_0 * BUTTON_TITLE_IS_STRING + BUTTON_POS_1 * BUTTON_TITLE_IS_STRING +
++      BUTTON_POS_1_DEFAULT,
++    send, edit, null, disable, unchecked
++  );
++  if (unchecked.value) Services.prefs.setBoolPref(RECIPIENT_TYPOS_PREF, false);
++  return choice == 0;
++}
++
+ /**
+  * Handles message sending operations.
+  *
+  * @param {nsIMsgCompDeliverMode} msgType - The delivery mode of the operation.
+  */
+-async function GenericSendMessage(msgType) {
++async function GenericSendMessage(msgType, heldDelivery = null) {
+   const msgCompFields = GetComposeDetails();
+ 
+   // Some other msgCompFields have already been updated instantly in their
+@@ -6219,6 +6574,10 @@ async function GenericSendMessage(msgType) {
+         throw new Error(`Send aborted: invalid recipient address found`);
+       }
+ 
++      if (!(await confirmRecipientDomains(msgCompFields))) {
++        throw new Error("Send aborted: recipient domain needs checking");
++      }
++
+       // Do we need to check the spelling?
+       if (DoSpellCheckBeforeSend()) {
+         // We disable spellcheck for the following -subject line, attachment
+@@ -6463,7 +6822,18 @@ async function GenericSendMessage(msgType) {
+       }
+     }
+ 
+-    await CompleteGenericSendMessage(msgType);
++    if (heldDelivery && (msgCompFields.bcc || msgCompFields.newsgroups)) {
++      Services.prompt.alert(window, null, await document.l10n.formatValue("compose-jmap-schedule-unsupported"));
++      throw new Error("This message cannot be sent on a server schedule");
++    }
++    if (!heldDelivery && !msgCompFields.bcc && !msgCompFields.newsgroups &&
++        [Ci.nsIMsgCompDeliverMode.Now, Ci.nsIMsgCompDeliverMode.Background].includes(msgType)) {
++      heldDelivery = await getOptionalUndoDelivery().catch(() => null);
++      if (heldDelivery) {
++        msgType = Ci.nsIMsgCompDeliverMode.Now;
++      }
++    }
++    await CompleteGenericSendMessage(msgType, heldDelivery);
+     window.dispatchEvent(new CustomEvent("compose-prepare-message-completed"));
+   } catch (ex) {
+     console.warn(`Send FAILED; ${ex.message}`, ex);
+@@ -6482,7 +6852,8 @@ async function GenericSendMessage(msgType) {
+  *
+  * @param {nsIMsgCompDeliverMode} msgType - The delivery mode of the operation.
+  */
+-async function CompleteGenericSendMessage(msgType) {
++async function CompleteGenericSendMessage(msgType, heldDelivery = null) {
++  const senderServer = MailServices.accounts.getAccount(getCurrentAccountKey())?.incomingServer;
+   // hook for extra compose pre-processing
+   Services.obs.notifyObservers(window, "mail:composeOnSend");
+ 
+@@ -6581,6 +6952,9 @@ async function CompleteGenericSendMessage(msgType) {
+     }
+     window.browsingContext.docShell.allowAuth = true;
+     progress.interactive = true;
++    if (heldDelivery) {
++      scheduledSendModule().scheduledDelivery.set(progress, heldDelivery);
++    }
+     await gMsgCompose.sendMsg(
+       msgType,
+       gCurrentIdentity,
+@@ -6606,6 +6980,11 @@ async function CompleteGenericSendMessage(msgType) {
+     msgType == Ci.nsIMsgCompDeliverMode.Later ||
+     msgType == Ci.nsIMsgCompDeliverMode.Background
+   ) {
++    try {
++      rememberRecipientDomains(senderServer, gMsgCompose.compFields);
++    } catch {
++      // Local history must never cause an already sent message to fail.
++    }
+     window.dispatchEvent(new CustomEvent("aftersend"));
+ 
+     const maxSize =
+@@ -6638,6 +7017,7 @@ async function CompleteGenericSendMessage(msgType) {
+   ) {
+     // We keep the compose window open so the recovery dialog can be shown if copying fails.
+     await progressListener.waitForStop();
++    if (heldDelivery) await offerJmapUndo(heldDelivery);
+     window.close();
+   }
+ }
+@@ -8219,6 +8599,19 @@ function AttachFile() {
    });
  }
  
@@ -21064,7 +21505,7 @@ index d5d0f97c..5303cc12 100644
  /**
   * Convert an nsIFile instance into an nsIMsgAttachment.
   *
-@@ -8327,15 +8346,21 @@ async function AddAttachments(aAttachments, aContentChanged = true) {
+@@ -8327,15 +8720,21 @@ async function AddAttachments(aAttachments, aContentChanged = true) {
      // or hostname.
      // Don't allow file or mail/news protocol uris to leak out either.
      if (
@@ -21091,7 +21532,7 @@ index d5d0f97c..5303cc12 100644
        attachment.name = await document.l10n.formatValue(
          "compose-message-part-attachment-name"
        );
-@@ -8346,7 +8371,7 @@ async function AddAttachments(aAttachments, aContentChanged = true) {
+@@ -8346,7 +8745,7 @@ async function AddAttachments(aAttachments, aContentChanged = true) {
  
      // Create temporary files for message attachments.
      if (
@@ -21100,7 +21541,7 @@ index d5d0f97c..5303cc12 100644
      ) {
        try {
          const messageFile = await messageAttachmentToFile(attachment);
-@@ -8362,11 +8387,11 @@ async function AddAttachments(aAttachments, aContentChanged = true) {
+@@ -8362,11 +8761,11 @@ async function AddAttachments(aAttachments, aContentChanged = true) {
  
      if (
        attachment.msgUri &&
@@ -21114,7 +21555,7 @@ index d5d0f97c..5303cc12 100644
      ) {
        // This is an attachment of another message, create a temporary file and
        // update the url.
-@@ -9394,7 +9419,7 @@ function OpenSelectedAttachment() {
+@@ -9394,7 +9793,7 @@ function OpenSelectedAttachment() {
    const attachment = gAttachmentBucket.getSelectedItem(0).attachment;
    const attachmentUrl = attachment.url;
  
@@ -21124,7 +21565,7 @@ index d5d0f97c..5303cc12 100644
      // we must be dealing with a forwarded attachment, treat this special
      const msgHdr =
 diff --git a/mail/components/compose/content/messengercompose.xhtml b/mail/components/compose/content/messengercompose.xhtml
-index af3e65f7..d252e89e 100644
+index af3e65f7..68a14cb2 100644
 --- a/mail/components/compose/content/messengercompose.xhtml
 +++ b/mail/components/compose/content/messengercompose.xhtml
 @@ -61,6 +61,7 @@
@@ -21146,6 +21587,15 @@ index af3e65f7..d252e89e 100644
    <menu id="attachmentListContext_attachCloudMenu"
          label="&attachCloud.label;"
          accesskey="&attachCloud.accesskey;"
+@@ -874,7 +879,7 @@
+     <toolbaritem id="menubar-items" align="center">
+       <menubar id="mail-menubar">
+       <menu id="menu_File" label="&fileMenu.label;" accesskey="&fileMenu.accesskey;">
+-        <menupopup id="menu_FilePopup">
++        <menupopup id="menu_FilePopup" onpopupshowing="updateScheduledSendMenu(event);">
+           <menu id="menu_New"
+                 label="&newMenu.label;" accesskey="&newMenu.accesskey;">
+             <menupopup id="menu_NewPopup" accesskey-conflicts-bug="2075322">
 @@ -892,6 +897,10 @@
                <menuitem data-l10n-id="menuitem-attach-files"
                          data-l10n-attrs="acceltext"
@@ -21157,7 +21607,20 @@ index af3e65f7..d252e89e 100644
                <menu label="&attachCloudCmd.label;" accesskey="&attachCloudCmd.accesskey;"
                      command="cmd_attachCloud">
                  <menupopup onpopupshowing="if (event.target == this) { addAttachCloudMenuItems(this); }"/>
-@@ -1865,6 +1874,10 @@
+@@ -936,6 +945,12 @@
+                     data-l10n-attrs="acceltext"
+                     key="key_sendLater"
+                     command="cmd_sendLater"/>
++          <menuitem id="menu-jmap-schedule" hidden="true" data-l10n-id="compose-jmap-schedule-menu"
++                    oncommand="scheduleCurrentMessage();"/>
++          <menuitem id="menu-jmap-scheduled" hidden="true" data-l10n-id="compose-jmap-scheduled-menu"
++                    oncommand="showScheduledMessages();"/>
++          <menuitem id="menu-jmap-undo-delay" hidden="true" type="checkbox"
++                    data-l10n-id="compose-jmap-undo-menu" oncommand="toggleJmapUndoDelay();"/>
+           <menuseparator/>
+           <menuitem id="printMenuItem"
+                     label="&printCmd.label;" accesskey="&printCmd.accesskey;"
+@@ -1865,6 +1880,10 @@
                    data-l10n-id="menuitem-attach-files"
                    data-l10n-attrs="acceltext"
                    command="cmd_attachFile"/>
@@ -21168,6 +21631,229 @@ index af3e65f7..d252e89e 100644
          <menu id="button-attachPopup_attachCloudMenu"
                label="&attachCloudCmd.label;"
                accesskey="&attachCloudCmd.accesskey;"
+@@ -2571,5 +2590,33 @@
+     </div>
+   </aside>
+ </html:template>
++  <html:dialog id="jmapScheduleDate" aria-labelledby="jmapScheduleDateTitle">
++    <html:form method="dialog">
++      <html:h2 id="jmapScheduleDateTitle" data-l10n-id="compose-jmap-schedule-title"/>
++      <html:label for="jmapScheduledDateInput" data-l10n-id="compose-jmap-schedule-date"/>
++      <html:input id="jmapScheduledDateInput" type="datetime-local" autofocus="autofocus"/>
++      <html:p role="status"/>
++      <html:button value="accept" data-l10n-id="compose-jmap-schedule-save"/>
++      <html:button value="close" data-l10n-id="compose-jmap-schedule-close"/>
++    </html:form>
++  </html:dialog>
++
++  <html:dialog id="jmapScheduled" aria-labelledby="jmapScheduledTitle">
++    <html:h2 id="jmapScheduledTitle" data-l10n-id="compose-jmap-scheduled-title"/>
++    <html:p role="status"/>
++    <html:ul/>
++    <html:form method="dialog">
++      <html:button autofocus="autofocus" data-l10n-id="compose-jmap-schedule-close"/>
++    </html:form>
++  </html:dialog>
++
++  <html:dialog id="jmapUndoSend" aria-labelledby="jmapUndoTitle">
++    <html:h2 id="jmapUndoTitle" data-l10n-id="compose-jmap-undo-title"/>
++    <html:p role="status"/>
++    <html:form method="dialog">
++      <html:button value="undo" autofocus="autofocus" data-l10n-id="compose-jmap-undo-button"/>
++      <html:button value="close" data-l10n-id="compose-jmap-schedule-close"/>
++    </html:form>
++  </html:dialog>
+ </html:body>
+ </html>
+diff --git a/mail/components/compose/content/modules/recipientDomainTypos.mjs b/mail/components/compose/content/modules/recipientDomainTypos.mjs
+new file mode 100644
+index 00000000..d4f9bfe0
+--- /dev/null
++++ b/mail/components/compose/content/modules/recipientDomainTypos.mjs
+@@ -0,0 +1,49 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++const providers = [
++  "aol.com", "gmail.com", "hotmail.com", "icloud.com", "live.com",
++  "outlook.com", "proton.me", "protonmail.com", "yahoo.com", "yandex.com",
++];
++
++/** Real domains that are one edit away from a provider. Never suggested. */
++const lookalikes = [
++  "aon.com", "email.com", "line.com", "love.com", "mail.com", "ymail.com",
++];
++
++export function recipientDomain(address) {
++  const at = address.lastIndexOf("@");
++  return at > 0 ? address.slice(at + 1).toLowerCase().replace(/\.$/, "") : "";
++}
++
++function oneEdit(a, b) {
++  if (Math.abs(a.length - b.length) > 1 || a == b) {
++    return false;
++  }
++  if (a.length > b.length) {
++    [a, b] = [b, a];
++  }
++  let i = 0;
++  while (a[i] == b[i]) i++;
++  if (a.length < b.length) {
++    return a.slice(i) == b.slice(i + 1);
++  }
++  return a.slice(i + 1) == b.slice(i + 1) ||
++    (a[i] == b[i + 1] && a[i + 1] == b[i] && a.slice(i + 2) == b.slice(i + 2));
++}
++
++export function domainCorrections(domains) {
++  const matches = new Map();
++  for (const domain of domains) {
++    if (!/^[a-z0-9.-]+$/.test(domain) || providers.includes(domain) ||
++        lookalikes.includes(domain)) {
++      continue;
++    }
++    const suggestions = providers.filter(provider => oneEdit(domain, provider));
++    if (suggestions.length == 1) {
++      matches.set(domain, suggestions[0]);
++    }
++  }
++  return matches;
++}
+diff --git a/mail/components/compose/moz.build b/mail/components/compose/moz.build
+index 60b29492..f5efdc76 100644
+--- a/mail/components/compose/moz.build
++++ b/mail/components/compose/moz.build
+@@ -15,4 +15,5 @@ BROWSER_CHROME_MANIFESTS += [
+ 
+ MOZ_SRC_FILES += [
+     "content/modules/composeShortcuts.mjs",
++    "content/modules/recipientDomainTypos.mjs",
+ ]
+diff --git a/mail/components/compose/test/browser/browser.toml b/mail/components/compose/test/browser/browser.toml
+index f1bbb697..dbb4e5ed 100644
+--- a/mail/components/compose/test/browser/browser.toml
++++ b/mail/components/compose/test/browser/browser.toml
+@@ -12,6 +12,8 @@ prefs = [
+ ]
+ subsuite = "thunderbird"
+ 
++["browser_composeAccountFeatures.js"]
++
+ ["browser_openPdfAttachment.js"]
+ support-files = ["data/attachment.pdf"]
+ 
+diff --git a/mail/components/compose/test/browser/browser_composeAccountFeatures.js b/mail/components/compose/test/browser/browser_composeAccountFeatures.js
+new file mode 100644
+index 00000000..7fef5954
+--- /dev/null
++++ b/mail/components/compose/test/browser/browser_composeAccountFeatures.js
+@@ -0,0 +1,105 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++add_task(async function test_recipient_domain_no_network_and_address_history() {
++  const { smtpAccount, smtpIdentity, smtpOutgoingServer } = createSMTPAccount();
++  const { composeWindow } = await newComposeWindow(smtpIdentity);
++  const originalPrompt = Services.prompt;
++  let asked = 0;
++  Services.prompt = {
++    QueryInterface: ChromeUtils.generateQI(["nsIPromptService"]),
++    confirmEx(parent) {
++      Assert.equal(parent, composeWindow);
++      asked++;
++      return 1;
++    },
++  };
++  try {
++    const fields = { to: "test@gmial.com" };
++    Assert.ok(!(await composeWindow.confirmRecipientDomains(fields)));
++    Assert.equal(asked, 1);
++    composeWindow.rememberRecipientDomains(smtpAccount.incomingServer, fields);
++    Assert.ok(await composeWindow.confirmRecipientDomains(fields));
++    Assert.equal(asked, 1, "known domains do not cause a prompt");
++    await SpecialPowers.pushPrefEnv({ set: [["mail.compose.warn_recipient_domain_typos", false]] });
++    Assert.ok(await composeWindow.confirmRecipientDomains({ cc: "test@outlok.com" }));
++    Assert.equal(asked, 1, "the setting turns the check off");
++    const menu = composeWindow.document.getElementById("menu-jmap-schedule");
++    await composeWindow.updateScheduledSendMenu({ target: { id: "menu_FilePopup" } });
++    Assert.ok(menu.hidden, "SMTP does not offer server scheduling");
++  } finally {
++    Services.prompt = originalPrompt;
++    composeWindow.close();
++    MailServices.accounts.removeAccount(smtpAccount, false);
++    MailServices.outgoingServer.deleteServer(smtpOutgoingServer);
++  }
++});
++
++add_task(async function test_scheduled_dialog_ignores_answer_after_close() {
++  const { smtpAccount, smtpIdentity, smtpOutgoingServer } = createSMTPAccount();
++  const { composeWindow } = await newComposeWindow(smtpIdentity);
++  const load = Promise.withResolvers();
++  const original = composeWindow.getScheduledDelivery;
++  composeWindow.getScheduledDelivery = async () => ({
++    identityKey: smtpIdentity.key,
++    api: { entries: () => load.promise },
++  });
++  try {
++    const opened = composeWindow.showScheduledMessages();
++    const dialog = composeWindow.document.getElementById("jmapScheduled");
++    await TestUtils.waitForCondition(() => dialog.open);
++    dialog.close();
++    load.resolve([{ id: "1", sendAt: "2099-12-29T12:00:00Z", email: { subject: "<b>Text</b>" } }]);
++    await opened;
++    Assert.equal(dialog.querySelector("ul").childElementCount, 0);
++  } finally {
++    composeWindow.getScheduledDelivery = original;
++    composeWindow.close();
++    MailServices.accounts.removeAccount(smtpAccount, false);
++    MailServices.outgoingServer.deleteServer(smtpOutgoingServer);
++  }
++});
++
++add_task(async function test_undo_keeps_the_window_locked() {
++  const { smtpAccount, smtpIdentity, smtpOutgoingServer } = createSMTPAccount();
++  const { composeWindow } = await newComposeWindow(smtpIdentity);
++  const calls = [];
++  try {
++    const offered = composeWindow.offerJmapUndo({
++      delaySeconds: 15,
++      result: { submissionId: "s1", sendAt: new Date(Date.now() + 15000).toISOString() },
++      api: {
++        async change(...args) {
++          if (calls.push(args) == 1) {
++            throw new Error("connection lost");
++          }
++        },
++      },
++    });
++    const dialog = composeWindow.document.getElementById("jmapUndoSend");
++    Assert.ok(dialog.open);
++    // As the end of sending does, which can come later than the dialog.
++    composeWindow.ToggleWindowLock(false);
++    for (const command of ["cmd_sendNow", "cmd_sendWithCheck", "cmd_sendLater"]) {
++      Assert.ok(!composeWindow.defaultController.isCommandEnabled(command), command);
++    }
++    dialog.querySelector("button[value=undo]").click();
++    await TestUtils.waitForCondition(() => calls.length);
++    Assert.equal(calls[0][0], "s1");
++    Assert.ok(calls[0][2].undo);
++    const undo = dialog.querySelector("button[value=undo]");
++    await TestUtils.waitForCondition(() => !undo.disabled, "it can be tried again");
++    undo.click();
++    await TestUtils.waitForCondition(() => calls.length == 2);
++    await TestUtils.waitForCondition(() =>
++      dialog.querySelector("[data-l10n-id=compose-jmap-schedule-back]"));
++    Assert.ok(undo.disabled, "done");
++    dialog.querySelector("button[value=close]").click();
++    await offered;
++  } finally {
++    composeWindow.close();
++    MailServices.accounts.removeAccount(smtpAccount, false);
++    MailServices.outgoingServer.deleteServer(smtpOutgoingServer);
++  }
++});
 diff --git a/mail/components/extensions/parent/ext-mail.js b/mail/components/extensions/parent/ext-mail.js
 index 600afd88..3305a0c4 100644
 --- a/mail/components/extensions/parent/ext-mail.js
@@ -25736,10 +26422,10 @@ index 00000000..9764f7ed
 +}
 diff --git a/mail/components/jmapfiles/modules/JmapFiles.sys.mjs b/mail/components/jmapfiles/modules/JmapFiles.sys.mjs
 new file mode 100644
-index 00000000..268c23fb
+index 00000000..a429ef0a
 --- /dev/null
 +++ b/mail/components/jmapfiles/modules/JmapFiles.sys.mjs
-@@ -0,0 +1,1106 @@
+@@ -0,0 +1,1107 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -26485,6 +27171,7 @@ index 00000000..268c23fb
 +        accountId: this.accountId,
 +        type: node.mediaType || "application/octet-stream",
 +        name: node.name,
++        size: node.size,
 +        signal,
 +      });
 +      return blob;
@@ -32910,10 +33597,10 @@ index 00000000..1330d739
 +}
 diff --git a/mail/components/jmapserver/modules/JmapPersonal.sys.mjs b/mail/components/jmapserver/modules/JmapPersonal.sys.mjs
 new file mode 100644
-index 00000000..ededf6d5
+index 00000000..14574b97
 --- /dev/null
 +++ b/mail/components/jmapserver/modules/JmapPersonal.sys.mjs
-@@ -0,0 +1,231 @@
+@@ -0,0 +1,243 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -33042,6 +33729,18 @@ index 00000000..ededf6d5
 +    throw new Error("unknown");
 +  }
 +
++  async passwordStatus() {
++    await this.access("AccountPassword", ["Get"], "security");
++    const { list } = await this.#call("AccountPassword", "get", {
++      ids: ["singleton"],
++      properties: ["otpAuth"],
++    });
++    if (list?.length != 1 || list[0].id != "singleton") {
++      throw new Error("invalid");
++    }
++    return !!list[0].otpAuth?.otpUrl;
++  }
++
 +  async settings() {
 +    await this.access("AccountSettings", ["Get"]);
 +    const { list } = await this.#call("AccountSettings", "get", { ids: ["singleton"] });
@@ -33143,6 +33842,439 @@ index 00000000..ededf6d5
 +      data.expiresAt = end.toISOString();
 +    }
 +    return this.change(mask, "create", "address", data);
++  }
++}
+diff --git a/mail/components/jmapserver/modules/JmapSecurity.sys.mjs b/mail/components/jmapserver/modules/JmapSecurity.sys.mjs
+new file mode 100644
+index 00000000..f9ff5c43
+--- /dev/null
++++ b/mail/components/jmapserver/modules/JmapSecurity.sys.mjs
+@@ -0,0 +1,427 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++import { setTimeout, clearTimeout } from "resource://gre/modules/Timer.sys.mjs";
++import { MailServices } from "resource:///modules/MailServices.sys.mjs";
++import { MailStringUtils } from "resource:///modules/MailStringUtils.sys.mjs";
++import { JmapAccountRegistry } from "resource:///modules/jmap/JmapAccountRegistry.sys.mjs";
++import {
++  confirmNewPassword,
++  invalidateAccessToken,
++  notedOrigin,
++  sessionUrlOf,
++  setRefused,
++} from "resource:///modules/jmap/JmapAuth.sys.mjs";
++import {
++  adminEndpoint,
++  personalRequest,
++} from "resource:///modules/jmapserver/JmapServerAdmin.sys.mjs";
++
++export const SECURITY_SCOPE = "urn:stalwart:oauth:scope:security";
++
++const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
++
++/** Make a setup key that can be entered by hand in an authenticator. */
++export function makeSetupKey() {
++  let value = 0;
++  let bits = 0;
++  let key = "";
++  for (const byte of crypto.getRandomValues(new Uint8Array(20))) {
++    value = (value << 8) | byte;
++    bits += 8;
++    while (bits >= 5) {
++      key += alphabet[(value >> (bits -= 5)) & 31];
++    }
++  }
++  return key;
++}
++
++/**
++ * The code an authenticator shows for a setup key (RFC 6238, as they all use
++ * it: SHA-1, 30 seconds, six digits).
++ *
++ * @param {string} key - As `makeSetupKey` makes it.
++ * @param {number} [time] - Milliseconds.
++ * @returns {Promise<string>}
++ */
++export async function setupCode(key, time = Date.now()) {
++  const secret = new Uint8Array(Math.floor((key.length * 5) / 8));
++  let value = 0;
++  let bits = 0;
++  let index = 0;
++  for (const letter of key) {
++    value = ((value << 5) | alphabet.indexOf(letter)) & 0xfff;
++    bits += 5;
++    if (bits >= 8) {
++      secret[index++] = value >> (bits -= 8);
++    }
++  }
++  const counter = new DataView(new ArrayBuffer(8));
++  counter.setBigUint64(0, BigInt(Math.floor(time / 30000)));
++  const hmacKey = await crypto.subtle.importKey(
++    "raw", secret, { name: "HMAC", hash: "SHA-1" }, false, ["sign"]
++  );
++  const hash = await crypto.subtle.sign("HMAC", hmacKey, counter.buffer);
++  const offset = new Uint8Array(hash)[19] & 15;
++  const number = new DataView(hash).getUint32(offset) & 0x7fffffff;
++  return String(number % 1000000).padStart(6, "0");
++}
++
++/**
++ * Whether the user's authenticator has the key. Stalwart (1.3.2) does not look
++ * at the code when two-step sign-in is turned on. With a mistyped key the user
++ * could not sign in to webmail any more.
++ *
++ * @param {string} key
++ * @param {string} code
++ * @returns {Promise<boolean>}
++ */
++export async function isSetupCode(key, code) {
++  if (!/^[A-Z2-7]{32}$/.test(key) || !/^\d{6}$/.test(code)) {
++    return false;
++  }
++  const now = Date.now();
++  // One step to either side, for a clock that is a little off.
++  const codes = await Promise.all([0, -30000, 30000].map(by => setupCode(key, now + by)));
++  return codes.includes(code);
++}
++
++/**
++ * Check at most two credentials. A transport error, rate limit, unexpected
++ * account, or any result other than an explicit refusal stops the checks.
++ */
++export async function recoverPassword(probe, newPassword, oldPassword) {
++  if (await probe(newPassword)) {
++    return "new";
++  }
++  if (await probe(oldPassword)) {
++    return "old";
++  }
++  throw new Error("unknown");
++}
++
++export class JmapSecurity {
++  #api;
++  #server;
++  #client;
++  #binding;
++  #authMethod;
++  #loginChanges;
++
++  constructor(api, server, client) {
++    this.#api = api;
++    this.#server = server;
++    this.#client = client;
++    this.#binding = this.#address();
++    this.#authMethod = server.authMethod;
++    this.#loginChanges = JmapAccountRegistry.loginChanges(server);
++  }
++
++  #address() {
++    const server = this.#server;
++    return JSON.stringify([server.key, server.hostname, server.username, sessionUrlOf(server)]);
++  }
++
++  get oauth() {
++    return this.#authMethod == Ci.nsMsgAuthMethod.OAuth2;
++  }
++
++  async #check() {
++    if (
++      (await JmapAccountRegistry.cachedClient(this.#server.key)) !== this.#client ||
++      this.#binding != this.#address() ||
++      this.#authMethod != this.#server.authMethod ||
++      this.#loginChanges != JmapAccountRegistry.loginChanges(this.#server)
++    ) {
++      throw new Error("session");
++    }
++  }
++
++  async #probe(password) {
++    await this.#check();
++    // The API address, not the session address: that one may only redirect
++    // (`/.well-known/jmap`), and a password never follows a redirect.
++    const { url } = adminEndpoint(this.#server, this.#client);
++    const accountId = this.#client.getAccountId("urn:ietf:params:jmap:mail");
++    const controller = new AbortController();
++    const timeout = setTimeout(() => controller.abort(), 15000);
++    let response;
++    try {
++      response = await fetch(url, {
++        method: "POST",
++        body: JSON.stringify({
++          using: ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
++          methodCalls: [["Mailbox/get", { accountId, ids: [] }, "check"]],
++        }),
++        headers: {
++          Accept: "application/json",
++          "Content-Type": "application/json",
++          Authorization: "Basic " + btoa(
++            MailStringUtils.stringToByteString(this.#server.username + ":" + password)
++          ),
++        },
++        credentials: "omit",
++        redirect: "error",
++        cache: "no-store",
++        referrerPolicy: "no-referrer",
++        signal: controller.signal,
++      });
++      await this.#check();
++      if (response.status == 401) {
++        await response.body?.cancel();
++        return false;
++      }
++      if (response.ok) {
++        const [method, result] = (await response.json()).methodResponses?.[0] ?? [];
++        await this.#check();
++        if (method == "Mailbox/get" && accountId && result?.accountId === accountId) {
++          return true;
++        }
++      } else {
++        await response.body?.cancel();
++      }
++    } catch {
++      // A fetch exception can contain request details.
++    } finally {
++      clearTimeout(timeout);
++    }
++    throw new Error("unknown");
++  }
++
++  /**
++   * Get ready to replace the saved password of this account, before anything
++   * is changed on the server.
++   *
++   * @returns {Promise<{isSaved: boolean, save: Function, remove: Function}>}
++   *   `save` keeps a password that was not saved before for this session only,
++   *   unless `create` is set.
++   */
++  async #storeAccess() {
++    await this.#check();
++    const server = this.#server;
++    const origin = "jmap://" + server.hostname;
++    if (
++      notedOrigin(server) != new URL(sessionUrlOf(server)).origin ||
++      MailServices.accounts.allServers.some(other =>
++        other.type == "jmap" && other.key != server.key &&
++        other.hostname == server.hostname && other.username == server.username
++      )
++    ) {
++      throw new Error("store");
++    }
++    try {
++      // The user name is not a field the store can search for.
++      const read = async () => (await Services.logins.searchLoginsAsync({
++        origin,
++        httpRealm: origin,
++      })).filter(login => login.username == server.username);
++      const entries = await read();
++      await this.#check();
++      if (entries.length > 1 || !Services.logins.isLoggedIn) {
++        throw new Error("store");
++      }
++      const entry = entries[0];
++      const recheck = async () => {
++        const current = await read();
++        await this.#check();
++        if (current.length != entries.length ||
++            (entry && (current[0].guid != entry.guid || current[0].password != entry.password))) {
++          throw new Error("store");
++        }
++      };
++      const save = async (password, { useUnsaved = true, create = false } = {}) => {
++        await this.#check();
++        try {
++          await recheck();
++          if (entry) {
++            const replacement = entry.clone();
++            replacement.password = password;
++            await Services.logins.modifyLoginAsync(entry, replacement);
++          } else if (create) {
++            const login = Cc["@mozilla.org/login-manager/loginInfo;1"].createInstance(Ci.nsILoginInfo);
++            login.init(origin, null, origin, server.username, password, "", "");
++            await Services.logins.addLoginAsync(login);
++          }
++        } catch {
++          await this.#check();
++          if (useUnsaved) {
++            confirmNewPassword(server, password);
++          }
++          throw new Error(useUnsaved ? "not-saved" : "store");
++        }
++        await this.#check();
++        confirmNewPassword(server, password);
++      };
++      const remove = async () => {
++        await recheck();
++        if (entry) {
++          await Services.logins.removeLoginAsync(entry);
++        }
++      };
++      return { isSaved: !!entry, save, remove };
++    } catch {
++      throw new Error("store");
++    }
++  }
++
++  status() {
++    return this.#api.passwordStatus();
++  }
++
++  async changePassword(current, next, code) {
++    const enabled = await this.status();
++    if (!current || !next || current == next || (enabled && !/^\d{6}$/.test(code))) {
++      throw new Error("invalid");
++    }
++    const active = this.oauth ? null : this.#server.password;
++    const appLogin = active && active != current;
++    if (enabled && !this.oauth && !appLogin) {
++      throw new Error("needs-app");
++    }
++    // With two-step sign-in on, the main password is not a usable Basic
++    // credential. Keep the app password, which survives a password change.
++    const save = !this.oauth && !enabled ? await this.#storeAccess() : null;
++    let outcome;
++    try {
++      await this.#api.change("AccountPassword", "update", "singleton", {
++        currentSecret: current,
++        secret: next,
++        ...(enabled ? { "otpAuth/otpCode": code } : {}),
++      }, "security");
++    } catch (error) {
++      if (error.message != "unknown" || !save) {
++        throw error;
++      }
++      try {
++        outcome = await recoverPassword(value => this.#probe(value), next, current);
++      } catch {
++        await this.#check();
++        if (active == current) {
++          setRefused(this.#server, active);
++        }
++        throw new Error("unknown");
++      }
++      await save.save(outcome == "new" ? next : current);
++      return outcome == "new" ? "new-verified" : "old-verified";
++    }
++    if (save) {
++      await save.save(next);
++    } else if (this.oauth) {
++      if (!(await this.stillSignedIn())) {
++        return "sign-in-again";
++      }
++    } else if (appLogin && !(await this.#probe(active))) {
++      // Do not replace a revoked app password with a main password that
++      // cannot sign in without a second factor.
++      throw new Error("needs-app");
++    }
++    return "new";
++  }
++
++  async stillSignedIn() {
++    await this.#check();
++    try {
++      await personalRequest(this.#server, this.#client, null);
++      return true;
++    } catch (error) {
++      if (error.status != 401) {
++        throw new Error("unknown");
++      }
++      await invalidateAccessToken(this.#server);
++      return false;
++    }
++  }
++
++  async setTwoStep(enable, current, key, code, label) {
++    if (!current || !/^\d{6}$/.test(code) ||
++        (enable && !/^[A-Z2-7]{32}$/.test(key)) || (await this.status()) == enable) {
++      throw new Error("invalid");
++    }
++    if (enable && !(await isSetupCode(key, code))) {
++      throw new Error("code-wrong");
++    }
++    await this.#api.access("AccountPassword", ["Update"], "security");
++    let prepared;
++    if (enable && !this.oauth) {
++      // Do all local preflight (including unlocking the store) before minting
++      // anything. A credential without a known secret is never installed.
++      const previous = this.#server.password;
++      if (!previous || (previous != current && !(await this.#probe(current)))) {
++        throw new Error("invalid");
++      }
++      const store = await this.#storeAccess();
++      await this.#api.access("AppPassword", ["Create", "Destroy"], "security");
++      const app = await this.createAppPassword(label);
++      try {
++        if (!(await this.#probe(app.secret))) {
++          throw new Error("app-refused");
++        }
++        // Always saved, also where the password was not: nobody has seen it,
++        // and the main password can't sign in any more.
++        await store.save(app.secret, { useUnsaved: false, create: true });
++        prepared = { app, previous, wasSaved: store.isSaved };
++      } catch (error) {
++        try {
++          await this.remove("AppPassword", app.id);
++        } catch {
++          throw new Error("app-left");
++        }
++        throw error;
++      }
++    }
++    try {
++      await this.#api.change("AccountPassword", "update", "singleton", {
++        currentSecret: current,
++        otpAuth: {
++          otpUrl: enable ? "otpauth://totp/Thunderbird?secret=" + key : null,
++          otpCode: code,
++        },
++      }, "security");
++      return "saved";
++    } catch (error) {
++      if (error.message == "unknown" && (await this.status().catch(() => null)) === enable) {
++        return "verified";
++      }
++      if (prepared && ["refused", "permission"].includes(error.message)) {
++        try {
++          if (this.#server.password != prepared.app.secret) {
++            throw new Error("store");
++          }
++          const store = await this.#storeAccess();
++          if (prepared.wasSaved) {
++            await store.save(prepared.previous, { useUnsaved: false });
++          } else {
++            await store.remove();
++            confirmNewPassword(this.#server, prepared.previous);
++          }
++          await this.remove("AppPassword", prepared.app.id);
++        } catch {
++          throw new Error("app-left");
++        }
++      }
++      throw error;
++    }
++  }
++
++  list(type) {
++    return this.#api.list(type, "security");
++  }
++
++  async createAppPassword(description) {
++    if (!description.trim()) {
++      throw new Error("invalid");
++    }
++    const item = await this.#api.change("AppPassword", "create", "app", {
++      description: description.trim(),
++    }, "security");
++    if (typeof item.secret != "string" || !item.secret) {
++      throw new Error("unknown");
++    }
++    return { id: item.id, secret: item.secret };
++  }
++
++  remove(type, id) {
++    return this.#api.change(type, "destroy", id, null, "security");
 +  }
 +}
 diff --git a/mail/components/jmapserver/modules/JmapServerAdmin.sys.mjs b/mail/components/jmapserver/modules/JmapServerAdmin.sys.mjs
@@ -36959,10 +38091,10 @@ index 00000000..854caa86
 +};
 diff --git a/mail/components/jmapserver/moz.build b/mail/components/jmapserver/moz.build
 new file mode 100644
-index 00000000..52bb0f88
+index 00000000..d51f631a
 --- /dev/null
 +++ b/mail/components/jmapserver/moz.build
-@@ -0,0 +1,18 @@
+@@ -0,0 +1,19 @@
 +# This Source Code Form is subject to the terms of the Mozilla Public
 +# License, v. 2.0. If a copy of the MPL was not distributed with this
 +# file, You can obtain one at http://mozilla.org/MPL/2.0/.
@@ -36973,6 +38105,7 @@ index 00000000..52bb0f88
 +EXTRA_JS_MODULES.jmapserver += [
 +    "modules/JmapEncryption.sys.mjs",
 +    "modules/JmapPersonal.sys.mjs",
++    "modules/JmapSecurity.sys.mjs",
 +    "modules/JmapServerAdmin.sys.mjs",
 +    "modules/JmapServerMetrics.sys.mjs",
 +]
@@ -36983,10 +38116,10 @@ index 00000000..52bb0f88
 +XPCSHELL_TESTS_MANIFESTS += ["test/unit/xpcshell.toml"]
 diff --git a/mail/components/jmapserver/test/browser/browser.toml b/mail/components/jmapserver/test/browser/browser.toml
 new file mode 100644
-index 00000000..4253a421
+index 00000000..8b8ff5d6
 --- /dev/null
 +++ b/mail/components/jmapserver/test/browser/browser.toml
-@@ -0,0 +1,22 @@
+@@ -0,0 +1,24 @@
 +[DEFAULT]
 +prefs = [
 +  "mail.provider.suppress_dialog_on_startup=true",
@@ -37009,6 +38142,71 @@ index 00000000..4253a421
 +["browser_jmapServerSettings.js"]
 +
 +["browser_jmapServerTab.js"]
++
++["browser_jmapSecurity.js"]
+diff --git a/mail/components/jmapserver/test/browser/browser_jmapSecurity.js b/mail/components/jmapserver/test/browser/browser_jmapSecurity.js
+new file mode 100644
+index 00000000..9d29019e
+--- /dev/null
++++ b/mail/components/jmapserver/test/browser/browser_jmapSecurity.js
+@@ -0,0 +1,57 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++/* globals FakeStalwart, makeServerAccount, removeServerAccount, openAccountSettings */
++
++Services.scriptloader.loadSubScript(getRootDirectory(gTestPath) + "head_data.js", this);
++
++const { JmapPersonal } = ChromeUtils.importESModule(
++  "resource:///modules/jmapserver/JmapPersonal.sys.mjs"
++);
++
++add_task(async function test_security_page_hides_fields_and_clears_on_leave() {
++  const fake = new FakeStalwart();
++  const { account, server } = makeServerAccount(fake, { role: "user" });
++  account.addIdentity(MailServices.accounts.createIdentity());
++  const { passwordStatus, list } = JmapPersonal.prototype;
++  JmapPersonal.prototype.passwordStatus = async () => false;
++  JmapPersonal.prototype.list = async () => [{ id: "key", description: "<literal>" }];
++  let tab;
++  try {
++    let doc;
++    ({ tab, doc } = await openAccountSettings(server));
++    const topic = doc.getElementById("jmapTabSecurity");
++    await TestUtils.waitForCondition(() => !topic.hidden);
++    topic.click();
++    const page = doc.getElementById("jmapPageSecurity");
++    await TestUtils.waitForCondition(() => page.textContent.includes("<literal>"));
++    const secret = page.querySelector("input[type=password]");
++    Assert.ok(secret.labels.length, "The password field is labeled");
++    secret.value = "fixture";
++
++    // A code that does not match the new key: nothing is sent, and the key
++    // stays so that it can be corrected.
++    const byId = id => page.querySelector(`[data-l10n-id="jmap-personal-security-${id}"]`);
++    byId("start-two").click();
++    const key = page.querySelector("code").textContent;
++    Assert.equal(key.length, 32);
++    const code = byId("turn-on").parentElement.querySelectorAll("input[inputmode=numeric]");
++    const input = [...code].at(-1);
++    input.value = "12345x";
++    byId("turn-on").click();
++    await TestUtils.waitForCondition(() =>
++      doc.querySelector('[data-l10n-id="jmap-personal-security-code-wrong"]'));
++    Assert.equal(page.querySelector("code").textContent, key);
++    Assert.equal(input.value, "");
++
++    doc.getElementById("jmapTabConnection").click();
++    Assert.ok(!page.childElementCount, "Leaving the topic detaches all fields");
++  } finally {
++    JmapPersonal.prototype.passwordStatus = passwordStatus;
++    JmapPersonal.prototype.list = list;
++    if (tab) document.getElementById("tabmail").closeTab(tab);
++    await removeServerAccount(account);
++    await fake.stop();
++  }
++});
 diff --git a/mail/components/jmapserver/test/browser/browser_jmapServerPictures.js b/mail/components/jmapserver/test/browser/browser_jmapServerPictures.js
 new file mode 100644
 index 00000000..60200a14
@@ -41028,6 +42226,212 @@ index 00000000..bab40443
 +  account.username = "second";
 +  await Assert.rejects(api.addresses(), /session/);
 +  Assert.equal(contacts, 0, "a cached session cannot be used with another login");
++});
+diff --git a/mail/components/jmapserver/test/unit/test_jmapSecurity.js b/mail/components/jmapserver/test/unit/test_jmapSecurity.js
+new file mode 100644
+index 00000000..0ab4df22
+--- /dev/null
++++ b/mail/components/jmapserver/test/unit/test_jmapSecurity.js
+@@ -0,0 +1,200 @@
++/* Any copyright is dedicated to the Public Domain.
++ * http://creativecommons.org/publicdomain/zero/1.0/ */
++
++const { JmapSecurity, isSetupCode, recoverPassword, setupCode } = ChromeUtils.importESModule(
++  "resource:///modules/jmapserver/JmapSecurity.sys.mjs"
++);
++const { JmapPersonal } = ChromeUtils.importESModule(
++  "resource:///modules/jmapserver/JmapPersonal.sys.mjs"
++);
++const { JmapAccountRegistry } = ChromeUtils.importESModule(
++  "resource:///modules/jmap/JmapAccountRegistry.sys.mjs"
++);
++
++add_task(async function test_lost_password_answer() {
++  let attempts = 0;
++  Assert.equal(await recoverPassword(async () => ++attempts == 1, "a", "b"), "new");
++  Assert.equal(attempts, 1);
++  attempts = 0;
++  Assert.equal(await recoverPassword(async () => ++attempts == 2, "a", "b"), "old");
++  Assert.equal(attempts, 2);
++  attempts = 0;
++  await Assert.rejects(
++    recoverPassword(async () => { attempts++; throw new Error("network"); }, "a", "b"),
++    /network/
++  );
++  Assert.equal(attempts, 1, "no fall-back after a network error");
++});
++
++add_task(async function test_password_refused_and_scope_and_session() {
++  const client = {
++    apiUrl: "https://test.invalid/jmap",
++    username: "user",
++    getAccountId: () => "a",
++    supportsAccount: () => true,
++  };
++  let active = client;
++  const { cachedClient } = JmapAccountRegistry;
++  JmapAccountRegistry.cachedClient = () => Promise.resolve(active);
++  registerCleanupFunction(() => {
++    JmapAccountRegistry.cachedClient = cachedClient;
++  });
++  const server = {
++    authMethod: Ci.nsMsgAuthMethod.OAuth2,
++    getStringValue: () => "",
++  };
++  let writes = 0;
++  let allowed = false;
++  const sender = async (_server, _client, calls) => {
++    if (!calls) {
++      return {
++        edition: "community",
++        permissions: allowed ? ["sysAccountPasswordUpdate"] : [],
++      };
++    }
++    writes++;
++    const [[method, , tag]] = calls;
++    return [[method, { accountId: "a", notUpdated: { singleton: { type: "invalidProperties" } } }, tag]];
++  };
++  const change = api => api.change("AccountPassword", "update", "singleton", {}, "security");
++  await Assert.rejects(change(new JmapPersonal(server, client, sender)), /scope/);
++  Assert.equal(writes, 0);
++  allowed = true;
++  active = { ...client };
++  const api = new JmapPersonal(server, active, sender);
++  await Assert.rejects(change(api), /refused/);
++  active = client;
++  await Assert.rejects(change(api), /unknown/);
++  Assert.equal(writes, 1, "no attempt in a different session");
++  // The next tests use real sessions.
++  JmapAccountRegistry.cachedClient = cachedClient;
++});
++
++const ORIGIN = "jmap://mail.test.invalid";
++const basicOf = (server, password) => "Basic " + btoa(`${server.username}:${password}`);
++
++async function savedPasswords(username) {
++  const logins = await Services.logins.searchLoginsAsync({ origin: ORIGIN });
++  return logins.filter(login => login.username == username).map(login => login.password);
++}
++
++function saveLogin(username, password) {
++  const login = Cc["@mozilla.org/login-manager/loginInfo;1"].createInstance(Ci.nsILoginInfo);
++  login.init(ORIGIN, null, ORIGIN, username, password, "", "");
++  return Services.logins.addLoginAsync(login);
++}
++
++/** An account on a server whose session address is only a redirect. */
++async function withSecurity(isSaved, run) {
++  const fake = new FakeStalwart();
++  fake.http.registerPathHandler("/.well-known/jmap", (request, response) => {
++    response.setStatusLine("1.1", 307, "Temporary Redirect");
++    response.setHeader("Location", fake.sessionUrl);
++  });
++  const { account, server } = makeServerAccount(fake, { role: "user" });
++  server.setStringValue("jmap_session_url", fake.origin + "/.well-known/jmap");
++  if (isSaved) {
++    await saveLogin(server.username, "pw");
++  }
++  const client = await JmapAccountRegistry.getClient(server);
++  const api = {
++    twoStep: false,
++    apps: 0,
++    answer: null,
++    passwordStatus: async () => api.twoStep,
++    access: async () => {},
++    async change(type, kind, id, data) {
++      if (type == "AppPassword") {
++        if (kind == "destroy") {
++          api.apps--;
++          fake.users.delete(basicOf(server, "app"));
++          return undefined;
++        }
++        api.apps++;
++        fake.users.set(basicOf(server, "app"), "user");
++        return { id: "app1", secret: "app" };
++      }
++      if (api.answer != "refused" && data.secret) {
++        fake.users.delete(basicOf(server, data.currentSecret));
++        fake.users.set(basicOf(server, data.secret), "user");
++      }
++      if (api.answer) {
++        throw new Error(api.answer);
++      }
++      return undefined;
++    },
++  };
++  try {
++    await run({ security: new JmapSecurity(api, server, client), server, api });
++  } finally {
++    await removeServerAccount(account);
++    await fake.stop();
++  }
++}
++
++const KEY = "A".repeat(32);
++
++add_task(async function test_change_saved_password() {
++  do_get_profile();
++  await saveLogin("somebody else", "other");
++  for (const [answer, expected] of [[null, "new"], ["unknown", "new-verified"]]) {
++    await withSecurity(true, async ({ security, server, api }) => {
++      api.answer = answer;
++      Assert.equal(await security.changePassword("pw", "next"), expected);
++      Assert.deepEqual(await savedPasswords(server.username), ["next"]);
++      Assert.equal(server.password, "next");
++    });
++  }
++  await withSecurity(true, async ({ security, server, api }) => {
++    api.answer = "refused";
++    await Assert.rejects(security.changePassword("pw", "next"), /refused/);
++    Assert.deepEqual(await savedPasswords(server.username), ["pw"]);
++    Assert.equal(server.password, "pw");
++  });
++  Assert.deepEqual(await savedPasswords("somebody else"), ["other"]);
++});
++
++add_task(async function test_change_password_that_is_not_saved() {
++  await withSecurity(false, async ({ security, server }) => {
++    Assert.equal(await security.changePassword("pw", "next"), "new");
++    Assert.deepEqual(await savedPasswords(server.username), [], "still not saved");
++    Assert.equal(server.password, "next");
++  });
++});
++
++add_task(async function test_setup_code() {
++  // RFC 6238, appendix B: the last six digits.
++  const key = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
++  Assert.equal(await setupCode(key, 59000), "287082");
++  Assert.equal(await setupCode(key, 1111111109000), "081804");
++  Assert.equal(await setupCode(key, 20000000000000), "353130");
++  Assert.ok(await isSetupCode(key, await setupCode(key)));
++  Assert.ok(!(await isSetupCode(key, await setupCode(key, Date.now() - 300000))));
++  Assert.ok(!(await isSetupCode(undefined, "287082")));
++});
++
++add_task(async function test_two_step() {
++  const code = await setupCode(KEY);
++  await withSecurity(true, async ({ security, server, api }) => {
++    const wrong = await setupCode("B".repeat(32));
++    await Assert.rejects(security.setTwoStep(true, "pw", KEY, wrong, "Thunderbird"), /code-wrong/);
++    Assert.equal(api.apps, 0);
++    Assert.deepEqual(await savedPasswords(server.username), ["pw"]);
++  });
++  for (const isSaved of [true, false]) {
++    await withSecurity(isSaved, async ({ security, server, api }) => {
++      Assert.equal(await security.setTwoStep(true, "pw", KEY, code, "Thunderbird"), "saved");
++      Assert.equal(api.apps, 1);
++      // Nobody has seen the app password: without it there is no way back in.
++      Assert.deepEqual(await savedPasswords(server.username), ["app"]);
++      Assert.equal(server.password, "app");
++    });
++    await withSecurity(isSaved, async ({ security, server, api }) => {
++      api.answer = "refused";
++      await Assert.rejects(security.setTwoStep(true, "pw", KEY, code, "Thunderbird"), /refused/);
++      Assert.equal(api.apps, 0, "no app password is left behind");
++      Assert.deepEqual(await savedPasswords(server.username), isSaved ? ["pw"] : []);
++      Assert.equal(server.password, "pw");
++    });
++  }
 +});
 diff --git a/mail/components/jmapserver/test/unit/test_jmapServerAdmin.js b/mail/components/jmapserver/test/unit/test_jmapServerAdmin.js
 new file mode 100644
@@ -46023,10 +47427,10 @@ index 00000000..fcfd7dc5
 +});
 diff --git a/mail/components/jmapserver/test/unit/xpcshell.toml b/mail/components/jmapserver/test/unit/xpcshell.toml
 new file mode 100644
-index 00000000..99ada1e4
+index 00000000..da62713f
 --- /dev/null
 +++ b/mail/components/jmapserver/test/unit/xpcshell.toml
-@@ -0,0 +1,10 @@
+@@ -0,0 +1,12 @@
 +[DEFAULT]
 +head = "head.js"
 +
@@ -46037,6 +47441,8 @@ index 00000000..99ada1e4
 +["test_jmapServerPages.js"]
 +
 +["test_jmapPersonal.js"]
++
++["test_jmapSecurity.js"]
 diff --git a/mail/components/moz.build b/mail/components/moz.build
 index 566bbee8..c3ec6ee6 100644
 --- a/mail/components/moz.build
@@ -47072,10 +48478,20 @@ index 00000000..22c023a3
 +jmap-server-l-messages = Messages
 +jmap-server-l-large-messages = Large messages
 diff --git a/mail/locales/en-US/messenger/messageSend.ftl b/mail/locales/en-US/messenger/messageSend.ftl
-index 171a6ce3..5cda9db7 100644
+index 171a6ce3..669f8eea 100644
 --- a/mail/locales/en-US/messenger/messageSend.ftl
 +++ b/mail/locales/en-US/messenger/messageSend.ftl
-@@ -178,3 +178,26 @@ smtp-error-sending-data-command = An Outgoing server (SMTP) error occurred while
+@@ -14,6 +14,9 @@ send-unable-to-save-draft = Unable to save your message as a draft.
+ 
+ send-error-failed = Sending of the message failed.
+ 
++jmap-held-unsupported = Server scheduling requires a sent copy on this JMAP account and cannot be used with Bcc recipients or newsgroups.
++jmap-held-time = The scheduled time has passed or exceeds this server’s limit. Choose a new time.
++
+ send-unable-to-send-later = Sorry, we were unable to save your message for sending later.
+ 
+ # Variables:
+@@ -178,3 +181,26 @@ smtp-error-sending-data-command = An Outgoing server (SMTP) error occurred while
  # Variables:
  # $serverResponse - server response
  smtp-error-sending-message = An error occurred while sending mail. The mail server responded:  { $serverResponse }. Please check the message and try again.
@@ -47154,12 +48570,60 @@ index c67413e1..9816a7e6 100644
 +    .label = Block this sender…
 +mail-context-jmap-safe =
 +    .label = Add to safe senders…
+diff --git a/mail/locales/en-US/messenger/messengercompose/messengercompose.ftl b/mail/locales/en-US/messenger/messengercompose/messengercompose.ftl
+index 0b59c6fb..cd1dd982 100644
+--- a/mail/locales/en-US/messenger/messengercompose/messengercompose.ftl
++++ b/mail/locales/en-US/messenger/messengercompose/messengercompose.ftl
+@@ -40,6 +40,43 @@ compose-send-confirm-title = Send Message
+ compose-send-confirm-prompt = Are you sure you are ready to send this message?
+ compose-send-confirm-button = Send
+ 
++compose-domain-typo-title = Check recipient domains
++# $entered and $suggested are email domains.
++compose-domain-typo-question = For { $entered }, did you mean { $suggested }?
++compose-domain-typo-send = Send as entered
++compose-domain-typo-edit = Edit recipients
++compose-domain-typo-disable = Stop checking recipient domains
++
++compose-jmap-schedule-menu =
++    .label = Send Later At…
++compose-jmap-scheduled-menu =
++    .label = Scheduled Messages…
++compose-jmap-undo-menu =
++    .label = Delay Sending Briefly to Allow Undo
++compose-jmap-schedule-title = Send later at
++compose-jmap-scheduled-title = Scheduled messages on this server
++compose-jmap-schedule-date = Date and time in your local time zone
++compose-jmap-schedule-save = Use this time
++compose-jmap-schedule-close = Close
++compose-jmap-schedule-loading = Checking scheduled messages…
++compose-jmap-schedule-empty = No scheduled messages.
++compose-jmap-schedule-ready = Select a message to cancel or change its time.
++compose-jmap-schedule-time-error = Choose a future time within this server’s scheduling limit.
++compose-jmap-schedule-unsupported = Scheduling requires a sent copy on this account and does not support Bcc recipients or newsgroups.
++compose-jmap-schedule-cancel = Cancel and move to Drafts
++compose-jmap-schedule-cancel-confirm = Stop this message from being sent and return it to Drafts?
++compose-jmap-schedule-stop = Cancel sending
++compose-jmap-schedule-stop-confirm = This message was deleted, but the server will still send it. Stop it from being sent? It can’t be moved to Drafts.
++compose-jmap-schedule-stopped = Sending canceled. The message was deleted, so there is no draft.
++compose-jmap-schedule-reschedule = Change time…
++compose-jmap-schedule-refused = The server did not accept the new time. The message will not be sent and is in Drafts.
++compose-jmap-schedule-back = Sending canceled. The message is in Drafts.
++compose-jmap-schedule-saved = The server confirmed the new time.
++compose-jmap-schedule-failed = The change could not be confirmed. Check the scheduled list and Drafts before trying again.
++compose-jmap-schedule-unknown = The first submission was canceled, but the new time was not confirmed. Do not send again until you verify the message’s status.
++compose-jmap-undo-title = Message queued on the server
++compose-jmap-undo-button = Undo Send
++
+ compose-do-not-show-again = Do not show me this dialog box again.
+ 
+ compose-empty-subject-title = Subject Reminder
 diff --git a/mail/locales/en-US/messenger/preferences/am-jmap.ftl b/mail/locales/en-US/messenger/preferences/am-jmap.ftl
 new file mode 100644
-index 00000000..5759c79f
+index 00000000..8681bdfe
 --- /dev/null
 +++ b/mail/locales/en-US/messenger/preferences/am-jmap.ftl
-@@ -0,0 +1,264 @@
+@@ -0,0 +1,315 @@
 +# This Source Code Form is subject to the terms of the Mozilla Public
 +# License, v. 2.0. If a copy of the MPL was not distributed with this
 +# file, You can obtain one at http://mozilla.org/MPL/2.0/.
@@ -47424,6 +48888,57 @@ index 00000000..5759c79f
 +jmap-signin-settings-scope = Request access to personal settings on sign-in. Select only if your administrator has allowed the Settings scope for this app.
 +jmap-session-failed = Couldn’t complete sign-in. Check the server address and the permissions registered for this app.
 +jmap-vacation-unconfirmed = No confirmation arrived, so the reply may not be saved. Your text is still here. Check the connection and save again.
++
++## Stalwart account security
++
++jmap-page-security = Security
++jmap-personal-security-password = Change account password
++jmap-personal-security-current = Current account password
++jmap-personal-security-new-password = New password
++jmap-personal-security-repeat = Repeat new password
++jmap-personal-security-code = Six-digit authenticator code
++jmap-personal-security-change = Change password
++jmap-personal-security-oauth-warning = Changing your password may sign Thunderbird out. If that happens, sign in again with your new password.
++jmap-personal-security-two-on = Two-step sign-in is on
++jmap-personal-security-two-off = Two-step sign-in is off
++jmap-personal-security-start-two = Set up two-step sign-in
++jmap-personal-security-turn-on = Turn on two-step sign-in
++jmap-personal-security-turn-off = Turn off two-step sign-in
++jmap-personal-security-setup = Enter this setup key in your authenticator app. Use time-based codes, six digits and a 30-second period.
++jmap-personal-security-two-needs-app = Thunderbird must save and verify an app password before it can turn on two-step sign-in.
++jmap-personal-security-device-label = Thunderbird two-step sign-in
++jmap-personal-security-app-passwords = App passwords
++jmap-personal-security-signed-in-apps = Signed-in apps
++jmap-personal-security-passkeys = Passkeys
++jmap-personal-security-used = Last used:
++jmap-personal-security-place = Last IP address:
++jmap-personal-security-remove = Remove
++jmap-personal-security-remove-own = Remove access for this Thunderbird sign-in? You may need to sign in again.
++jmap-personal-security-remove-password = Remove this app password? If Thunderbird uses it, you will need another one to receive and send mail.
++jmap-personal-security-remove-confirm = Remove this credential? This cannot be undone.
++jmap-personal-security-app-name = App password name
++jmap-personal-security-create-app = Create app password
++jmap-personal-security-app-once = Copy this app password now. It will not be shown again.
++jmap-personal-security-copy-app = Copy app password
++jmap-personal-security-hide-app = Hide app password
++jmap-personal-security-input = Enter your current password and matching new passwords.
++jmap-personal-security-scope = This sign-in cannot manage account security. Sign in again to request the Security permission. The app must be allowed to request this permission on the server.
++jmap-personal-security-sign-in = Sign in again
++jmap-personal-security-revoked = The change succeeded, but the server ended this sign-in. Sign in again to continue.
++jmap-personal-security-revoked-unknown = No confirmation arrived and the sign-in ended. Sign in again and check the account before retrying.
++jmap-personal-security-new = Password changed.
++jmap-personal-security-new-verified = No confirmation arrived, but the new password works. Thunderbird is using it now.
++jmap-personal-security-old-verified = No confirmation arrived, but the previous password still works. Thunderbird kept it.
++jmap-personal-security-saved = Two-step sign-in setting saved.
++jmap-personal-security-verified = No confirmation arrived, but Thunderbird checked the two-step sign-in setting on the server.
++jmap-personal-security-unknown = No confirmation arrived. Check the current settings and sign-in before trying again.
++jmap-personal-security-store = Thunderbird cannot safely update this account’s saved login. Unlock the password store and check for another account that shares this login.
++jmap-personal-security-not-saved = The server accepted the credential, but Thunderbird could not save it. Check Saved Passwords before restarting.
++jmap-personal-security-code-wrong = This code does not match the setup key, so two-step sign-in was not turned on. Check the key in your authenticator and the clock of this computer, then enter a new code.
++jmap-personal-security-app-left = Two-step sign-in was not turned on. Check the app password list; a new credential may remain.
++jmap-personal-security-app-refused = The app password could not sign in. Two-step sign-in was not turned on.
++jmap-personal-security-needs-app = This account needs a working app password before Thunderbird can use two-step sign-in.
++
 diff --git a/mail/modules/AttachmentInfo.sys.mjs b/mail/modules/AttachmentInfo.sys.mjs
 index a9003439..38b3f18e 100644
 --- a/mail/modules/AttachmentInfo.sys.mjs
@@ -52734,10 +54249,10 @@ index 4033c95f..2eeb207d 100644
        browser.contentDocument.getElementById("accounttree").focus();
 diff --git a/mailnews/base/prefs/content/am-jmap-pages.js b/mailnews/base/prefs/content/am-jmap-pages.js
 new file mode 100644
-index 00000000..3dd42e95
+index 00000000..ec91a985
 --- /dev/null
 +++ b/mailnews/base/prefs/content/am-jmap-pages.js
-@@ -0,0 +1,108 @@
+@@ -0,0 +1,111 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -52770,6 +54285,9 @@ index 00000000..3dd42e95
 +  },
 +
 +  select(current) {
++    if (current.id != "jmapTabSecurity") {
++      document.getElementById("jmapPageSecurity").replaceChildren();
++    }
 +    for (const tab of this.tabs) {
 +      tab.tabIndex = tab == current ? 0 : -1;
 +      tab.setAttribute("aria-selected", tab == current);
@@ -52848,10 +54366,10 @@ index 00000000..3dd42e95
 +}
 diff --git a/mailnews/base/prefs/content/am-jmap-personal.js b/mailnews/base/prefs/content/am-jmap-personal.js
 new file mode 100644
-index 00000000..90756208
+index 00000000..e0c128da
 --- /dev/null
 +++ b/mailnews/base/prefs/content/am-jmap-personal.js
-@@ -0,0 +1,429 @@
+@@ -0,0 +1,672 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -52960,6 +54478,249 @@ index 00000000..90756208
 +          this.name,
 +          failure ? "unknown" : this.name == "Recovery" ? "requested" : "saved"
 +        );
++      }
++    }
++  }
++
++  async security() {
++    const { JmapSecurity, SECURITY_SCOPE, isSetupCode, makeSetupKey } = ChromeUtils.importESModule(
++      "resource:///modules/jmapserver/JmapSecurity.sys.mjs"
++    );
++    const { server, personalClient } = this.view;
++    const security = new JmapSecurity(this.api, server, personalClient);
++    const field = (label, type = "password") => {
++      const input = this.input("security-" + label, type);
++      input.autocomplete = "off";
++      return input;
++    };
++    const node = (type, label) => this.node(type, "security-" + label);
++    const button = (label, action) => this.button("security-" + label, action);
++    const signInAgain = (message, requestSecurity = true) => {
++      this.say("security-" + message);
++      if (!this.current || this.body.querySelector(".security-sign-in")) {
++        return;
++      }
++      const signInButton = button("sign-in", () => {
++        const scopes = server.getStringValue("oauth2.scopes").split(/\s+/);
++        const options = {
++          security: requestSecurity || scopes.includes(SECURITY_SCOPE),
++          settings: scopes.includes("urn:stalwart:oauth:scope:settings"),
++        };
++        const tab = document.getElementById("jmapTabSignIn");
++        JmapPages.select(tab);
++        tab.focus();
++        return signIn(options);
++      });
++      signInButton.className = "security-sign-in";
++      this.body.prepend(signInButton);
++    };
++    const explain = error => {
++      if (error.message == "scope" && security.oauth) {
++        signInAgain("scope");
++      } else if ([
++        "code-wrong", "store", "not-saved", "app-left", "app-refused", "needs-app", "unknown",
++      ].includes(error.message)) {
++        this.say("security-" + error.message);
++      } else {
++        this.error(error);
++      }
++    };
++    const perform = async (task, refresh = true) => {
++      this.body.disabled = true;
++      this.say("saving");
++      try {
++        const outcome = await saveInOrder("Security " + server.key, async () => {
++          if (!this.current) throw new Error("session");
++          return task();
++        });
++        if (!this.current) return;
++        if (outcome == "sign-in-again") {
++          signInAgain("revoked");
++        } else if (refresh) {
++          await personalPages.show("Security", outcome ? "security-" + outcome : "saved");
++        } else {
++          this.say("saved");
++        }
++      } catch (error) {
++        if (!this.current) return;
++        if (error.message == "unknown" && security.oauth &&
++            !(await security.stillSignedIn().catch(() => true))) {
++          signInAgain("revoked-unknown");
++        } else if (error.message == "unknown") {
++          // Reload the lists and two-step status. Do not replay the action.
++          await personalPages.show("Security", "security-unknown");
++        } else {
++          explain(error);
++        }
++      } finally {
++        this.body.disabled = false;
++      }
++    };
++
++    try {
++      const enabled = await security.status();
++      if (!this.current) return;
++      this.body.append(node("h2", "password"));
++      if (security.oauth) this.body.append(node("p", "oauth-warning"));
++      const current = field("current");
++      const next = field("new-password");
++      const repeated = field("repeat");
++      const code = enabled ? field("code") : null;
++      if (code) code.inputMode = "numeric";
++      this.body.append(button("change", () => {
++        if (!current.value || !next.value || next.value != repeated.value) {
++          this.say("security-input");
++          (!current.value ? current : next).focus();
++          return undefined;
++        }
++        const values = [current.value, next.value, code?.value.trim()];
++        for (const input of [current, next, repeated, code]) {
++          if (input) input.value = "";
++        }
++        return perform(() => security.changePassword(...values));
++      }));
++      this.body.append(node("h2", enabled ? "two-on" : "two-off"));
++      const confirmPassword = field("current");
++      const totp = field("code");
++      totp.inputMode = "numeric";
++      let key;
++      const setup = node("p", "setup");
++      const keyText = document.createElement("code");
++      const switchButton = button(enabled ? "turn-off" : "turn-on", async () => {
++        if (!enabled && !(await isSetupCode(key, totp.value.trim()))) {
++          // The key stays, so that it can be corrected in the authenticator.
++          this.say("security-code-wrong");
++          totp.value = "";
++          totp.focus();
++          return undefined;
++        }
++        const values = [!enabled, confirmPassword.value, key, totp.value.trim()];
++        confirmPassword.value = totp.value = "";
++        keyText.textContent = "";
++        key = undefined;
++        if (!enabled) {
++          setup.hidden = true;
++          switchButton.hidden = true;
++        }
++        const label = await document.l10n.formatValue("jmap-personal-security-device-label");
++        if (this.current) {
++          return perform(() => security.setTwoStep(...values, label));
++        }
++        return undefined;
++      });
++      if (!enabled) {
++        confirmPassword.parentElement.hidden = totp.parentElement.hidden =
++          setup.hidden = switchButton.hidden = true;
++        const begin = button("start-two", () => {
++          key = makeSetupKey();
++          keyText.textContent = key;
++          confirmPassword.parentElement.hidden = totp.parentElement.hidden =
++            setup.hidden = switchButton.hidden = false;
++          confirmPassword.focus();
++        });
++        this.body.append(begin, setup, keyText);
++        if (!security.oauth) this.body.append(node("p", "two-needs-app"));
++      }
++      this.body.append(switchButton);
++    } catch (error) {
++      if (!this.current) return;
++      if (error.message == "scope") {
++        signInAgain("scope");
++      } else {
++        explain(error);
++      }
++    }
++
++    for (const [type, title] of [
++      ["AppPassword", "app-passwords"], ["OAuthGrant", "signed-in-apps"], ["Passkey", "passkeys"],
++    ]) {
++      let rows;
++      try {
++        rows = await security.list(type);
++      } catch (error) {
++        if (!this.current) return;
++        if (error.message == "scope") signInAgain("scope");
++        else explain(error);
++        continue;
++      }
++      if (!this.current) return;
++      this.body.append(node("h2", title));
++      const list = document.createElement("ul");
++      const render = rows => {
++        list.replaceChildren();
++        if (!rows.length) list.append(this.node("li", "empty"));
++        for (const row of rows) {
++          const li = document.createElement("li");
++          const name = document.createElement("span");
++          name.textContent = row.clientName || row.description || row.clientId || row.id;
++          li.append(name);
++          if (type == "OAuthGrant") {
++            for (const [value, id] of [
++              [row.lastUsedAt && new Date(row.lastUsedAt).toLocaleString(), "used"],
++              [row.remoteIp, "place"],
++            ]) {
++              if (value) {
++                li.append(node("div", id));
++                const text = document.createElement("span");
++                text.textContent = value;
++                li.append(text);
++              }
++            }
++          }
++          const ownGrant = type == "OAuthGrant" && security.oauth &&
++            !!row.clientId && row.clientId == server.getStringValue("oauth2.clientId");
++          li.append(button("remove", async () => {
++            const warning = ownGrant ? "remove-own"
++              : type == "AppPassword" && !security.oauth ? "remove-password" : "remove-confirm";
++            const message = await document.l10n.formatValue("jmap-personal-security-" + warning);
++            if (this.current && Services.prompt.confirm(window, server.prettyName, message)) {
++              await perform(async () => {
++                await security.remove(type, row.id);
++                if (ownGrant && !(await security.stillSignedIn())) {
++                  return "sign-in-again";
++                }
++                return undefined;
++              });
++            }
++          }));
++          list.append(li);
++        }
++      };
++      render(rows);
++      this.body.append(list);
++      if (type == "AppPassword") {
++        const description = field("app-name", "text");
++        const reveal = document.createElement("fieldset");
++        reveal.hidden = true;
++        const secret = document.createElement("output");
++        const close = button("hide-app", () => {
++          secret.textContent = "";
++          reveal.hidden = true;
++          description.focus();
++        });
++        reveal.append(
++          node("legend", "app-once"),
++          secret,
++          button("copy-app", () => {
++            Cc["@mozilla.org/widget/clipboardhelper;1"].getService(Ci.nsIClipboardHelper)
++              .copyString(secret.textContent, null, Ci.nsIClipboardHelper.Sensitive);
++            this.say("copied");
++          }),
++          close
++        );
++        this.body.append(button("create-app", () => {
++          const name = description.value;
++          description.value = secret.textContent = "";
++          reveal.hidden = true;
++          return perform(async () => {
++            const app = await security.createAppPassword(name);
++            if (this.current) {
++              secret.textContent = app.secret;
++              reveal.hidden = false;
++              render([...rows, { id: app.id, description: name }]);
++            }
++          }, false);
++        }), reveal);
 +      }
 +    }
 +  }
@@ -53274,8 +55035,8 @@ index 00000000..90756208
 +      if (!page.current) return;
 +      await page[name.toLowerCase()]();
 +      if (status) page.say(status);
-+      else page.status.removeAttribute("data-l10n-id");
-+      if (!status) page.status.textContent = "";
++      else if (name != "Security" || page.status.dataset.l10nId == "jmap-personal-loading") page.status.removeAttribute("data-l10n-id");
++      if (!page.status.hasAttribute("data-l10n-id")) page.status.textContent = "";
 +    } catch (e) {
 +      page.error(e);
 +    }
@@ -54445,10 +56206,10 @@ index 00000000..5710c2b3
 +}
 diff --git a/mailnews/base/prefs/content/am-jmap-signin.js b/mailnews/base/prefs/content/am-jmap-signin.js
 new file mode 100644
-index 00000000..720b8de5
+index 00000000..70aa1543
 --- /dev/null
 +++ b/mailnews/base/prefs/content/am-jmap-signin.js
-@@ -0,0 +1,345 @@
+@@ -0,0 +1,349 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -54677,7 +56438,10 @@ index 00000000..720b8de5
 +const SIGN_IN_TIMEOUT_MS = 10 * 60 * 1000;
 +let gSignInAbort = null;
 +
-+async function signIn() {
++async function signIn(options = {}) {
++  if (gSignInBusy || gSignInAbort) {
++    return;
++  }
 +  gSignInAbort = new AbortController();
 +  const timer = setTimeout(() => gSignInAbort?.abort(), SIGN_IN_TIMEOUT_MS);
 +  document.getElementById("jmapSignInCancelButton").hidden = false;
@@ -54688,7 +56452,8 @@ index 00000000..720b8de5
 +      server =>
 +        getJmapOAuth().setupServer(server, {
 +          signal: gSignInAbort.signal,
-+          settings: document.getElementById("jmapSettingsScope").checked,
++          settings: options.settings ?? document.getElementById("jmapSettingsScope").checked,
++          security: options.security === true,
 +        })
 +    );
 +  } finally {
@@ -55546,10 +57311,10 @@ index 00000000..50ef624d
 +});
 diff --git a/mailnews/base/prefs/content/am-jmap.xhtml b/mailnews/base/prefs/content/am-jmap.xhtml
 new file mode 100644
-index 00000000..fa39346a
+index 00000000..5d06930b
 --- /dev/null
 +++ b/mailnews/base/prefs/content/am-jmap.xhtml
-@@ -0,0 +1,285 @@
+@@ -0,0 +1,289 @@
 +<?xml version="1.0"?>
 +
 +<!-- This Source Code Form is subject to the terms of the Mozilla Public
@@ -55655,6 +57420,8 @@ index 00000000..fa39346a
 +                data-l10n-id="jmap-page-masks" data-personal="Masks" hidden="hidden"></button>
 +        <button type="button" id="jmapTabSignIn" role="tab" aria-controls="jmapPageSignIn"
 +                data-l10n-id="jmap-page-signin"></button>
++        <button type="button" id="jmapTabSecurity" role="tab" aria-controls="jmapPageSecurity"
++                data-l10n-id="jmap-page-security" data-personal="Security" hidden="hidden"></button>
 +        <button type="button" id="jmapTabSenders" role="tab" aria-controls="jmapPageSenders"
 +                data-l10n-id="jmap-page-senders" data-personal="Senders" hidden="hidden"></button>
 +        <button type="button" id="jmapTabRecovery" role="tab" aria-controls="jmapPageRecovery"
@@ -55802,6 +57569,8 @@ index 00000000..fa39346a
 +          </details>
 +        </fieldset>
 +      </section>
++
++      <section id="jmapPageSecurity" class="personal" role="tabpanel" aria-labelledby="jmapTabSecurity" hidden="hidden"></section>
 +
 +      <section id="jmapPageSenders" class="personal" role="tabpanel" aria-labelledby="jmapTabSenders" hidden="hidden"></section>
 +
@@ -56122,10 +57891,27 @@ index 61c81972..ccef2112 100644
  
    nsCOMPtr<nsIComponentRegistrar> compMgr;
 diff --git a/mailnews/compose/src/MessageSend.sys.mjs b/mailnews/compose/src/MessageSend.sys.mjs
-index 3bbaa11d..0b8858c5 100644
+index 3bbaa11d..c1193ecb 100644
 --- a/mailnews/compose/src/MessageSend.sys.mjs
 +++ b/mailnews/compose/src/MessageSend.sys.mjs
-@@ -322,6 +322,16 @@ export class MessageSend {
+@@ -8,6 +8,7 @@ const lazy = {};
+ ChromeUtils.defineESModuleGetters(lazy, {
+   collectSingleAddress: "resource:///modules/AddressCollector.sys.mjs",
+   MailUtils: "resource:///modules/MailUtils.sys.mjs",
++  scheduledDelivery: "resource:///modules/jmap/JmapScheduledSend.sys.mjs",
+   MimeMessage: "resource:///modules/MimeMessage.sys.mjs",
+   MsgUtils: "resource:///modules/MimeMessageUtils.sys.mjs",
+   jsmime: "resource:///modules/jsmime.sys.mjs",
+@@ -84,6 +85,8 @@ export class MessageSend {
+     this._deliverMode = deliverMode;
+     this._msgToReplace = msgToReplace;
+     this._sendProgress = progress;
++    this._heldDelivery = progress && Services.prefs.getBoolPref("mail.jmap.enabled", false)
++      ? lazy.scheduledDelivery.get(progress) : null;
+     this._smtpPassword = smtpPassword;
+     this._sendListener = listener;
+     this._parentWindow =
+@@ -322,6 +325,16 @@ export class MessageSend {
      if (this._aborting) {
        return;
      }
@@ -56142,7 +57928,7 @@ index 3bbaa11d..0b8858c5 100644
      this._aborting = true;
      if (this._outgoingListener) {
        this._outgoingListener.cancel(Cr.NS_ERROR_ABORT);
-@@ -538,13 +548,20 @@ export class MessageSend {
+@@ -538,13 +551,20 @@ export class MessageSend {
     */
    async _handleSuccessfulFccCopy(status) {
      this._updateCopyStatus(status);
@@ -56166,7 +57952,7 @@ index 3bbaa11d..0b8858c5 100644
        // Sent-message filters finish asynchronously in onStopOperation. Wait for
        // that callback so FCC2 remains ordered after the filters.
        const { promise, resolve, reject } = Promise.withResolvers();
-@@ -713,6 +730,7 @@ export class MessageSend {
+@@ -713,6 +733,7 @@ export class MessageSend {
        return;
      }
  
@@ -56174,7 +57960,7 @@ index 3bbaa11d..0b8858c5 100644
      this.notifyListenerOnStopSending(
        this._compFields.messageId,
        exitCode,
-@@ -935,6 +953,171 @@ export class MessageSend {
+@@ -935,6 +956,171 @@ export class MessageSend {
      }
    }
  
@@ -56346,7 +58132,7 @@ index 3bbaa11d..0b8858c5 100644
    /**
     * Start copy operation according to this._fcc value.
     */
-@@ -942,6 +1125,16 @@ export class MessageSend {
+@@ -942,6 +1128,16 @@ export class MessageSend {
      if (!this._fcc || !lazy.MsgUtils.canSaveToFolder(this._fcc)) {
        return this._handleSuccessfulFccCopy(Cr.NS_OK);
      }
@@ -56363,7 +58149,7 @@ index 3bbaa11d..0b8858c5 100644
      this.sendReport.currentProcess = Ci.nsIMsgSendReport.process_Copy;
      return this._mimeDoFcc(this._fcc, Ci.nsIMsgSend.nsMsgDeliverNow);
    }
-@@ -1268,9 +1461,40 @@ export class MessageSend {
+@@ -1268,9 +1464,40 @@ export class MessageSend {
      const outgoingListener = new PromiseMsgOutgoingListener(this);
      // Retrieve the relevant server to send this message from the outgoing
      // server service (and make sure it gave us one).
@@ -56405,7 +58191,7 @@ index 3bbaa11d..0b8858c5 100644
      if (!server) {
        throw new Error(`No outgoing server for ${this._userIdentity.email}`);
      }
-@@ -1279,6 +1503,14 @@ export class MessageSend {
+@@ -1279,6 +1506,31 @@ export class MessageSend {
      // exist until onSendStart runs.
      this._outgoingListener = outgoingListener;
  
@@ -56413,6 +58199,23 @@ index 3bbaa11d..0b8858c5 100644
 +    // there is always exactly one.
 +    this._delivered = false;
 +    this._serverKeepsCopy = this._outgoingServerHandlesFcc();
++    if (this._heldDelivery) {
++      if (this._serverKeepsCopy && server.key == this._heldDelivery.outgoingKey &&
++          this._userIdentity.key == this._heldDelivery.identityKey &&
++          server.wrappedJSObject.incomingServerKey == this._heldDelivery.serverKey) {
++        lazy.scheduledDelivery.set(this._sendProgress, this._heldDelivery);
++      } else {
++        lazy.scheduledDelivery.delete(this._sendProgress);
++        if (!this._heldDelivery.delaySeconds) {
++          // The user chose a time. It must not go out now instead.
++          const message = lazy.l10n.formatValueSync("jmap-held-unsupported");
++          this._sendReport.errMessage = message;
++          throw Components.Exception(message, Cr.NS_ERROR_FAILURE);
++        }
++        // Only the short delay for Undo: the message is sent without it, for
++        // example because its copy goes to another folder.
++      }
++    }
 +    if (this._serverKeepsCopy) {
 +      server.wrappedJSObject.keepCopyOf(this._compFields.messageId);
 +    }
@@ -56420,7 +58223,7 @@ index 3bbaa11d..0b8858c5 100644
      // Send the message using the server that was retrieved.
      server.sendMailMessage(
        this._deliveryFile,
-@@ -1727,6 +1959,16 @@ class PromiseMsgOutgoingListener {
+@@ -1727,6 +1979,16 @@ class PromiseMsgOutgoingListener {
      return this.#requestPromise;
    }
  
@@ -58094,10 +59897,10 @@ index 00000000..9b1559fb
 +};
 diff --git a/mailnews/protocols/jmap/modules/JmapAuth.sys.mjs b/mailnews/protocols/jmap/modules/JmapAuth.sys.mjs
 new file mode 100644
-index 00000000..5db680bc
+index 00000000..6631ca49
 --- /dev/null
 +++ b/mailnews/protocols/jmap/modules/JmapAuth.sys.mjs
-@@ -0,0 +1,1174 @@
+@@ -0,0 +1,1188 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -58232,7 +60035,7 @@ index 00000000..5db680bc
 +  );
 +}
 +
-+function setRefused(server, password) {
++export function setRefused(server, password) {
 +  if (password && server.key) {
 +    refusedPasswords.set(server.key, {
 +      password,
@@ -58481,7 +60284,7 @@ index 00000000..5db680bc
 + * @returns {string} The origin the saved sign-in of the account is for, as
 + *   `noteSignInOrigin` has noted it. Empty if none was noted yet.
 + */
-+function notedOrigin(server) {
++export function notedOrigin(server) {
 +  return server.key
 +    ? Services.prefs.getStringPref(
 +        `mail.server.${server.key}.${ORIGIN_PREF}`,
@@ -58739,6 +60542,15 @@ index 00000000..5db680bc
 + * @param {nsIMsgIncomingServer} server
 + * @param {{value: string, save: boolean}} entered
 + */
++/** Install a credential that the server has already accepted. */
++export function confirmNewPassword(server, password) {
++  server.password = password;
++  refusedPasswords.delete(server.key);
++  typedPasswords.delete(server.key);
++  lastAnswers.delete(server.key);
++  noteSignInOrigin(server);
++}
++
 +async function keepNewPassword(server, { value, save }) {
 +  // The store is open, so nobody is asked for the primary password.
 +  server.forgetPassword();
@@ -58901,6 +60713,11 @@ index 00000000..5db680bc
 +    return;
 +  }
 +  if (!(await askForPassword(server, { rejected: true }))) {
++    if (passwordInMemory(server) != used) {
++      // It was changed while the question was open, for example on the
++      // Security page. The new one was not refused.
++      return;
++    }
 +    // Not sent again until the user says so: see `getAuthHeaders`.
 +    setRefused(server, passwordInMemory(server));
 +    throw new JmapAuthError("The JMAP server refused the password", {
@@ -59272,16 +61089,146 @@ index 00000000..5db680bc
 +    }
 +  });
 +}
-diff --git a/mailnews/protocols/jmap/modules/JmapClient.sys.mjs b/mailnews/protocols/jmap/modules/JmapClient.sys.mjs
+diff --git a/mailnews/protocols/jmap/modules/JmapBlobTransfer.sys.mjs b/mailnews/protocols/jmap/modules/JmapBlobTransfer.sys.mjs
 new file mode 100644
-index 00000000..bba03c18
+index 00000000..8a475578
 --- /dev/null
-+++ b/mailnews/protocols/jmap/modules/JmapClient.sys.mjs
-@@ -0,0 +1,788 @@
++++ b/mailnews/protocols/jmap/modules/JmapBlobTransfer.sys.mjs
+@@ -0,0 +1,123 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 +
++/**
++ * A transfer owns the bytes for one immutable JMAP blob and one request
++ * sequence. Nothing is shared between accounts or retained after completion.
++ */
++export class JmapBlobTransfer {
++  #parts = [];
++  #offset = 0;
++  #total = null;
++  #canResume = false;
++  #etag = null;
++  #expected;
++
++  constructor(size) {
++    this.#expected = Number.isSafeInteger(size) && size >= 0 ? size : null;
++  }
++
++  get requestHeaders() {
++    if (!this.#canResume || !this.#offset ||
++        (this.#total != null && this.#offset >= this.#total)) {
++      return {};
++    }
++    return {
++      Range: "bytes=" + this.#offset + "-",
++      ...(this.#etag && !this.#etag.startsWith("W/") ? { "If-Range": this.#etag } : {}),
++    };
++  }
++
++  #reset() {
++    this.#parts = [];
++    this.#offset = 0;
++    this.#total = null;
++    this.#canResume = false;
++    this.#etag = null;
++  }
++
++  async read(response, requestedRange, onProgress) {
++    const encoding = response.headers.get("content-encoding");
++    const identity = !encoding || encoding.toLowerCase() == "identity";
++    const etag = response.headers.get("etag");
++    const length = response.headers.get("content-length");
++    const byteCount = identity && /^\d+$/.test(length ?? "") ? Number(length) : null;
++    let end = null;
++    try {
++      if (response.status == 206) {
++        const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(
++          response.headers.get("content-range") ?? ""
++        );
++        if (!match || !requestedRange || !identity) {
++          throw new Error("Unexpected partial JMAP blob");
++        }
++        const [start, last, total] = match.slice(1).map(Number);
++        if (
++          ![start, last, total].every(Number.isSafeInteger) ||
++          start != this.#offset || last < start || total <= last ||
++          (byteCount != null && byteCount != last - start + 1) ||
++          (this.#total != null && this.#total != total) ||
++          (this.#etag && etag && this.#etag != etag)
++        ) {
++          throw new Error("Invalid JMAP blob range");
++        }
++        this.#total = total;
++        end = last + 1;
++      } else if (response.status == 200) {
++        // A server ignoring Range returns a complete representation.
++        this.#reset();
++        this.#total = byteCount;
++        this.#etag = etag;
++        this.#canResume = identity;
++        end = this.#total;
++      } else {
++        throw new Error("Unexpected JMAP blob response");
++      }
++      if (this.#expected != null && this.#total != null && this.#expected != this.#total) {
++        throw new Error("Wrong JMAP blob size");
++      }
++      this.#total ??= this.#expected;
++      end ??= this.#total;
++    } catch (error) {
++      this.#reset();
++      await response.body?.cancel();
++      throw error;
++    }
++
++    const append = chunk => {
++      if (!chunk.byteLength) {
++        return;
++      }
++      if (end != null && this.#offset + chunk.byteLength > end) {
++        this.#reset();
++        throw new Error("JMAP blob exceeds the advertised size");
++      }
++      this.#parts.push(chunk);
++      this.#offset += chunk.byteLength;
++      onProgress?.();
++    };
++    const reader = response.body?.getReader();
++    if (reader) {
++      try {
++        for (;;) {
++          const { done, value } = await reader.read();
++          if (done) break;
++          append(value);
++        }
++      } catch (error) {
++        await reader.cancel().catch(() => {});
++        throw error;
++      } finally {
++        reader.releaseLock();
++      }
++    } else {
++      append(new Uint8Array(await response.arrayBuffer()));
++    }
++    if (this.#total != null && this.#offset != this.#total) {
++      // Preserve the prefix: the next GET resumes after the last byte read.
++      throw new Error("Incomplete JMAP blob");
++    }
++    return new Blob(this.#parts, { type: response.headers.get("content-type") ?? "" });
++  }
++}
+diff --git a/mailnews/protocols/jmap/modules/JmapClient.sys.mjs b/mailnews/protocols/jmap/modules/JmapClient.sys.mjs
+new file mode 100644
+index 00000000..85fc6a24
+--- /dev/null
++++ b/mailnews/protocols/jmap/modules/JmapClient.sys.mjs
+@@ -0,0 +1,790 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++import { JmapBlobTransfer } from "resource:///modules/jmap/JmapBlobTransfer.sys.mjs";
 +import {
 +  JmapCapability,
 +  JmapRequestErrorType,
@@ -59938,7 +61885,7 @@ index 00000000..bba03c18
 +   * @param {AbortSignal} [options.signal]
 +   * @returns {Promise<{blob: Blob, contentType: string}>}
 +   */
-+  async download(blobId, { accountId, type, name, signal } = {}) {
++  async download(blobId, { accountId, type, name, size, signal } = {}) {
 +    if (!this.downloadUrl) {
 +      throw new JmapError("Session does not provide a download URL");
 +    }
@@ -59959,6 +61906,7 @@ index 00000000..bba03c18
 +      headers: { Accept: acceptType },
 +      signal,
 +      responseType: "blob",
++      blobTransfer: new JmapBlobTransfer(size),
 +      retry: true,
 +      timeout: TRANSFER_TIMEOUT_MS,
 +    });
@@ -65615,10 +67563,10 @@ index 00000000..094e5ecb
 +}
 diff --git a/mailnews/protocols/jmap/modules/JmapOAuth.sys.mjs b/mailnews/protocols/jmap/modules/JmapOAuth.sys.mjs
 new file mode 100644
-index 00000000..088ee494
+index 00000000..fdd5ca1f
 --- /dev/null
 +++ b/mailnews/protocols/jmap/modules/JmapOAuth.sys.mjs
-@@ -0,0 +1,1053 @@
+@@ -0,0 +1,1063 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -65911,7 +67859,7 @@ index 00000000..088ee494
 +   * @returns {Promise<?OAuthInfo>} null when OAuth is not usable.
 +   * @throws {DOMException} AbortError when aborted.
 +   */
-+  async discover(sessionUrl, { signal, session, fetch, settings = false } = {}) {
++  async discover(sessionUrl, { signal, session, fetch, settings = false, security = false } = {}) {
 +    const fetchFn = fetch ?? globalThis.fetch;
 +    let origin;
 +    try {
@@ -66025,7 +67973,8 @@ index 00000000..088ee494
 +        session?.capabilities,
 +        scopesSupported,
 +        !!Object.keys(session?.accounts ?? {}).length,
-+        settings
++        settings,
++        security
 +      ),
 +    };
 +  },
@@ -66042,7 +67991,7 @@ index 00000000..088ee494
 +   * @param {boolean} [settings] - Request settings only for a client registered for it.
 +   * @returns {string} Space-separated scopes.
 +   */
-+  chooseScopes(capabilities, scopesSupported, complete = true, settings = false) {
++  chooseScopes(capabilities, scopesSupported, complete = true, settings = false, security = false) {
 +    const caps = capabilitySet(capabilities);
 +    // Some servers only tell what they support once signed in. Then ask for all
 +    // scopes the sign-in service lists.
@@ -66058,6 +68007,9 @@ index 00000000..088ee494
 +    const supported = scopesSupported?.length ? new Set(scopesSupported) : null;
 +    if (settings && supported?.has("urn:stalwart:oauth:scope:settings")) {
 +      scopes.push("urn:stalwart:oauth:scope:settings");
++    }
++    if (security && supported?.has("urn:stalwart:oauth:scope:security")) {
++      scopes.push("urn:stalwart:oauth:scope:security");
 +    }
 +    return scopes.filter(s => !supported || supported.has(s)).join(" ");
 +  },
@@ -66234,11 +68186,13 @@ index 00000000..088ee494
 +   * @returns {Promise<OAuthInfo>}
 +   * @throws {Error} If the server does not support OAuth sign-in.
 +   */
-+  async setupServer(server, { signal, settings = false } = {}) {
++  async setupServer(server, { signal, settings = false, security = false } = {}) {
 +    // The server the user signs in to, also if the address is changed while
 +    // the browser is open.
 +    const origin = lazy.JmapAuth.sessionOrigin(server);
-+    const { info, client } = await this._discoverForServer(server, signal, settings);
++    const sessionUrl = lazy.JmapAuth.sessionUrlOf(server);
++    const { username, hostname } = server;
++    const { info, client } = await this._discoverForServer(server, signal, settings, security);
 +    const values = this.prefValues(info, client);
 +    // Nothing of the account is changed before the sign-in worked: mail,
 +    // contacts and calendars go on with the password meanwhile, and a sign-in
@@ -66278,6 +68232,10 @@ index 00000000..088ee494
 +        signal.removeEventListener("abort", onAbort);
 +      }
 +    }
++    if (signal?.aborted || lazy.JmapAuth.sessionUrlOf(server) != sessionUrl ||
++        server.username != username || server.hostname != hostname) {
++      throw new DOMException("Sign-in cancelled", "AbortError");
++    }
 +    // The refresh token is stored under these details, so that the account
 +    // finds it. Later requests have to ask for the scope that was granted.
 +    const granted = module?._oauth?.scope;
@@ -66303,7 +68261,7 @@ index 00000000..088ee494
 +   * @returns {Promise<{info: OAuthInfo, client: OAuthClient}>}
 +   * @throws {Error} If the server does not support OAuth sign-in.
 +   */
-+  async _discoverForServer(server, signal, settings) {
++  async _discoverForServer(server, signal, settings, security = false) {
 +    // The address in use: an account without one of its own has the one
 +    // that goes with its server name.
 +    const sessionUrl = lazy.JmapAuth.sessionUrlOf(server);
@@ -66322,7 +68280,7 @@ index 00000000..088ee494
 +    } catch (e) {
 +      rethrowAbort(e, signal);
 +    }
-+    const info = await this.discover(sessionUrl, { signal, session, settings });
++    const info = await this.discover(sessionUrl, { signal, session, settings, security });
 +    if (!info) {
 +      throw new Error("This server does not support OAuth sign-in");
 +    }
@@ -67125,10 +69083,10 @@ index 00000000..2b50f24b
 +};
 diff --git a/mailnews/protocols/jmap/modules/JmapOutgoingServer.sys.mjs b/mailnews/protocols/jmap/modules/JmapOutgoingServer.sys.mjs
 new file mode 100644
-index 00000000..6a6b10f0
+index 00000000..55e46078
 --- /dev/null
 +++ b/mailnews/protocols/jmap/modules/JmapOutgoingServer.sys.mjs
-@@ -0,0 +1,1352 @@
+@@ -0,0 +1,1412 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -67161,6 +69119,7 @@ index 00000000..6a6b10f0
 +} from "resource:///modules/jmap/JmapErrors.sys.mjs";
 +import { JmapCapability } from "resource:///modules/jmap/JmapConstants.sys.mjs";
 +import { submissionAccountId } from "resource:///modules/jmap/JmapIdentities.sys.mjs";
++import { holdUntil, maxDelayedSend, scheduledDelivery } from "resource:///modules/jmap/JmapScheduledSend.sys.mjs";
 +import { encodeAddress } from "resource:///modules/jmap/JmapMimeEncoder.sys.mjs";
 +import { toNsresult } from "resource:///modules/jmap/JmapMailboxSync.sys.mjs";
 +
@@ -67684,6 +69643,7 @@ index 00000000..6a6b10f0
 +    mailboxId = null,
 +    keepCopy = true,
 +    requestDSN = false,
++    heldDelivery = null,
 +    unconfirmed = null,
 +    leftovers = null,
 +    confirmResend = null,
@@ -67701,6 +69661,15 @@ index 00000000..6a6b10f0
 +    throw new JmapSendError(
 +      "The server can't send from the account that holds the mail"
 +    );
++  }
++  if (heldDelivery && (!keepCopy || bcc.length || !maxDelayedSend(client))) {
++    if (heldDelivery.delaySeconds) {
++      // Only the short delay for Undo. Send it without.
++      heldDelivery = null;
++    }
++  }
++  if (heldDelivery && (!keepCopy || bcc.length || !maxDelayedSend(client))) {
++    throw new JmapSendError(lazy.l10n.formatValueSync("jmap-held-unsupported"));
 +  }
 +  const account = lazy.JmapAccountRegistry.accountOf({ client, accountId });
 +  const messageId = bareMessageId(headerField(bytes, "message-id"));
@@ -67802,9 +69771,9 @@ index 00000000..6a6b10f0
 +          client,
 +          earlier,
 +          () => unconfirmed.set(earlier),
-+          { lookOnly: !!earlier.similar }
++          { lookOnly: !!(earlier.similar || earlier.held) }
 +        );
-+        outcome = sent ? "sent" : "unsent";
++        outcome = sent ? "sent" : earlier.held ? "unknown" : "unsent";
 +        if (sent && !earlier.similar) {
 +          submissionId = sent;
 +          recovered = true;
@@ -67833,6 +69802,7 @@ index 00000000..6a6b10f0
 +      // A message that only looks the same keeps its note and its draft: it
 +      // was not sent, so this one is no second copy of it.
 +    } else {
++
 +      // This message may have been sent, or one that looks the same was. Only
 +      // the user can tell whether it should go out (again).
 +      const again =
@@ -67892,7 +69862,25 @@ index 00000000..6a6b10f0
 +    "keywords/$draft": null,
 +  };
 +
++  let sendAt;
 +  const submit = async () => {
++    let hold = null;
++    if (heldDelivery?.delaySeconds) {
++      // Counted by the server: its clock can differ from ours. The time until
++      // which Undo is offered is by our clock, and not later than the server's.
++      const seconds = Math.min(heldDelivery.delaySeconds, maxDelayedSend(client));
++      hold = { HOLDFOR: String(seconds) };
++      sendAt = new Date(Date.now() + seconds * 1000).toISOString();
++    } else if (heldDelivery) {
++      try {
++        sendAt = holdUntil(heldDelivery.time, maxDelayedSend(client));
++        hold = { HOLDUNTIL: sendAt };
++      } catch {
++        const error = new JmapSendError(lazy.l10n.formatValueSync("jmap-held-time"));
++        error.setError = true; // Nothing was submitted.
++        throw error;
++      }
++    }
 +    // With allowErrors, a failure to file the message does not look like a
 +    // failure to send it.
 +    const result = await client.request(
@@ -67906,7 +69894,10 @@ index 00000000..6a6b10f0
 +                identityId,
 +                emailId,
 +                envelope: {
-+                  mailFrom: { email: fromEmail },
++                  mailFrom: {
++                    email: fromEmail,
++                    ...(hold ? { parameters: hold } : {}),
++                  },
 +                  rcptTo: recipients.map(email => ({
 +                    email,
 +                    ...(dsn
@@ -67934,7 +69925,7 @@ index 00000000..6a6b10f0
 +      const error = new JmapSendError(
 +        `EmailSubmission/set failed: ${failure?.type ?? "unknown"} ${failure?.description ?? ""}`
 +      );
-+      error.setError = failure ?? {};
++      if (failure || !heldDelivery) error.setError = failure ?? {};
 +      throw error;
 +    }
 +    const after = result.responses.find(r => r.method == "Email/set")?.args;
@@ -67973,6 +69964,7 @@ index 00000000..6a6b10f0
 +      emailId,
 +      messageId,
 +      keepCopy,
++      held: !!heldDelivery,
 +      time: Date.now(),
 +    };
 +    const save = () => unconfirmed?.set(record);
@@ -67980,7 +69972,13 @@ index 00000000..6a6b10f0
 +    try {
 +      await submit();
 +    } catch (error) {
-+      if (isRefusal(error)) {
++      // The server may have queued a held message before it failed. That would
++      // go out later, so it is not taken for unsent.
++      const mayBeHeld =
++        !!heldDelivery &&
++        error instanceof JmapMethodError &&
++        ["serverFail", "serverPartialFail"].includes(error.type);
++      if (isRefusal(error) && !mayBeHeld) {
 +        // Not sent: remove our draft, the message is still in the compose
 +        // window or the Outbox.
 +        unconfirmed?.remove(record);
@@ -67988,7 +69986,9 @@ index 00000000..6a6b10f0
 +        throw error;
 +      }
 +      try {
-+        submissionId = await settleSubmission(client, record, save);
++        submissionId = await settleSubmission(client, record, save, {
++          lookOnly: mayBeHeld,
++        });
 +      } catch (e) {
 +        // Still unknown. The note of it stays, so that the message is not
 +        // sent again without asking, and so does the draft.
@@ -67999,6 +69999,9 @@ index 00000000..6a6b10f0
 +        );
 +      }
 +      if (!submissionId) {
++        if (mayBeHeld) {
++          throw new JmapDeliveryUnknownError("No confirmed scheduled submission");
++        }
 +        unconfirmed?.remove(record);
 +        throw error;
 +      }
@@ -68008,7 +70011,7 @@ index 00000000..6a6b10f0
 +
 +  // The message is on its way: nothing below may make sending fail.
 +  if (recovered) {
-+    return { emailId, submissionId };
++    return { emailId, submissionId, ...(sendAt ? { sendAt } : {}) };
 +  }
 +  if (!filed) {
 +    try {
@@ -68045,7 +70048,7 @@ index 00000000..6a6b10f0
 +      }
 +    }
 +  }
-+  return { emailId, submissionId };
++  return { emailId, submissionId, ...(sendAt ? { sendAt } : {}) };
 +}
 +
 +/** Map a send failure to an nsresult for nsIMsgOutgoingListener. */
@@ -68333,6 +70336,7 @@ index 00000000..6a6b10f0
 +    listener
 +  ) {
 +    const keepCopy = this.#keepCopies.delete(messageId);
++    let heldDelivery = statusListener && scheduledDelivery.get(statusListener);
 +    const controller = new AbortController();
 +    const request = {
 +      QueryInterface: ChromeUtils.generateQI(["nsIRequest"]),
@@ -68375,6 +70379,16 @@ index 00000000..6a6b10f0
 +        const client = await lazy.JmapAccountRegistry.getClient(incoming, {
 +          signal: controller.signal,
 +        });
++        if (heldDelivery && (
++          incoming.key != heldDelivery.serverKey || client !== heldDelivery.client ||
++          identity?.key != heldDelivery.identityKey || this._key != heldDelivery.outgoingKey
++        )) {
++          if (!heldDelivery.delaySeconds) {
++            throw new JmapSendError(lazy.l10n.formatValueSync("jmap-held-unsupported"));
++          }
++          // Connected anew meanwhile, so Undo could not reach it.
++          heldDelivery = null;
++        }
 +        const bytes = await IOUtils.read(filePath.path);
 +        const recipients = [...visibleRecipients, ...bccRecipients]
 +          .map(r => r.email)
@@ -68384,7 +70398,7 @@ index 00000000..6a6b10f0
 +          sender ?? ""
 +        )[0]?.email;
 +        const subject = headerField(bytes, "subject");
-+        const { emailId } = await sendJmapMessage(client, {
++        const result = await sendJmapMessage(client, {
 +          bytes,
 +          fromEmail: from || identity?.email,
 +          fallbackEmail: identity?.email,
@@ -68393,6 +70407,7 @@ index 00000000..6a6b10f0
 +          mailboxId: keepCopy ? this.#fccMailboxId(identity, incoming) : null,
 +          keepCopy,
 +          requestDSN,
++          heldDelivery,
 +          unconfirmed: this.#unconfirmed(
 +            messageId || headerField(bytes, "message-id"),
 +            recipients,
@@ -68406,7 +70421,10 @@ index 00000000..6a6b10f0
 +          signal: controller.signal,
 +        });
 +        if (keepCopy) {
-+          this.#sentCopies.set(messageId, emailId);
++          this.#sentCopies.set(messageId, result.emailId);
++        }
++        if (heldDelivery) {
++          heldDelivery.result = result;
 +        }
 +      } catch (error) {
 +        log.error("JMAP send failed", error);
@@ -68935,6 +70953,254 @@ index 00000000..2d7c5408
 +    }
 +  },
 +};
+diff --git a/mailnews/protocols/jmap/modules/JmapScheduledSend.sys.mjs b/mailnews/protocols/jmap/modules/JmapScheduledSend.sys.mjs
+new file mode 100644
+index 00000000..93a2165a
+--- /dev/null
++++ b/mailnews/protocols/jmap/modules/JmapScheduledSend.sys.mjs
+@@ -0,0 +1,242 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++import { JmapAccountRegistry } from "resource:///modules/jmap/JmapAccountRegistry.sys.mjs";
++import { JmapCapability } from "resource:///modules/jmap/JmapConstants.sys.mjs";
++import { JmapError, isOutcomeUnknown } from "resource:///modules/jmap/JmapErrors.sys.mjs";
++import { submissionAccountId } from "resource:///modules/jmap/JmapIdentities.sys.mjs";
++
++export const scheduledDelivery = new WeakMap();
++const changes = new WeakSet();
++
++export function maxDelayedSend(client) {
++  const id = submissionAccountId(client);
++  const value = client.accounts[id]?.accountCapabilities?.[JmapCapability.Submission]?.maxDelayedSend;
++  return Number.isSafeInteger(value) && value > 0 ? value : 0;
++}
++
++export function holdUntil(time, maxSeconds, now = Date.now()) {
++  const rounded = Math.ceil(time / 1000) * 1000;
++  if (!Number.isFinite(rounded) || rounded <= now || rounded - now > maxSeconds * 1000) {
++    throw new Error("time");
++  }
++  return new Date(rounded).toISOString().replace(".000Z", "Z");
++}
++
++/** Cancel once. A lost or negative reply still requires reading the submission. */
++export async function verifyCancellation(write, read) {
++  try {
++    await write();
++  } catch {
++    // Do not replay the update.
++  }
++  const current = await read();
++  if (current?.undoStatus != "canceled") {
++    throw new Error("not-canceled");
++  }
++  return current;
++}
++
++export class JmapScheduledSend {
++  #server;
++  #client;
++  #id;
++  #key;
++
++  constructor(server, client) {
++    this.#server = server;
++    this.#client = client;
++    this.#id = submissionAccountId(client);
++    this.#key = JmapAccountRegistry.accountOf({ client, accountId: this.#id });
++    this.maxSeconds = maxDelayedSend(client);
++  }
++
++  async #call(method, args) {
++    const current = await JmapAccountRegistry.cachedClient(this.#server.key);
++    if (current !== this.#client || !this.#id ||
++        JmapAccountRegistry.loginChanges(this.#server) != current.loginChanges ||
++        JmapAccountRegistry.accountOf({ client: current, accountId: this.#id }) != this.#key) {
++      throw new Error("session");
++    }
++    const { args: result } = await current.call(method, { ...args, accountId: this.#id });
++    if (result.accountId != this.#id ||
++        (await JmapAccountRegistry.cachedClient(this.#server.key)) !== current ||
++        JmapAccountRegistry.loginChanges(this.#server) != current.loginChanges) {
++      throw new Error("session");
++    }
++    return result;
++  }
++
++  async entries() {
++    const entries = [];
++    const seen = new Set();
++    for (let position = 0; ; ) {
++      const { ids } = await this.#call("EmailSubmission/query", {
++        filter: { undoStatus: "pending" },
++        position,
++        limit: 50,
++      });
++      if (!ids.length) break;
++      position += ids.length;
++      if (ids.some(id => seen.has(id))) throw new Error("changed");
++      for (const id of ids) seen.add(id);
++      const { list } = await this.#call("EmailSubmission/get", { ids });
++      const pending = list.filter(row => row.undoStatus == "pending" && Date.parse(row.sendAt) > Date.now());
++      if (pending.length) {
++        const { list: emails } = await this.#call("Email/get", {
++          ids: [...new Set(pending.map(row => row.emailId))],
++          properties: ["id", "subject", "to", "cc", "bcc"],
++        });
++        for (const row of pending) {
++          // Null if the message was deleted. The server sends it all the same,
++          // so it has to be shown, to be able to stop it.
++          entries.push({ ...row, email: emails.find(item => item.id == row.emailId) ?? null });
++        }
++      }
++    }
++    return entries.sort((a, b) => Date.parse(a.sendAt) - Date.parse(b.sendAt));
++  }
++
++  async #get(id) {
++    const { list, state } = await this.#call("EmailSubmission/get", { ids: [id] });
++    return { row: list.find(row => row.id == id), state };
++  }
++
++  async #moveToDrafts(emailId, drafts) {
++    const { updated } = await this.#call("Email/set", {
++      update: { [emailId]: { mailboxIds: { [drafts]: true }, "keywords/$draft": true } },
++    }).catch(() => ({}));
++    if (!Object.hasOwn(updated ?? {}, emailId)) {
++      const { list } = await this.#call("Email/get", {
++        ids: [emailId],
++        properties: ["id", "mailboxIds", "keywords"],
++      });
++      if (!list[0]?.mailboxIds?.[drafts] || !list[0].keywords?.$draft) {
++        throw new Error("drafts");
++      }
++    }
++  }
++
++  /**
++   * Cancel a held message, or give it another time.
++   *
++   * @param {string} id - Of the submission.
++   * @param {?number} [time] - The new time. Without one it is canceled.
++   * @param {object} [options]
++   * @param {boolean} [options.undo] - Right after sending: only the server
++   *   tells whether it is still held. The clock of this computer can be off by
++   *   more than the short delay.
++   * @returns {Promise<"drafts"|"stopped"|"saved">} "stopped" if the message
++   *   was deleted, so that there is no draft of it.
++   * @throws {Error} "reschedule-refused": canceled and moved to Drafts.
++   *   "reschedule-unknown": canceled, but the rest is not known.
++   */
++  async change(id, time = null, { undo = false } = {}) {
++    if (changes.has(this.#client)) throw new Error("busy");
++    changes.add(this.#client);
++    try {
++      const { row, state } = await this.#get(id);
++      if (row?.undoStatus != "pending" || (!undo && !(Date.parse(row.sendAt) > Date.now()))) {
++        throw new Error("not-canceled");
++      }
++      const sendAt = time == null ? null : holdUntil(time, this.maxSeconds);
++      const { ids } = await this.#call("Mailbox/query", { filter: { role: "drafts" } });
++      if (!ids.length) throw new Error("drafts");
++      const drafts = ids[0];
++      const { list: [email] } = await this.#call("Email/get", {
++        ids: [row.emailId],
++        properties: ["id", "mailboxIds", "to", "cc", "bcc"],
++      });
++      if (email) {
++        if (!row.envelope?.mailFrom?.email || !row.envelope.rcptTo?.length) {
++          throw new Error("drafts");
++        }
++        const visible = new Set([...(email.to ?? []), ...(email.cc ?? []), ...(email.bcc ?? [])]
++          .map(address => address.email.toLowerCase()));
++        if (row.envelope.rcptTo.some(address => !visible.has(address.email.toLowerCase()))) {
++          // Restoring this draft would lose recipients not present in the MIME.
++          throw new Error("drafts");
++        }
++      } else if (sendAt != null) {
++        // Deleted: there is nothing left to submit again.
++        throw new Error("drafts");
++      }
++      await verifyCancellation(
++        () => this.#call("EmailSubmission/set", {
++          ...(state ? { ifInState: state } : {}),
++          update: { [id]: { undoStatus: "canceled" } },
++        }),
++        async () => (await this.#get(id)).row
++      );
++      if (sendAt == null) {
++        if (!email) return "stopped";
++        await this.#moveToDrafts(row.emailId, drafts);
++        return "drafts";
++      }
++
++      // Canceled, and certainly not submitted again: it must not stay in Sent,
++      // where it looks as if it went out.
++      const giveUp = async () => {
++        try {
++          await this.#moveToDrafts(row.emailId, drafts);
++        } catch {
++          throw new Error("reschedule-unknown");
++        }
++        throw new Error("reschedule-refused");
++      };
++
++      // Do not create another submission when a different client already
++      // submitted this same Email. The canceled submission remains our guard.
++      const readRelated = async () => {
++        const { ids } = await this.#call("EmailSubmission/query", {
++          filter: { emailIds: [row.emailId] },
++        });
++        return this.#call("EmailSubmission/get", { ids });
++      };
++      const fresh = await readRelated().catch(giveUp);
++      if (!fresh.list.some(item => item.id == id && item.undoStatus == "canceled") ||
++          fresh.list.some(item => item.id != id && item.undoStatus != "canceled")) {
++        throw new Error("changed");
++      }
++      try {
++        holdUntil(Date.parse(sendAt), this.maxSeconds);
++      } catch {
++        await giveUp();
++      }
++      const mailFrom = row.envelope.mailFrom;
++      const parameters = { ...mailFrom.parameters };
++      for (const name of Object.keys(parameters)) {
++        if (["HOLDFOR", "HOLDUNTIL"].includes(name.toUpperCase())) delete parameters[name];
++      }
++      parameters.HOLDUNTIL = sendAt;
++      let result;
++      let refused = false;
++      try {
++        result = await this.#call("EmailSubmission/set", {
++          ifInState: fresh.state,
++          create: {
++            s: {
++              emailId: row.emailId,
++              identityId: row.identityId,
++              envelope: { ...row.envelope, mailFrom: { email: mailFrom.email, parameters } },
++            },
++          },
++        });
++        const type = result.notCreated?.s?.type;
++        refused = !!type && !["serverFail", "serverPartialFail"].includes(type);
++      } catch (error) {
++        // The result might have been lost. Find the matching new submission.
++        refused = error instanceof JmapError && !isOutcomeUnknown(error);
++      }
++      if (result?.created?.s?.id) return "saved";
++      if (refused) await giveUp();
++      const confirmed = await readRelated().catch(() => ({ list: [] }));
++      if (confirmed.list.some(item => item.id != id && item.undoStatus != "canceled" &&
++          Date.parse(item.sendAt) == Date.parse(sendAt))) return "saved";
++      throw new Error("reschedule-unknown");
++    } finally {
++      changes.delete(this.#client);
++    }
++  }
++}
 diff --git a/mailnews/protocols/jmap/modules/JmapSync.sys.mjs b/mailnews/protocols/jmap/modules/JmapSync.sys.mjs
 new file mode 100644
 index 00000000..ec34f507
@@ -69539,10 +71805,10 @@ index 00000000..ec34f507
 +}
 diff --git a/mailnews/protocols/jmap/modules/JmapTransport.sys.mjs b/mailnews/protocols/jmap/modules/JmapTransport.sys.mjs
 new file mode 100644
-index 00000000..8e67829b
+index 00000000..e171e928
 --- /dev/null
 +++ b/mailnews/protocols/jmap/modules/JmapTransport.sys.mjs
-@@ -0,0 +1,717 @@
+@@ -0,0 +1,723 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -69705,6 +71971,7 @@ index 00000000..8e67829b
 +      rateLimitRetry = true,
 +      slot = null,
 +      timeout,
++      blobTransfer,
 +    } = {}
 +  ) {
 +    if (signal?.aborted) {
@@ -69752,6 +72019,7 @@ index 00000000..8e67829b
 +          signal,
 +          responseType,
 +          timeout: timeout ?? this.timeout,
++          blobTransfer,
 +        });
 +      } catch (error) {
 +        failure = error;
@@ -69890,9 +72158,9 @@ index 00000000..8e67829b
 +   */
 +  async #requestOnce(
 +    url,
-+    { method, headers, body, signal, responseType, timeout }
++    { method, headers, body, signal, responseType, timeout, blobTransfer }
 +  ) {
-+    const requestHeaders = { ...headers };
++    const requestHeaders = { ...headers, ...blobTransfer?.requestHeaders };
 +    let requestBody = body;
 +
 +    let sentAuthorization = null;
@@ -69943,6 +72211,7 @@ index 00000000..8e67829b
 +        signal,
 +        responseType,
 +        onProgress: restartTimer,
++        blobTransfer,
 +      });
 +    } catch (error) {
 +      if (error instanceof JmapAuthError && sentAuthorization) {
@@ -69970,6 +72239,7 @@ index 00000000..8e67829b
 +      signal,
 +      responseType,
 +      onProgress,
++      blobTransfer,
 +    }
 +  ) {
 +    if (!["blob", "arrayBuffer", "text", "json"].includes(responseType)) {
@@ -70004,7 +72274,9 @@ index 00000000..8e67829b
 +
 +    let data;
 +    try {
-+      data = await parseBody(response, responseType, onProgress);
++      data = blobTransfer
++        ? await blobTransfer.read(response, requestHeaders.Range, onProgress)
++        : await parseBody(response, responseType, onProgress);
 +    } catch (cause) {
 +      // The connection broke (or timed out) while the body was arriving.
 +      throw toNetworkError(
@@ -71803,10 +74075,10 @@ index 00000000..6ee29381
 +}
 diff --git a/mailnews/protocols/jmap/moz.build b/mailnews/protocols/jmap/moz.build
 new file mode 100644
-index 00000000..2f29a1fd
+index 00000000..82ed8a3b
 --- /dev/null
 +++ b/mailnews/protocols/jmap/moz.build
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,40 @@
 +# This Source Code Form is subject to the terms of the Mozilla Public
 +# License, v. 2.0. If a copy of the MPL was not distributed with this
 +# file, You can obtain one at http://mozilla.org/MPL/2.0/.
@@ -71820,6 +74092,7 @@ index 00000000..2f29a1fd
 +    "modules/JmapAccountRegistry.sys.mjs",
 +    "modules/JmapAccountServices.sys.mjs",
 +    "modules/JmapAuth.sys.mjs",
++    "modules/JmapBlobTransfer.sys.mjs",
 +    "modules/JmapClient.sys.mjs",
 +    "modules/JmapConstants.sys.mjs",
 +    "modules/JmapErrors.sys.mjs",
@@ -71836,6 +74109,7 @@ index 00000000..2f29a1fd
 +    "modules/JmapOfflineQueue.sys.mjs",
 +    "modules/JmapOutgoingServer.sys.mjs",
 +    "modules/JmapPush.sys.mjs",
++    "modules/JmapScheduledSend.sys.mjs",
 +    "modules/JmapSync.sys.mjs",
 +    "modules/JmapTransport.sys.mjs",
 +    "modules/JmapTypeClient.sys.mjs",
@@ -79648,6 +81922,134 @@ index 00000000..e2799639
 +  );
 +  await fetch(location.href);
 +}
+diff --git a/mailnews/protocols/jmap/test/live/test_live_account_features.js b/mailnews/protocols/jmap/test/live/test_live_account_features.js
+new file mode 100644
+index 00000000..5ece8586
+--- /dev/null
++++ b/mailnews/protocols/jmap/test/live/test_live_account_features.js
+@@ -0,0 +1,122 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++/**
++ * LIVE test of held messages, the account password and two-step sign-in.
++ */
++
++var { JmapScheduledSend } = ChromeUtils.importESModule(
++  "resource:///modules/jmap/JmapScheduledSend.sys.mjs"
++);
++var { sendJmapMessage } = ChromeUtils.importESModule(
++  "resource:///modules/jmap/JmapOutgoingServer.sys.mjs"
++);
++var { JmapPersonal } = ChromeUtils.importESModule(
++  "resource:///modules/jmapserver/JmapPersonal.sys.mjs"
++);
++var { JmapSecurity, makeSetupKey, setupCode } = ChromeUtils.importESModule(
++  "resource:///modules/jmapserver/JmapSecurity.sys.mjs"
++);
++
++const [SENDER, RECIPIENT, CHANGED] = (LIVE_CONFIG?.accounts ?? []).map(a => a.email);
++
++add_live_task(async function test_held_messages() {
++  const { server } = await createLiveAccount(SENDER);
++  const client = await jsClient(server);
++  const api = new JmapScheduledSend(server, client);
++  Assert.greater(api.maxSeconds, 0, "the server can hold messages");
++  const [drafts] = (await jmapCall(server, "Mailbox/query", { filter: { role: "drafts" } })).ids;
++
++  let count = 0;
++  const send = heldDelivery => {
++    const subject = `held ${RUN_ID} ${++count}`;
++    return sendJmapMessage(client, {
++      bytes: new TextEncoder().encode(
++        `Message-ID: <${RUN_ID}.${count}@example.test>\r\nFrom: ${SENDER}\r\nTo: ${RECIPIENT}\r\n` +
++        `Subject: ${subject}\r\nDate: ${new Date().toUTCString()}\r\n\r\nHeld.\r\n`
++      ),
++      fromEmail: SENDER,
++      recipients: [RECIPIENT],
++      heldDelivery,
++    });
++  };
++  const status = async id =>
++    (await jmapCall(server, "EmailSubmission/get", { ids: [id] }, JmapCapability.Submission)).list[0];
++  const checkDraft = async emailId => {
++    const { list } = await jmapCall(server, "Email/get", {
++      ids: [emailId], properties: ["mailboxIds", "keywords"],
++    });
++    Assert.deepEqual(list[0].mailboxIds, { [drafts]: true });
++    Assert.ok(list[0].keywords.$draft);
++  };
++
++  // Undo.
++  const undone = await send({ delaySeconds: 15 });
++  const held = await status(undone.submissionId);
++  Assert.equal(held.undoStatus, "pending");
++  Assert.less(Math.abs(Date.parse(held.sendAt) - Date.parse(undone.sendAt)), 5000);
++  Assert.equal(await api.change(undone.submissionId, null, { undo: true }), "drafts");
++  Assert.equal((await status(undone.submissionId)).undoStatus, "canceled");
++  await checkDraft(undone.emailId);
++
++  // Another time, and one the server refuses.
++  const moved = await send({ time: Date.now() + 600000 });
++  Assert.equal(await api.change(moved.submissionId, Date.now() + 900000), "saved");
++  const again = (await api.entries()).find(entry => entry.emailId == moved.emailId);
++  Assert.notEqual(again.id, moved.submissionId);
++  const { maxSeconds } = api;
++  api.maxSeconds = maxSeconds * 10;
++  await Assert.rejects(
++    api.change(again.id, Date.now() + maxSeconds * 5000), /reschedule-refused/);
++  api.maxSeconds = maxSeconds;
++  Assert.equal((await status(again.id)).undoStatus, "canceled");
++  await checkDraft(moved.emailId);
++
++  // Deleted, which does not stop it.
++  const deleted = await send({ time: Date.now() + 600000 });
++  await jmapCall(server, "Email/set", { destroy: [deleted.emailId] });
++  const entry = (await api.entries()).find(e => e.id == deleted.submissionId);
++  Assert.ok(entry, "it is still listed");
++  Assert.equal(entry.email, null);
++  Assert.equal(entry.envelope.rcptTo[0].email, RECIPIENT);
++  Assert.equal(await api.change(entry.id), "stopped");
++  Assert.equal((await status(entry.id)).undoStatus, "canceled");
++  await jmapCall(server, "Email/set", { destroy: [undone.emailId, moved.emailId] });
++});
++
++add_live_task(async function test_password_and_two_step() {
++  const { password } = liveAccount(CHANGED);
++  const { server } = await createLiveAccount(CHANGED);
++  // The address most accounts have: it only leads to the session.
++  server.QueryInterface(Ci.IJmapIncomingServer).jmapSessionUrl =
++    new URL("/.well-known/jmap", LIVE_CONFIG.sessionUrl).href;
++  const client = await jsClient(server);
++  const security = new JmapSecurity(new JmapPersonal(server, client), server, client);
++  const saved = async () =>
++    (await Services.logins.searchLoginsAsync({ origin: `jmap://${LIVE_HOST}` }))
++      .filter(login => login.username == CHANGED).map(login => login.password);
++  const works = async () => (await jmapCall(server, "Mailbox/get", { ids: null })).list.length > 0;
++
++  const other = `${RUN_ID}-Another-Passw0rd`;
++  Assert.equal(await security.changePassword(password, other), "new");
++  Assert.deepEqual(await saved(), [other]);
++  Assert.ok(await works());
++  Assert.equal(await security.changePassword(other, password), "new");
++  Assert.deepEqual(await saved(), [password]);
++
++  const key = makeSetupKey();
++  const wrong = await setupCode(makeSetupKey());
++  await Assert.rejects(security.setTwoStep(true, password, key, wrong, "refused"), /code-wrong/);
++  Assert.ok(!(await security.status()));
++  Assert.deepEqual(await saved(), [password], "a wrong code changes nothing");
++  Assert.ok(await works());
++
++  Assert.equal(await security.setTwoStep(true, password, key, await setupCode(key), "live test"), "saved");
++  Assert.ok(await security.status());
++  Assert.notEqual((await saved())[0], password, "the app password is saved");
++  Assert.ok(await works(), "and it signs in");
++  Assert.equal(await security.setTwoStep(false, password, null, await setupCode(key)), "saved");
++  Assert.ok(!(await security.status()));
++  Assert.ok(await works());
++});
 diff --git a/mailnews/protocols/jmap/test/live/test_live_contacts_calendar.js b/mailnews/protocols/jmap/test/live/test_live_contacts_calendar.js
 new file mode 100644
 index 00000000..07ceafaa
@@ -81957,10 +84359,10 @@ index 00000000..c16850ad
 +});
 diff --git a/mailnews/protocols/jmap/test/live/xpcshell.toml b/mailnews/protocols/jmap/test/live/xpcshell.toml
 new file mode 100644
-index 00000000..3f94af7f
+index 00000000..c8a36020
 --- /dev/null
 +++ b/mailnews/protocols/jmap/test/live/xpcshell.toml
-@@ -0,0 +1,30 @@
+@@ -0,0 +1,32 @@
 +[DEFAULT]
 +# LIVE tests against a local Stalwart JMAP server on 127.0.0.1.
 +# Tasks skip themselves when $JMAP_LIVE_ACCOUNTS (or the default account
@@ -81968,6 +84370,8 @@ index 00000000..3f94af7f
 +head = "head.js"
 +# Runs sequentially: the tests share the live server accounts.
 +run-sequentially = "true"
++
++["test_live_account_features.js"]
 +
 +["test_live_contacts_calendar.js"]
 +
@@ -82825,6 +85229,43 @@ index 00000000..8e5b5fc1
 +  );
 +});
 \ No newline at end of file
+diff --git a/mailnews/protocols/jmap/test/unit/test_jmap_blob_transfer.js b/mailnews/protocols/jmap/test/unit/test_jmap_blob_transfer.js
+new file mode 100644
+index 00000000..71118fae
+--- /dev/null
++++ b/mailnews/protocols/jmap/test/unit/test_jmap_blob_transfer.js
+@@ -0,0 +1,31 @@
++/* Any copyright is dedicated to the Public Domain.
++ * http://creativecommons.org/publicdomain/zero/1.0/ */
++
++const { JmapBlobTransfer } = ChromeUtils.importESModule(
++  "resource:///modules/jmap/JmapBlobTransfer.sys.mjs"
++);
++
++async function interruptedTransfer() {
++  const transfer = new JmapBlobTransfer(6);
++  const response = new Response("abc", { headers: { "content-length": "6" } });
++  await Assert.rejects(transfer.read(response), /Incomplete/);
++  Assert.equal(transfer.requestHeaders.Range, "bytes=3-");
++  return transfer;
++}
++
++add_task(async function test_resume() {
++  const transfer = await interruptedTransfer();
++  const blob = await transfer.read(new Response("def", {
++    status: 206, headers: { "content-range": "bytes 3-5/6" },
++  }), transfer.requestHeaders.Range);
++  Assert.equal(await blob.text(), "abcdef");
++});
++
++add_task(async function test_ignores_range_and_checks_final_size() {
++  const transfer = await interruptedTransfer();
++  Assert.equal(await (await transfer.read(new Response("abcdef"), transfer.requestHeaders.Range)).text(), "abcdef");
++  const mismatched = await interruptedTransfer();
++  await Assert.rejects(mismatched.read(new Response("ef", {
++    status: 206, headers: { "content-range": "bytes 4-5/6" },
++  }), mismatched.requestHeaders.Range), /Invalid/);
++});
 diff --git a/mailnews/protocols/jmap/test/unit/test_jmap_client.js b/mailnews/protocols/jmap/test/unit/test_jmap_client.js
 new file mode 100644
 index 00000000..92894c6d
@@ -88349,10 +90790,10 @@ index 00000000..c4ffc760
 +});
 diff --git a/mailnews/protocols/jmap/test/unit/test_jmap_outgoing.js b/mailnews/protocols/jmap/test/unit/test_jmap_outgoing.js
 new file mode 100644
-index 00000000..42145eb9
+index 00000000..097aa811
 --- /dev/null
 +++ b/mailnews/protocols/jmap/test/unit/test_jmap_outgoing.js
-@@ -0,0 +1,988 @@
+@@ -0,0 +1,1082 @@
 +/* Any copyright is dedicated to the Public Domain.
 + * http://creativecommons.org/publicdomain/zero/1.0/ */
 +
@@ -88550,6 +90991,100 @@ index 00000000..42145eb9
 +);
 +/** The account of the fake server, see JmapAccountRegistry.accountOf. */
 +const ACCOUNT = "u1 https://jmap.example.com/api user%40example.com 0";
++
++function heldMessage(notes, more = {}) {
++  const recipients = ["a@example.org"];
++  return {
++    bytes: MINE,
++    fromEmail: "user@example.com",
++    recipients,
++    unconfirmed: unconfirmedNotes(() => notes.all, value => (notes.all = value),
++      "mine@example.com", recipients, "hi"),
++    heldDelivery: { time: Date.now() + 60000 },
++    ...more,
++  };
++}
++
++function heldSession() {
++  const session = makeSession();
++  session.accounts.u1.accountCapabilities[JmapCapability.Submission].maxDelayedSend = 3600;
++  return session;
++}
++
++const submissions = transport =>
++  apiCalls(transport).filter(call => call[0] == "EmailSubmission/set");
++
++add_task(async function test_scheduled_lost_answer_is_settled() {
++  const notes = { all: {} };
++  const { client, transport } = await makeClient(
++    sendHandler({ answerLost: true, storedMessageId: "mine@example.com" }), heldSession()
++  );
++  await expectRejection(sendJmapMessage(client, heldMessage(notes)), JmapNetworkError, "not sent");
++  Assert.ok(submissions(transport)[0][1].create.s.envelope.mailFrom.parameters.HOLDUNTIL);
++  Assert.deepEqual(apiCalls(transport).find(c => c[0] == "Email/set")[1].destroy, ["E1"],
++    "a submission still on its way fails without the draft");
++  Assert.deepEqual(notes.all, {}, "so it can be sent again without a question");
++});
++
++add_task(async function test_scheduled_unknown_asks_before_sending_again() {
++  // Either the server could not be asked, or it failed when it may have
++  // queued the message already.
++  const failing = options => {
++    const { methodCalls } = JSON.parse(options.body ?? "{}");
++    return methodCalls?.[0][0] == "EmailSubmission/set"
++      ? jmapResponse([["error", { type: "serverFail" }, methodCalls[0][2]]])
++      : null;
++  };
++  const usual = sendHandler({ storedMessageId: "mine@example.com" });
++  for (const handler of [
++    sendHandler({ answerLost: true, lookupFails: true, storedMessageId: "mine@example.com" }),
++    (url, options) => (url.includes("/upload/") ? null : failing(options)) ?? usual(url, options),
++  ]) {
++    const notes = { all: {} };
++    const first = await makeClient(handler, heldSession());
++    await expectRejection(sendJmapMessage(first.client, heldMessage(notes)),
++      JmapDeliveryUnknownError, "unknown");
++    Assert.equal(Object.keys(notes.all).length, 1);
++    Assert.ok(!apiCalls(first.transport).some(c => c[0] == "Email/set"), "the draft stays");
++
++    const second = await makeClient(usual, heldSession());
++    await expectRejection(
++      sendJmapMessage(second.client, heldMessage(notes, { confirmResend: () => false })),
++      JmapSendCancelledError, "the user said no");
++    Assert.equal(submissions(second.transport).length, 0);
++
++    // There is a way out, also without a schedule.
++    const asked = [];
++    await sendJmapMessage(second.client, heldMessage(notes, {
++      heldDelivery: null, confirmResend: about => asked.push(about.sent),
++    }));
++    Assert.deepEqual(asked, [false]);
++    Assert.equal(submissions(second.transport).length, 1);
++    Assert.deepEqual(notes.all, {});
++  }
++});
++
++add_task(async function test_undo_delay() {
++  const { client, transport } = await makeClient(sendHandler(), heldSession());
++  const before = Date.now();
++  const undo = { heldDelivery: { delaySeconds: 15 } };
++  const result = await sendJmapMessage(client, heldMessage({ all: {} }, undo));
++  Assert.deepEqual(submissions(transport)[0][1].create.s.envelope.mailFrom.parameters,
++    { HOLDFOR: "15" }, "counted by the clock of the server");
++  const left = Date.parse(result.sendAt) - before;
++  Assert.ok(left >= 15000 && left < 25000, "offered for as long");
++
++  // What can't be held is sent at once: nobody chose a time.
++  for (const more of [{ bcc: [{ name: "", email: "b@example.org" }] }, { keepCopy: false }]) {
++    const plain = await makeClient(sendHandler(), heldSession());
++    const sent = await sendJmapMessage(plain.client, heldMessage({ all: {} }, { ...undo, ...more }));
++    Assert.ok(!sent.sendAt);
++    Assert.ok(!submissions(plain.transport)[0][1].create.s.envelope.mailFrom.parameters);
++    await Assert.rejects(
++      sendJmapMessage(plain.client, heldMessage({ all: {} }, more)), JmapSendError,
++      "but a chosen time is never ignored");
++  }
++});
 +
 +add_task(async function test_answer_lost_message_sent() {
 +  const { client, transport } = await makeClient(
@@ -89534,6 +92069,193 @@ index 00000000..03cf8d0e
 +  await new Promise(resolve => do_timeout(100, resolve));
 +  Assert.ok(!asked, "no credentials for a plain HTTP address");
 +  JmapPush.stop("push6");
++});
+diff --git a/mailnews/protocols/jmap/test/unit/test_jmap_scheduled_send.js b/mailnews/protocols/jmap/test/unit/test_jmap_scheduled_send.js
+new file mode 100644
+index 00000000..2093ea7b
+--- /dev/null
++++ b/mailnews/protocols/jmap/test/unit/test_jmap_scheduled_send.js
+@@ -0,0 +1,181 @@
++/* Any copyright is dedicated to the Public Domain.
++ * http://creativecommons.org/publicdomain/zero/1.0/ */
++
++const { holdUntil, verifyCancellation, JmapScheduledSend } = ChromeUtils.importESModule(
++  "resource:///modules/jmap/JmapScheduledSend.sys.mjs"
++);
++const { JmapAccountRegistry } = ChromeUtils.importESModule(
++  "resource:///modules/jmap/JmapAccountRegistry.sys.mjs"
++);
++
++add_task(function test_schedule_limit() {
++  const now = Date.parse("2099-12-31T10:00:00Z");
++  Assert.equal(holdUntil(now + 1, 1, now), "2099-12-31T10:00:01Z");
++  Assert.throws(() => holdUntil(now + 1001, 1, now), /time/);
++  Assert.throws(() => holdUntil(now, 10, now), /time/);
++});
++
++add_task(async function test_schedule_lost_reply_and_account_change() {
++  const client = {
++    apiUrl: "https://one.invalid/jmap",
++    username: "fixture",
++    loginChanges: 1,
++    getAccountId: () => "a",
++    accounts: { a: { accountCapabilities: { [JmapCapability.Submission]: { maxDelayedSend: 300 } } } },
++  };
++  let active = client;
++  const { cachedClient, loginChanges } = JmapAccountRegistry;
++  JmapAccountRegistry.cachedClient = () => Promise.resolve(active);
++  JmapAccountRegistry.loginChanges = () => 1;
++  registerCleanupFunction(() => {
++    JmapAccountRegistry.cachedClient = cachedClient;
++    JmapAccountRegistry.loginChanges = loginChanges;
++  });
++  const old = {
++    id: "old", emailId: "message", identityId: "sender",
++    sendAt: new Date(Date.now() + 120000).toISOString(),
++    undoStatus: "pending",
++    envelope: { mailFrom: { email: "sender@one.invalid" }, rcptTo: [{ email: "to@one.invalid" }] },
++  };
++  const rows = [old];
++  let cancels = 0;
++  let creates = 0;
++  let refuseCancel = true;
++  const server = { key: "one" };
++  client.call = async (name, args) => {
++    Assert.equal(args.accountId, "a");
++    const result = { accountId: "a" };
++    switch (name) {
++      case "EmailSubmission/get":
++        result.list = rows.filter(row => args.ids.includes(row.id));
++        result.state = "state";
++        break;
++      case "EmailSubmission/query":
++        result.ids = rows.map(row => row.id);
++        break;
++      case "Mailbox/query":
++        result.ids = ["drafts"];
++        break;
++      case "Email/get":
++        result.list = [{ id: "message", subject: "Subject", to: [{ email: "to@one.invalid" }] }];
++        break;
++      case "EmailSubmission/set":
++        if (args.update) {
++          cancels++;
++          if (!refuseCancel) old.undoStatus = "canceled";
++        } else {
++          creates++;
++          Assert.equal(old.undoStatus, "canceled", "cannot submit until cancellation is confirmed");
++          rows.push({ ...old, id: "new", undoStatus: "pending",
++            sendAt: args.create.s.envelope.mailFrom.parameters.HOLDUNTIL });
++        }
++        throw new Error("lost reply");
++      default:
++        Assert.ok(false, "Unexpected operation: " + name);
++    }
++    return { args: result };
++  };
++  const api = new JmapScheduledSend(server, client);
++  const time = Date.now() + 180000;
++  await Assert.rejects(api.change("old", time), /not-canceled/);
++  Assert.equal(creates, 0);
++  refuseCancel = false;
++  await api.change("old", time);
++  Assert.equal(cancels, 2);
++  await Assert.rejects(api.change("old", time), /not-canceled/);
++  Assert.equal(creates, 1);
++  active = {};
++  await Assert.rejects(api.change("new"), /session/);
++  Assert.equal(cancels, 2);
++});
++
++add_task(async function test_cancel_requires_confirmed_state() {
++  let writes = 0;
++  const write = async () => { writes++; throw new Error("lost reply"); };
++  await verifyCancellation(write, async () => ({ undoStatus: "canceled" }));
++  await Assert.rejects(verifyCancellation(write, async () => ({ undoStatus: "final" })), /not-canceled/);
++  Assert.equal(writes, 2, "one write per operation");
++});
++
++add_task(async function test_deleted_refused_and_undone() {
++  const { cachedClient, loginChanges } = JmapAccountRegistry;
++  const row = {
++    id: "s", emailId: "message", identityId: "sender", undoStatus: "pending",
++    envelope: { mailFrom: { email: "sender@one.invalid" }, rcptTo: [{ email: "to@one.invalid" }] },
++  };
++  let email, answer, moved;
++  const client = {
++    apiUrl: "https://one.invalid/jmap",
++    username: "fixture",
++    loginChanges: 1,
++    getAccountId: () => "a",
++    accounts: { a: { accountCapabilities: { [JmapCapability.Submission]: { maxDelayedSend: 300 } } } },
++    async call(name, args) {
++      const result = { accountId: "a", state: "state" };
++      if (name == "EmailSubmission/get") {
++        result.list = args.ids.includes("s") ? [{ ...row }] : [];
++      } else if (name == "EmailSubmission/query") {
++        result.ids = args.position ? [] : ["s"];
++      } else if (name == "Mailbox/query") {
++        result.ids = ["drafts"];
++      } else if (name == "Email/get") {
++        result.list = email ? [email] : [];
++      } else if (name == "Email/set") {
++        moved = args.update.message;
++        result.updated = { message: null };
++      } else if (args.update) {
++        row.undoStatus = args.update.s.undoStatus;
++        result.updated = { s: null };
++      } else {
++        return answer(result);
++      }
++      return { args: result };
++    },
++  };
++  JmapAccountRegistry.cachedClient = () => Promise.resolve(client);
++  JmapAccountRegistry.loginChanges = () => 1;
++  const start = (sendAt = Date.now() + 120000) => {
++    Object.assign(row, { undoStatus: "pending", sendAt: new Date(sendAt).toISOString() });
++    email = { id: "message", subject: "Subject", to: [{ email: "to@one.invalid" }] };
++    moved = null;
++  };
++  try {
++    const api = new JmapScheduledSend({ key: "one" }, client);
++    const time = Date.now() + 180000;
++
++    start();
++    email = null;
++    const [entry] = await api.entries();
++    Assert.equal(entry.email, null, "a deleted message is still listed");
++    await Assert.rejects(api.change("s", time), /drafts/);
++    Assert.equal(row.undoStatus, "pending", "nothing is canceled that can't be sent again");
++    Assert.equal(await api.change("s"), "stopped");
++    Assert.equal(row.undoStatus, "canceled");
++
++    for (const refuse of [
++      result => ({ args: { ...result, notCreated: { s: { type: "forbiddenMailFrom" } } } }),
++      () => { throw new JmapMethodError("no", { type: "stateMismatch" }); },
++    ]) {
++      start();
++      answer = refuse;
++      await Assert.rejects(api.change("s", time), /reschedule-refused/);
++      Assert.deepEqual(moved.mailboxIds, { drafts: true }, "it does not stay in Sent");
++    }
++    for (const unclear of [
++      result => ({ args: { ...result, notCreated: { s: { type: "serverFail" } } } }),
++      () => { throw new JmapNetworkError("lost"); },
++    ]) {
++      start();
++      answer = unclear;
++      await Assert.rejects(api.change("s", time), /reschedule-unknown/);
++      Assert.equal(moved, null, "a message that may go out is no draft");
++    }
++
++    // Undo goes by the server, whatever the clock here says.
++    start(Date.now() - 60000);
++    await Assert.rejects(api.change("s"), /not-canceled/);
++    Assert.equal(await api.change("s", null, { undo: true }), "drafts");
++  } finally {
++    Object.assign(JmapAccountRegistry, { cachedClient, loginChanges });
++  }
 +});
 diff --git a/mailnews/protocols/jmap/test/unit/test_jmap_search.js b/mailnews/protocols/jmap/test/unit/test_jmap_search.js
 new file mode 100644
@@ -93201,12 +95923,34 @@ index 00000000..6c0e254a
 +    Assert.equal(date(text), undefined, text);
 +  }
 +});
+diff --git a/mailnews/protocols/jmap/test/unit/test_recipient_domains.js b/mailnews/protocols/jmap/test/unit/test_recipient_domains.js
+new file mode 100644
+index 00000000..c35532cf
+--- /dev/null
++++ b/mailnews/protocols/jmap/test/unit/test_recipient_domains.js
+@@ -0,0 +1,16 @@
++/* Any copyright is dedicated to the Public Domain.
++ * http://creativecommons.org/publicdomain/zero/1.0/ */
++
++const { domainCorrections, recipientDomain } = ChromeUtils.importESModule(
++  "moz-src:///comm/mail/components/compose/content/modules/recipientDomainTypos.mjs"
++);
++
++add_task(function test_corrections() {
++  Assert.deepEqual(
++    [...domainCorrections(["gmial.com", "gmai.com", "gmail.com", "example.test"])],
++    [["gmial.com", "gmail.com"], ["gmai.com", "gmail.com"]]
++  );
++  Assert.equal(domainCorrections(["mail.com", "ymail.com", "email.com"]).size, 0,
++    "real providers are not taken for typing errors");
++  Assert.equal(recipientDomain("test@GMIAL.COM."), "gmial.com");
++});
 diff --git a/mailnews/protocols/jmap/test/unit/xpcshell.toml b/mailnews/protocols/jmap/test/unit/xpcshell.toml
 new file mode 100644
-index 00000000..05049f47
+index 00000000..c43439ec
 --- /dev/null
 +++ b/mailnews/protocols/jmap/test/unit/xpcshell.toml
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,64 @@
 +[DEFAULT]
 +head = "head.js"
 +
@@ -93249,6 +95993,12 @@ index 00000000..05049f47
 +["test_jmap_offline_queue.js"]
 +
 +["test_jmap_outgoing.js"]
++
++["test_jmap_scheduled_send.js"]
++
++["test_jmap_blob_transfer.js"]
++
++["test_recipient_domains.js"]
 +
 +["test_jmap_push.js"]
 +

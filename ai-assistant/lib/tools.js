@@ -19,6 +19,7 @@ import {
   messageForModel,
   parseVCard,
 } from "./mail.js";
+import { JMAP_TOOLS } from "./jmap-tools.js";
 
 const MAX_IDS = 100;
 const UNCONFIRMED = " The calendar didn't confirm this change; it has probably been saved. Tell the user briefly to check.";
@@ -1027,11 +1028,12 @@ export const TOOLS = [
     describe: a => describeMail(a, "Save a draft"),
     async run(a) {
       const tab = await composeFor(a);
-      await messenger.compose.saveMessage(tab.id, { mode: "draft" });
+      const saved = await messenger.compose.saveMessage(tab.id, { mode: "draft" });
       try {
         await messenger.tabs.remove(tab.id);
       } catch (e) {}
-      return { content: "Saved to Drafts." };
+      const ids = (saved?.messages ?? []).map(m => m.id).filter(Boolean);
+      return { content: `Saved to Drafts.${ids.length ? ` Message number: ${ids.join(", ")}.` : ""}` };
     },
   },
   {
@@ -1457,6 +1459,7 @@ export const TOOLS = [
   },
 
   // ----- JMAP (thunderbird-jmap build)
+  ...JMAP_TOOLS,
   {
     name: "jmap_accounts",
     risk: "read",
@@ -1472,9 +1475,9 @@ export const TOOLS = [
     timeout: 90000,
     risk: jmapRisk,
     description:
-      "Call JMAP methods directly on a JMAP account (RFC 8620/8621 and extensions), for anything the other tools can't do: vacation/out-of-office (VacationResponse/get|set), Sieve filter scripts (SieveScript/*), quotas (Quota/get), identities (Identity/*), masked or shared mailboxes, files (FileNode/*), principals and free/busy, JMAP contacts and calendars, thread and email details. Calls run in order in one request; refer to earlier results with ResultReference ('#ids' + resultOf). Reads run directly; marks on messages and new or renamed mail folders follow the user's action setting; everything else always needs the user's click: sending, moving mail, filters, vacation replies, sharing, any destroy, and every change of files, contacts, address books, calendars and events.",
+      "Read selected JMAP types directly: mail, threads, mailboxes, quotas, identities, schedules, vacation, Sieve, files, contacts and calendars. No writes or result references. Name the login if there is more than one. For changes use the named tools.",
     parameters: obj({
-      account: str("JMAP account name, email or server key from jmap_accounts; first JMAP account if omitted."),
+      account: str("JMAP account name, email or server key from jmap_accounts."),
       calls: {
         type: "array",
         description: "JMAP method calls, e.g. [{\"name\":\"VacationResponse/get\",\"args\":{\"accountId\":\"…\",\"ids\":null}}]. accountId is required in args for most methods.",
@@ -1482,31 +1485,30 @@ export const TOOLS = [
       },
       using: strList("Extra capability URNs (usually added automatically)."),
     }, ["calls"]),
-    prepare: a => (jmapRisk(a) == "read" ? undefined : nameJmapAccount(a)),
+    async prepare(a) {
+      await messenger.aiJmap.validateRaw?.(a.calls, a.using || []);
+      await nameJmapAccount(a);
+    },
     describe: a => describeJmap(a),
     details: a => json(a.calls),
     confirmLabel: a => ((a.calls || []).some(c => c.name == "EmailSubmission/set") ? "Send" : "Do it"),
     async run(a) {
-      // After a question the request goes to the account that was shown, or nowhere.
-      const r = await messenger.aiJmap.request(a.$account?.server ?? a.account ?? "", a.calls, a.using || [], a.$account?.identity ?? "");
-      return { content: cap(json(r)) };
+      try {
+        await messenger.aiJmap.validateRaw?.(a.calls, a.using || []);
+        // The experiment independently enforces the raw read-only allow-list.
+        const r = await messenger.aiJmap.request(a.$account?.server ?? a.account ?? "", a.calls, a.using || [], a.$account?.identity ?? "");
+        return { content: cap(asData(json(r))) };
+      } catch (error) {
+        return { content: error.message, isError: true };
+      }
     },
   },
-  {
-    name: "jmap_download",
-    risk: "read",
-    description: "Download a JMAP blob (e.g. a Sieve script, a file node, an attachment) as text.",
-    parameters: obj({ account: str(), blobId: str(), accountId: str("JMAP account id."), type: str("MIME type, e.g. application/sieve.") }, ["blobId"]),
-    async run(a) {
-      const r = await messenger.aiJmap.downloadText(a.account || "", a.blobId, { accountId: a.accountId || undefined, type: a.type || undefined });
-      return { content: cap(json(r)) };
-    },
-  },
+
   {
     name: "jmap_upload",
     timeout: 90000,
     risk: "change",
-    description: "Upload text as a JMAP blob (e.g. a new Sieve script or file) and get its blobId for a following jmap_request.",
+    description: "Stage text as a temporary JMAP blob; does not create or modify rules or files.",
     parameters: obj({ account: str(), text: str(), type: str("MIME type, e.g. application/sieve."), accountId: str() }, ["text"]),
     prepare: a => nameJmapAccount(a, true),
     describe: a =>
@@ -1555,7 +1557,7 @@ export async function runTool(call, ctx) {
   throwIfStopped();
   // A copy: names starting with $ are ours, worked out before asking, so that
   // what runs is what the user saw.
-  const a = Object.fromEntries(Object.entries(call.args || {}).filter(([k]) => !k.startsWith("$")));
+  const a = structuredClone(Object.fromEntries(Object.entries(call.args || {}).filter(([k]) => !k.startsWith("$"))));
   let risk = riskOf(tool, a);
   const off = () => !ctx.settings.actions || ctx.settings.actions == "off";
   const refused = { content: "Actions are switched off in the settings; tell the user what you would do instead.", isError: true };
@@ -1570,7 +1572,7 @@ export async function runTool(call, ctx) {
           a[`$${key}`] = await folderOrThrow(a[key]);
         }
       }
-      await tool.prepare?.(a);
+      await tool.prepare?.(a, ctx);
       return { content: "" };
     })();
     const problem = await runWithLimit({ name: tool.name, timeout: 30000 }, "read", prepared, ctx.signal);

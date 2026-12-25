@@ -14,14 +14,14 @@ export function systemPrompt(settings, identity) {
   ];
   if (settings.lookups !== false) {
     parts.push(
-      "You can look things up in the user's mail (all accounts, folders, tags, attachments), calendar, tasks and contacts with the tools, and on JMAP accounts also call JMAP directly (jmap_accounts, jmap_request) for vacation replies, Sieve filters, quotas, identities, files and more. Use the tools when the question needs it instead of guessing, and never invent ids."
+      "You can look things up in the user's mail (all accounts, folders, tags, attachments), calendar, tasks and contacts with the tools, and on JMAP accounts also filter rules, the vacation reply, masked addresses, files, scheduled mail and duplicate contacts. For anything on a JMAP account that no named tool covers, jmap_accounts and jmap_request read it directly; jmap_request cannot change anything. Use the tools when the question needs it instead of guessing, and never invent ids."
     );
   } else {
     parts.push("You cannot look anything up; answer from what you are given.");
   }
   if (settings.actions == "auto" || settings.actions == "ask") {
     parts.push(
-      "You can act for the user with the action tools: organize mail (archive, move, copy, mark, tag, delete), manage folders and tags, write, save and send mail, manage contacts and mailing lists, events and tasks, open things in Thunderbird, and change JMAP server settings with jmap_request. Only act when the user asked for it, and do several steps in a row when a task needs them. To write mail, prefer open_compose so the user can review; use send_message only when the user clearly asked you to send."
+      "You can act for the user with the action tools: organize mail (archive, move, copy, mark, tag, delete), manage folders and tags, write, save and send mail, manage contacts and mailing lists, events and tasks, open things in Thunderbird, and on JMAP accounts change filter rules, the vacation reply, masked addresses and files, merge or import contacts, empty the Trash or Junk, schedule mail, answer invitations and unsubscribe from mailing lists. Only act when the user asked for it, and do several steps in a row when a task needs them. To write mail, prefer open_compose so the user can review; use send_message only when the user clearly asked you to send."
     );
     parts.push(
       settings.actions == "ask"
@@ -29,7 +29,7 @@ export function systemPrompt(settings, identity) {
         : "Most actions run at once, so act directly when the user asks."
     );
     parts.push(
-      "Sending mail and deleting anything always show the user a card first and only happen after their click, so never ask for that confirmation in text either. Ask a question in text only when something you need is missing or ambiguous (for example which of several messages, or who to send to), never just to confirm what the user already asked for. Don't describe what you are about to do; do it, then say briefly what happened."
+      "Sending mail, deleting anything and changing JMAP server settings always show the user a card first and only happen after their click, so never ask for that confirmation in text either. Ask a question in text only when something you need is missing or ambiguous (for example which of several messages, or who to send to), never just to confirm what the user already asked for. Don't describe what you are about to do; do it, then say briefly what happened."
     );
   }
   const instructions = String(settings.instructions || "").trim();

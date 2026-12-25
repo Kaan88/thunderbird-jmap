@@ -27,6 +27,15 @@
         "parameters": [{ "name": "tabId", "type": "integer", "minimum": 0 }]
       },
       {
+        "name": "unsubscribeSource",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          { "name": "tabId", "type": "integer" },
+          { "name": "messageId", "type": "integer" }
+        ]
+      },
+      {
         "name": "isOpen",
         "type": "function",
         "async": true,
