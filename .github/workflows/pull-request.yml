@@ -72,10 +72,23 @@ jobs:
         run: ci/build-and-test.sh test "$THUNDERBIRD" "$RUNNER_TEMP/tb" "$RUNNER_TEMP/stalwart/accounts.json"
       - name: Random calendar test
         if: always() && (steps.test.outcome == 'success' || steps.test.outcome == 'failure')
-        run: ci/build-and-test.sh random "$THUNDERBIRD" "$RUNNER_TEMP/tb"
+        run: |
+          # Single-file xpcshell runs use a fixed profile under TMPDIR.
+          pids=()
+          for ((first=RANDOM_FROM; first<=RANDOM_TO; first+=25000)); do
+            dir="$(mktemp -d)"
+            TMPDIR="$dir" RANDOM_FROM="$first" RANDOM_TO="$((first+24999))" \
+              ci/build-and-test.sh random "$THUNDERBIRD" "$RUNNER_TEMP/tb" &
+            pids+=("$!")
+          done
+          failed=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || failed=1
+          done
+          exit "$failed"
         env:
-          RANDOM_FROM: "200001"
-          RANDOM_TO: "300000"
+          RANDOM_FROM: "300001"
+          RANDOM_TO: "400000"
       - name: Upload the logs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
