@@ -927,10 +927,10 @@ index 8dd64538..a3a63375 100644
 +jmap-calendar-sync-before-move = Sync “{ $title }” before moving it to another calendar.
 diff --git a/calendar/providers/jmap/CalJmapCalendar.sys.mjs b/calendar/providers/jmap/CalJmapCalendar.sys.mjs
 new file mode 100644
-index 00000000..9fc97916
+index 00000000..5b3c8224
 --- /dev/null
 +++ b/calendar/providers/jmap/CalJmapCalendar.sys.mjs
-@@ -0,0 +1,2173 @@
+@@ -0,0 +1,2165 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -1928,12 +1928,6 @@ index 00000000..9fc97916
 +    item = this.prepareAddition(item);
 +    const record = this.#records.get(item.wrappedJSObject.mJmapKey);
 +    const existing = await this.backingCalendar.getItem(item.id);
-+    if (record.undoPatch && (!existing || record.pending?.kind == "detach")) {
-+      // A detached event may still have edits that never reached the
-+      // other calendar. Undo restores just these fields, even if its
-+      // snapshot predates other clients' changes to the cached item.
-+      record.added ??= applyPatch(toJSCalendar(item), record.undoPatch);
-+    }
 +    if (existing) {
 +      const flag = await this.#offlineStorage?.getItemOfflineFlag(existing);
 +      if (
@@ -1945,15 +1939,10 @@ index 00000000..9fc97916
 +          Ci.calIErrors.DUPLICATE_ID
 +        );
 +      }
-+      if (["destroy", "detach"].includes(record.pending?.kind)) {
-+        // The cached row could be an intermediate version. Restore the
-+        // transaction, online or queued. If the deletion never arrived,
-+        // apply only edits made since the restore to the surviving event.
-+        record.added ??= toJSCalendar(item);
-+        this.#records.save(record);
-+        return { item };
-+      }
-+      if (record.live) {
++      // Undo before playback can just unhide the current cache row.
++      // Once either type of removal was attempted, its outcome must
++      // be reconciled first, including edits queued before removal.
++      if (record.live && !["destroy", "detach"].includes(record.pending?.kind)) {
 +        return {
 +          item,
 +          existing,
@@ -1970,8 +1959,11 @@ index 00000000..9fc97916
 +      throw notThisEvent(item);
 +    }
 +    delete record.cancel;
-+    if (offline && record.ids.length && !record.live && !record.added) {
-+      record.added = toJSCalendar(item);
++    if (existing || record.undoPatch || (offline && record.ids.length && !record.live)) {
++      // Use the transaction as the comparison point, minus any edits
++      // not yet on the server. A failed destroy and a lost detach can
++      // both leave the event alive, with another client's changes.
++      record.added ??= applyPatch(toJSCalendar(item), record.undoPatch);
 +    }
 +    this.#records.save(record);
 +    return { item };
@@ -3770,10 +3762,10 @@ index 00000000..c1cd8b0d
 +}
 diff --git a/calendar/providers/jmap/JmapJSCalendar.sys.mjs b/calendar/providers/jmap/JmapJSCalendar.sys.mjs
 new file mode 100644
-index 00000000..228bbe69
+index 00000000..1b22ba64
 --- /dev/null
 +++ b/calendar/providers/jmap/JmapJSCalendar.sys.mjs
-@@ -0,0 +1,1963 @@
+@@ -0,0 +1,1944 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -4340,30 +4332,11 @@ index 00000000..228bbe69
 +  // end, which can be far away.
 +  const firstEnd = Math.min(to, from + ZONE_FIRST_LOOK);
 +  const first = JSON.stringify(wanted.filter(([time]) => time <= firstEnd));
-+  const offsets = new Set(wanted.map(([, offset]) => offset));
 +  const whole = JSON.stringify(wanted);
-+  return timezone => {
-+    if (timezone.isFloating || JSON.stringify(offsetChanges(timezone, from, firstEnd)) != first) {
-+      return false;
-+    }
-+    if (firstEnd == to) {
-+      return true;
-+    }
-+    // Expanding even one zone over thousands of years can stall the
-+    // window. ICAL starts at UTC and every transition uses TZOFFSETTO.
-+    // Skip expansion if this zone can never have one of the offsets.
-+    const possible = new Set([0]);
-+    const zone = timezone.wrappedJSObject?.innerObject;
-+    for (const part of zone?.component?.getAllSubcomponents() ?? []) {
-+      possible.add(part.getFirstPropertyValue("tzoffsetto")?.toSeconds());
-+    }
-+    for (const offset of offsets) {
-+      if (!possible.has(offset)) {
-+        return false;
-+      }
-+    }
-+    return JSON.stringify(offsetChanges(timezone, from, to)) == whole;
-+  };
++  return timezone =>
++    !timezone.isFloating &&
++    JSON.stringify(offsetChanges(timezone, from, firstEnd)) == first &&
++    (firstEnd == to || JSON.stringify(offsetChanges(timezone, from, to)) == whole);
 +}
 +
 +/**
@@ -9964,10 +9937,10 @@ index 00000000..c9d023b6
 +});
 diff --git a/calendar/providers/jmap/test/test_jmapCalendarRandom.js b/calendar/providers/jmap/test/test_jmapCalendarRandom.js
 new file mode 100644
-index 00000000..653c8d66
+index 00000000..744dceb4
 --- /dev/null
 +++ b/calendar/providers/jmap/test/test_jmapCalendarRandom.js
-@@ -0,0 +1,2984 @@
+@@ -0,0 +1,3018 @@
 +/* Any copyright is dedicated to the Public Domain.
 + * http://creativecommons.org/publicdomain/zero/1.0/ */
 +
@@ -11621,6 +11594,40 @@ index 00000000..653c8d66
 + * are written here, with the same checks as the random ones.
 + */
 +const ONCE_FAILED = {
++  // Seed 537163
++  restore_an_unsent_exclusion_when_destroy_did_not_arrive: [
++    { t: "fail" },
++    { t: "o-create", n: 1, uid: "u1", series: true, guests: true, day: 15 },
++    { t: "sync" },
++    { t: "offline" },
++    { t: "take-out", uid: "u1", day: 9 },
++    { t: "delete", uid: "u1" },
++    { t: "online" },
++    { t: "sync" },
++    { t: "undo" },
++  ],
++  // Seed 559728
++  restore_a_title_queued_after_losing_an_exclusion_and_a_deletion: [
++    { t: "add", n: 1, uid: "u1", series: true, guests: false, silent: false, day: 11 },
++    { t: "lose" },
++    { t: "take-out", uid: "u1", day: 10 },
++    { t: "fail" },
++    { t: "edit", uid: "u1", what: "title", value: 4 },
++    { t: "delete", uid: "u1" },
++    { t: "sync" },
++    { t: "undo" },
++  ],
++  // Seed 592713
++  keep_the_offline_exclusion_of_a_silent_series_after_failed_destroy: [
++    { t: "add", n: 1, uid: "u1", series: true, guests: true, silent: true, day: 9 },
++    { t: "offline" },
++    { t: "take-out", uid: "u1", day: 11 },
++    { t: "delete", uid: "u1" },
++    { t: "online" },
++    { t: "fail" },
++    { t: "sync" },
++    { t: "undo" },
++  ],
 +  // Seed 425644
 +  redo_after_cancelled_reattachment_keeps_the_other_clients_note: [
 +    { t: "add", n: 1, uid: "u1", series: false, guests: true, silent: true, day: 10 },
