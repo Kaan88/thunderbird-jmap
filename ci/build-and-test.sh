@@ -178,7 +178,9 @@ case "$stage" in
       comm/calendar/test/browser/browser_jmapDragCopy.js \
       comm/mail/test/browser/account/browser_jmapSettings.js \
       comm/mail/test/browser/composition/browser_jmapAttachment.js \
-      comm/mail/components/jmapserver/test/browser/browser_jmapServerSettings.js
+      comm/mail/components/jmapserver/test/browser/browser_jmapServerSettings.js \
+      comm/mail/components/jmapserver/test/browser/browser_jmapSecurity.js \
+      comm/mail/components/compose/test/browser/browser_composeAccountFeatures.js
     mach_prefix=()
     echo "== ai-assistant"
     node --test "$repo"/ai-assistant/test/*.test.mjs | tee "$work/test-ai-assistant.log" || failed=1
