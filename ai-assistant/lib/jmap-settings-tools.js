@@ -202,8 +202,9 @@ export const SETTINGS_TOOLS = [
       requireThat(changed, "No out-of-office change requested.");
       requireThat(!after.fromDate || !after.toDate || Date.parse(after.fromDate) < Date.parse(after.toDate),
         "The end of the reply period must be after its start.");
-      // Switching the reply off cannot replace another script.
-      const active = after.isEnabled ? await vacationSieve(binding) : null;
+      // Any change can make Stalwart switch to its own script, also one that
+      // turns the reply off.
+      const active = await vacationSieve(binding);
       const period = after.fromDate || after.toDate;
       return { state, active, after,
         summary: period ? `From ${localTime(after.fromDate) ?? "now"} to ${localTime(after.toDate) ?? "whenever it is switched off"}.` : undefined,

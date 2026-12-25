@@ -199,7 +199,7 @@ const schedule = action("schedule_message", "Hand this saved draft to Stalwart, 
   async (binding, plan, signal) => {
     checkTime(binding, plan.sendAt);
     const { mail, item } = plan;
-    let copy, result;
+    let copy, result, submitting = false;
     try {
       copy = await importDraft(mail, plan.raw, plan.draftsId, item.messageId[0], item.id);
     } catch (error) {
@@ -208,6 +208,7 @@ const schedule = action("schedule_message", "Hand this saved draft to Stalwart, 
     try {
       signal?.throwIfAborted();
       const create = { emailId: copy.id, identityId: plan.identityId, envelope: plan.envelope };
+      submitting = true;
       result = await set(binding, "EmailSubmission", plan.state, "create", "send", create, async reply => {
         const id = reply?.created?.send?.id;
         const { list } = id ? await get(binding, "EmailSubmission", [id])
@@ -219,8 +220,9 @@ const schedule = action("schedule_message", "Hand this saved draft to Stalwart, 
         return { ok: matches.length === 1, id: matches[0]?.id, observed: list };
       });
     } catch (error) {
-      if (!error.type && error.name != "AbortError" && !signal?.aborted) {
-        // It may be scheduled after all, so leave everything where it is.
+      if (submitting && !error.type) {
+        // It may be scheduled after all, also when the user has stopped since:
+        // leave everything where it is.
         throw new Error(`It is not certain that the message was scheduled; look at list_scheduled. ${error.message}`);
       }
       const left = await destroyEmail(mail, copy.id).then(() => "", () => " A second copy may be left in Drafts.");

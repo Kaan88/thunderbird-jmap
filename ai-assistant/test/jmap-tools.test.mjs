@@ -195,9 +195,9 @@ const cases = [
   ["schedule_message", { messageId: 13, sendAt }, "Email"], ["cancel_scheduled", { id: "pending" }, "EmailSubmission"],
   ["unsubscribe", { messageId: 12 }, "Email"],
 ];
-function run(name, args, approve = async () => true, actions = "auto") {
+function run(name, args, approve = async () => true, actions = "auto", signal = undefined) {
   return runTool({ name, args: { account: "Mail", ...args } },
-    { settings: { actions, lookups: true }, approve, tabId: 1 });
+    { settings: { actions, lookups: true }, approve, tabId: 1, signal });
 }
 for (const [name, args, type, risk = "confirm"] of cases) {
   test(`${name}: risk, literal approval, skipped action, and success`, async () => {
@@ -558,6 +558,16 @@ test("scheduling sends a clean copy and leaves nothing that looks unsent", async
   const unknown = await run("schedule_message", { messageId: 13, sendAt });
   assert.match(unknown.content, /not certain/);
   assert.equal(w.changes.length, 2);
+  // The same when the user pressed Stop meanwhile.
+  w = fake();
+  w.lostAt = 2;
+  const stop = new AbortController();
+  w.readFailure = (t, _, changes) => t === "EmailSubmission" && changes.length === 2 && (stop.abort(), true);
+  // The panel does not wait for the end, but the tool goes on until then.
+  await run("schedule_message", { messageId: 13, sendAt }, undefined, undefined, stop.signal).catch(() => {});
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.ok(stop.signal.aborted);
+  assert.equal(w.changes.length, 2, "the copy is not destroyed");
 });
 
 test("a scheduled message can be stopped after it was deleted, and otherwise returns to Drafts", async () => {
@@ -655,11 +665,14 @@ test("filter rules name real folders and never match everything by accident", as
   await assert.rejects(run("add_filter_rule", { rule: { ...rule, conditions: [{ field: "subject", comparator: "contains", value: "" }] } }), /needs a value/);
 });
 
-test("the vacation reply can be switched off beside any script, and a date can be cleared", async () => {
+test("no vacation change replaces the user's own script, and a date can be cleared", async () => {
   const w = fake();
   Object.assign(w.rows.VacationResponse[0], { isEnabled: true, toDate: "2027-01-05T00:00:00Z" });
   w.blobs.set("sieveSource", '{"model":null,"includesManaged":false}');
   await assert.rejects(run("set_vacation", { subject: "New" }), /does not include/);
+  await assert.rejects(run("set_vacation", { isEnabled: false }), /does not include/);
+  assert.equal(w.changes.length, 0);
+  w.blobs.set("sieveSource", '{"model":null,"includesManaged":true}');
   const off = await run("set_vacation", { isEnabled: false, toDate: "" });
   assert.ok(!off.isError, off.content);
   assert.deepEqual([w.rows.VacationResponse[0].isEnabled, w.rows.VacationResponse[0].toDate], [false, null]);
