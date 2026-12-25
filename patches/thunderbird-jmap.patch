@@ -14922,10 +14922,10 @@ index 00000000..732e89b3
 \ No newline at end of file
 diff --git a/calendar/providers/jmap/test/xpcshell.toml b/calendar/providers/jmap/test/xpcshell.toml
 new file mode 100644
-index 00000000..b1d3cd32
+index 00000000..d27f3c46
 --- /dev/null
 +++ b/calendar/providers/jmap/test/xpcshell.toml
-@@ -0,0 +1,17 @@
+@@ -0,0 +1,19 @@
 +[DEFAULT]
 +head = "head.js"
 +prefs = [
@@ -14934,6 +14934,8 @@ index 00000000..b1d3cd32
 +]
 +
 +["test_jmapCalendar.js"]
++# Many tasks, one with many rounds: about 40 s even when all is well.
++requesttimeoutfactor = 4
 +support-files = ["legacy-event-notes.json"]
 +
 +["test_jmapCalendarRandom.js"]
