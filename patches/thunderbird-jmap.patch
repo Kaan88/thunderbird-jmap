@@ -22277,7 +22277,7 @@ HcmV?d00001
 
 diff --git a/mail/branding/jmap/content/aboutDialog.css b/mail/branding/jmap/content/aboutDialog.css
 new file mode 100644
-index 00000000..8e40b524
+index 00000000..e349884a
 --- /dev/null
 +++ b/mail/branding/jmap/content/aboutDialog.css
 @@ -0,0 +1,28 @@
@@ -22290,7 +22290,7 @@ index 00000000..8e40b524
 +}
 +
 +#rightBox {
-+  background-size: 333px auto;
++  background-size: 260px auto;
 +}
 +
 +#codenameLogo {
