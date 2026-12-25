@@ -21,6 +21,8 @@ all there. There is no IMAP, SMTP, CalDAV or CardDAV to set up.
 
 - **Mail:** folders, tags, search on the server and undo. Read, star, tag and junk changes you make
   without a connection are sent later; moving and deleting need one.
+- **Scheduled send:** let your server send a message later, or hold every message for a few seconds so
+  you can undo it. It needs a sent copy on the same account, and doesn't work with Bcc.
 - **Changes show up right away:** the server tells Thunderbird about new mail, events, contacts and
   files, so it doesn't have to keep asking.
 - **Calendars:** events, reminders, invitations and free/busy times.
@@ -28,8 +30,11 @@ all there. There is no IMAP, SMTP, CalDAV or CardDAV to set up.
 - **Files:** a Files tab for Stalwart's file storage, with previews of pictures, PDFs, Markdown, video
   and more. Save attachments there, or attach files from there. Large files can be sent as a link, which
   usually needs a sign-in to your server to open.
-- **Server settings:** Sieve filters and out-of-office replies in Account Settings, and your storage
-  use per folder.
+- **Server settings:** filter rules and Sieve scripts, out-of-office replies, masked addresses, blocked
+  and safe senders, encryption of stored mail, language and time zone in Account Settings, and your
+  storage use per folder. Recovering deleted items needs a server with an Enterprise licence.
+- **Password and sign-in:** change your Stalwart password, turn on two-step sign-in, and manage app
+  passwords and signed-in apps.
 - **Server administration:** a Server tab for administrators of a Stalwart server with an Enterprise
   licence: charts, delivery queue, accounts, domains, DMARC reports, tasks, logs and maintenance. It
   only appears if your sign-in, or an API key you enter in the account's JMAP settings, may use it.
@@ -124,12 +129,12 @@ Stalwart version and what you did. Please report security problems [privately](S
 | Feature | JMAP capability | In Thunderbird |
 |---|---|---|
 | Email | `urn:ietf:params:jmap:mail` (RFC 8621) | Folders, read/flag/tag/move/copy/delete, undo, threads, server-side search, offline queue |
-| Sending | `urn:ietf:params:jmap:submission` | Send through `EmailSubmission`, Sent and Drafts filed on the server |
+| Sending | `urn:ietf:params:jmap:submission` | Send through `EmailSubmission`, Sent and Drafts filed on the server, scheduled send and Undo |
 | Push | EventSource (RFC 8620 §7.3) | New mail, contacts, events and files appear without polling |
 | Contacts | `urn:ietf:params:jmap:contacts` (RFC 9610) | Synced address books |
 | Calendars | `urn:ietf:params:jmap:calendars` | Events, alarms, invitations and free/busy |
 | File storage | `urn:ietf:params:jmap:filenode` | Files tab with previews, FileLink, "Save to Files", "Attach from Files" |
-| Sieve filters | `urn:ietf:params:jmap:sieve` | Edit, validate and activate scripts in Account Settings |
+| Sieve filters | `urn:ietf:params:jmap:sieve` | Edit rules visually, or edit, validate and activate scripts in Account Settings |
 | Vacation replies | `urn:ietf:params:jmap:vacationresponse` | Out-of-office settings in Account Settings |
 | Quota | `urn:ietf:params:jmap:quota` | Storage use shown per folder |
 | OAuth sign-in | RFC 8414, PKCE, RFC 7591 | Password with optional two-factor code, or the browser; tokens refresh automatically |
@@ -139,6 +144,7 @@ The server's rate limits and `maxConcurrentRequests` are respected.
 **Not there yet:**
 
 - shared mailboxes from other accounts, and JMAP over WebSocket.
+- sending from a masked address: Stalwart 1.3.2 refuses it.
 
 ## Building and contributing
 
