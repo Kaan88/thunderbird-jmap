@@ -5,6 +5,7 @@ name: Pull request
 on:
   pull_request:
     paths:
+      - ai-assistant/**
       - patches/**
       - ci/**
       - .github/workflows/pull-request.yml
@@ -39,7 +40,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libgtk-3-0t64 libdbus-glib-1-2 libasound2t64 libx11-xcb1 libxtst6 libpci3
+            libgtk-3-0t64 libdbus-glib-1-2 libasound2t64 libx11-xcb1 libxtst6 libpci3 xvfb xauth
           name="sccache-$SCCACHE_VERSION-x86_64-unknown-linux-musl"
           cd "$RUNNER_TEMP"
           curl -fsSLO --retry 5 "https://github.com/mozilla/sccache/releases/download/$SCCACHE_VERSION/$name.tar.gz"
@@ -73,7 +74,8 @@ jobs:
         if: always() && (steps.test.outcome == 'success' || steps.test.outcome == 'failure')
         run: ci/build-and-test.sh random "$THUNDERBIRD" "$RUNNER_TEMP/tb"
         env:
-          RANDOM_TO: "10000"
+          RANDOM_FROM: "1"
+          RANDOM_TO: "30000"
       - name: Upload the logs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

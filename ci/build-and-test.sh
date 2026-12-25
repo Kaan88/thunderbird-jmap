@@ -6,7 +6,7 @@
 # STAGE is source, patch, configure, build or test; run them in that order.
 # package, after build, makes the archive that build-appimage.sh takes. EXTRA_OPTIONS adds
 # options to configure, separated by spaces.
-# random, after build, runs the random calendar test with the seeds 1 to RANDOM_TO.
+# random, after build, runs the random calendar test with the seeds RANDOM_FROM (1) to RANDOM_TO.
 # WORKDIR must be outside any Git checkout and needs about 40 GB.
 # ACCOUNTS.json comes from ci/stalwart.py and is needed for `test`.
 set -euo pipefail
@@ -32,7 +32,8 @@ if [ -f "$src/python/mozboot/mozboot/util.py" ]; then
   export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:?no Rust version found}"
 fi
 
-mach() { (cd "$src" && ./mach --no-interactive "$@"); }
+mach_prefix=()
+mach() { (cd "$src" && "${mach_prefix[@]}" ./mach --no-interactive "$@"); }
 
 case "$stage" in
   source)
@@ -142,7 +143,7 @@ case "$stage" in
       echo "== $1"
       if mach "${@:2}" >"$log" 2>&1; then
         echo passed
-      elif retry "$log" "${@:2}"; then
+      elif [[ "$1" != calendar-jmap && "$1" != browser-jmap ]] && retry "$log" "${@:2}"; then
         echo "passed on the second try"
       else
         echo FAILED
@@ -169,6 +170,18 @@ case "$stage" in
       comm/mail/components/accountcreation/test/browser/browser_accountHubEmailJmapSignIn.js \
       comm/mail/components/jmapfiles/test/browser/browser_jmapFilesTab.js \
       comm/mail/components/jmapserver/test/browser/browser_jmapServerTab.js
+    # The GTK drag service needs a display even for synthetic drops.
+    if [ -z "${DISPLAY:-}" ]; then
+      mach_prefix=(xvfb-run -a)
+    fi
+    run browser-jmap mochitest \
+      comm/calendar/test/browser/browser_jmapDragCopy.js \
+      comm/mail/test/browser/account/browser_jmapSettings.js \
+      comm/mail/test/browser/composition/browser_jmapAttachment.js \
+      comm/mail/components/jmapserver/test/browser/browser_jmapServerSettings.js
+    mach_prefix=()
+    echo "== ai-assistant"
+    node --test "$repo"/ai-assistant/test/*.test.mjs | tee "$work/test-ai-assistant.log" || failed=1
     if [ "${#flaky[@]}" -gt 0 ]; then
       echo "Passed only on the second try: ${flaky[*]}"
       echo "flaky=${flaky[*]}" >>"${GITHUB_OUTPUT:-/dev/null}"
@@ -178,7 +191,7 @@ case "$stage" in
 
   random)
     failed=0
-    for ((from = 1; from <= ${RANDOM_TO:-10000}; from += 1000)); do
+    for ((from = ${RANDOM_FROM:-1}; from <= ${RANDOM_TO:-10000}; from += 1000)); do
       seeds="$from-$((from + 999))"
       log="$work/random-$seeds.log"
       code=0
