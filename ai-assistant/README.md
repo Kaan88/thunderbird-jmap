@@ -3,10 +3,10 @@
 An assistant that sits next to the message you are reading. Ask about the
 message, get help writing, look things up in your mail, calendar and
 contacts, and let it do the work: organize mail and folders, tags, contacts
-and mailing lists, events and tasks, write, save and send mail, and change
-JMAP server settings (out-of-office, Sieve filters, identities, ...). Sending
-mail and deleting anything always shows you exactly what will happen and waits
-for your click.
+and mailing lists, events and tasks, write, save and send mail, and on JMAP
+accounts manage filter rules, the vacation reply, masked addresses and files.
+Sending mail, deleting anything and changing server settings always shows you
+what will happen and waits for your click.
 
 It works with:
 
@@ -52,10 +52,10 @@ waiting for an answer”). The panel shows each lookup it made.
 
 - *Off*: the assistant only answers.
 - *Ask first* (default): every action shows a card with *Do it* / *Skip*.
-- *Automatic*: actions run without asking, except sending mail and deleting
-  anything, which always ask.
+- *Automatic*: actions run without asking, except sending mail, deleting
+  anything and changing JMAP server settings, which always ask.
 
-The assistant has 43 tools and can chain several in one answer (e.g. "make a
+The assistant has 73 tools and can chain several in one answer (e.g. "make a
 folder Projects and move all mail from Acme there").
 
 | Area | Look up | Do |
@@ -66,7 +66,11 @@ folder Projects and move all mail from Acme there").
 | Contacts | address books, search, full vCard, mailing lists | add, update, delete (always asks), create lists, add/remove members |
 | Calendar | calendars, events, tasks | add events and tasks, change them (times, place, notes, done), delete (always asks) |
 | Thunderbird | | open a message, show a folder, open the address book |
-| JMAP | accounts and capabilities, any `.../get`, `.../query`, `.../changes` call, blob download | any JMAP method (`VacationResponse/set`, `SieveScript/set`, `Identity/set`, `Mailbox/set`, `FileNode/*`, ...), blob upload; `EmailSubmission/set` and any `destroy` always ask |
+| JMAP mail | scheduled messages | schedule a saved draft or cancel it, empty Trash or Junk, unsubscribe from a mailing list, answer an invitation (all always ask) |
+| JMAP settings | filter rules, vacation reply, masked addresses | add, edit, switch, move and remove filter rules, set the vacation reply, manage masked addresses (all always ask) |
+| JMAP files | list, find, read text files | create a folder, rename, move; create a text file, save an attachment, delete (these three always ask) |
+| JMAP contacts | find duplicates | merge duplicates, import vCards from an attachment (both always ask) |
+| JMAP directly | accounts and capabilities, selected read calls | upload text as a temporary blob; there are no direct write calls |
 
 On purpose there is no tool that runs arbitrary code inside Thunderbird: a
 message could try to talk the model into using it, and that would hand your

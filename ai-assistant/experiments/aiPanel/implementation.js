@@ -222,6 +222,43 @@ this.aiPanel = class extends ExtensionCommon.ExtensionAPI {
           }
           return extension.messageManager.convert(hdr) ?? null;
         },
+        // Only the actual open reader can establish that the message has no
+        // Thunderbird phishing warning. Do not infer this from mail headers.
+        async unsubscribeSource(tabId, messageId) {
+          const doc = docForTab(tabId);
+          const win = doc.defaultView;
+          const hdr = win.gMessage;
+          const pane = doc.getElementById("messagepane");
+          const url = pane?.currentURI;
+          const isSameMessage = () => hdr && hdr === win.gMessage &&
+            extension.messageManager.convert(hdr)?.id === messageId &&
+            url?.equals(pane.currentURI) && url instanceof Ci.nsIMsgMessageUrl &&
+            extension.messageManager.convert(url.messageHeader)?.id === messageId;
+          if (!isSameMessage() || win.browsingContext?.embedderElement?.hidden ||
+              pane.webProgress.isLoadingDocument || hdr.folder?.server?.type !== "jmap") {
+            throw new ExtensionError("Open the JMAP message in the reader first.");
+          }
+          const { PhishingDetector } = ChromeUtils.importESModule("resource:///modules/PhishingDetector.sys.mjs");
+          const warnings = win.gMessageNotificationBar;
+          if (!warnings?.isShowingPhishingNotification || !PhishingDetector.mEnabled ||
+              !pane.browsingContext?.currentWindowGlobal?.getActor("MailMessage")) {
+            throw new ExtensionError("Thunderbird cannot check phishing for this message.");
+          }
+          if (Number(hdr.getStringProperty("junkscore") || "0") > 0 ||
+              hdr.folder.isSpecialFolder(Ci.nsMsgFolderFlags.Junk, true) ||
+              warnings.isShowingPhishingNotification() ||
+              await PhishingDetector.analyzeMessage(url, pane)) {
+            throw new ExtensionError("No unsubscribe request: Thunderbird marked this as junk or phishing.");
+          }
+          if (!isSameMessage() || warnings.isShowingPhishingNotification() ||
+              Number(hdr.getStringProperty("junkscore") || "0") > 0) {
+            throw new ExtensionError("The message or its warnings changed.");
+          }
+          return {
+            server: hdr.folder.server.key,
+            emailId: hdr.getStringProperty("jmapId"),
+          };
+        },
         async isOpen(tabId) {
           let doc;
           try {

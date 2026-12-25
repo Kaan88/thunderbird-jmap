@@ -4,6 +4,75 @@
     "description": "JMAP access through Thunderbird's own JMAP sessions (thunderbird-jmap build).",
     "functions": [
       {
+        "name": "validateRaw",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          {"name":"calls","type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"args":{"type":"object","additionalProperties":{"type":"any"},"optional":true},"callId":{"type":"string","optional":true}}}},
+          {"name":"using","type":"array","items":{"type":"string"}}
+        ]
+      },
+      {
+        "name": "featureAccount",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          {"name":"account","type":"string"},
+          {"name":"feature","type":"string"}
+        ]
+      },
+      {
+        "name": "featureCall",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          {"name":"binding","type":"object","additionalProperties":{"type":"any"}},
+          {"name":"method","type":"string"},
+          {"name":"args","type":"object","additionalProperties":{"type":"any"}}
+        ]
+      },
+      {
+        "name": "featureBlob",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          {"name":"binding","type":"object","additionalProperties":{"type":"any"}},
+          {"name":"operation","type":"string"},
+          {"name":"value","type":"object","additionalProperties":{"type":"any"}}
+        ]
+      },
+      {
+        "name": "filterModel",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          {"name":"text","type":"string"},
+          {"name":"edit","type":"object","additionalProperties":{"type":"any"},"optional":true},
+          {"name":"extensions","type":"array","items":{"type":"string"}},
+          {"name":"stalwart","type":"boolean"}
+        ]
+      },
+      {
+        "name": "fileName",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          {"name":"binding","type":"object","additionalProperties":{"type":"any"}},
+          {"name":"name","type":"string"}
+        ]
+      },
+      {
+        "name": "masked",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          {"name":"binding","type":"object","additionalProperties":{"type":"any"}},
+          {"name":"kind","type":"string"},
+          {"name":"id","type":"string"},
+          {"name":"data","type":"object","additionalProperties":{"type":"any"}}
+        ]
+      },
+      {
         "name": "listAccounts",
         "type": "function",
         "async": true,

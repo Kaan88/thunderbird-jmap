@@ -622,7 +622,14 @@ const STEP_LABELS = {
   open_address_book: "Opened the address book",
   jmap_accounts: "Looked at your JMAP accounts",
   jmap_request: "Asked the JMAP server",
-  jmap_download: "Downloaded from the JMAP server",
+  list_filters: "Looked at your filter rules",
+  get_vacation: "Looked at your vacation reply",
+  list_masked_addresses: "Looked at your masked addresses",
+  list_files: "Looked at your files",
+  find_files: "Searched your files",
+  read_file: "Read a file",
+  find_duplicate_contacts: "Looked for duplicate contacts",
+  list_scheduled: "Looked at your scheduled mail",
 };
 
 function stepView(call, result) {
@@ -823,6 +830,7 @@ async function send(text, { label } = {}) {
               return state.settings;
             },
             approve: (description, opts) => approvalView(view, description, opts, f => (report = f)),
+            tabId: state.tabId,
             signal: abort.signal,
           });
           report(result.isError ? "Not confirmed" : "Did");
