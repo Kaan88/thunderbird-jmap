@@ -21028,7 +21028,7 @@ index 83f6ae99..985295a3 100644
 +  console.error(e);
 +}
 diff --git a/mail/components/compose/content/MsgComposeCommands.js b/mail/components/compose/content/MsgComposeCommands.js
-index d5d0f97c..d04beb0c 100644
+index d5d0f97c..73d5f1e8 100644
 --- a/mail/components/compose/content/MsgComposeCommands.js
 +++ b/mail/components/compose/content/MsgComposeCommands.js
 @@ -2195,6 +2195,12 @@ function updateOptionItems() {
@@ -21055,7 +21055,7 @@ index d5d0f97c..d04beb0c 100644
    if (aDisable) {
      // Save the active element so we can focus it again.
      ToggleWindowLock.activeElement = document.activeElement;
-@@ -6166,12 +6176,355 @@ function SetComposeDetails(newValues) {
+@@ -6166,12 +6176,357 @@ function SetComposeDetails(newValues) {
    gContentChanged = true;
  }
  
@@ -21272,8 +21272,10 @@ index d5d0f97c..d04beb0c 100644
 +    try {
 +      await delivery.api.change(delivery.result.submissionId, null, { undo: true });
 +      scheduledStatus(dialog, "compose-jmap-schedule-back");
-+    } catch {
++    } catch (error) {
 +      scheduledStatus(dialog, "compose-jmap-schedule-failed");
++      // A connection that failed for a moment. The server still decides.
++      undo.disabled = error.message == "not-canceled";
 +    }
 +  };
 +  dialog.showModal();
@@ -21412,7 +21414,7 @@ index d5d0f97c..d04beb0c 100644
    const msgCompFields = GetComposeDetails();
  
    // Some other msgCompFields have already been updated instantly in their
-@@ -6219,6 +6572,10 @@ async function GenericSendMessage(msgType) {
+@@ -6219,6 +6574,10 @@ async function GenericSendMessage(msgType) {
          throw new Error(`Send aborted: invalid recipient address found`);
        }
  
@@ -21423,7 +21425,7 @@ index d5d0f97c..d04beb0c 100644
        // Do we need to check the spelling?
        if (DoSpellCheckBeforeSend()) {
          // We disable spellcheck for the following -subject line, attachment
-@@ -6463,7 +6820,18 @@ async function GenericSendMessage(msgType) {
+@@ -6463,7 +6822,18 @@ async function GenericSendMessage(msgType) {
        }
      }
  
@@ -21443,7 +21445,7 @@ index d5d0f97c..d04beb0c 100644
      window.dispatchEvent(new CustomEvent("compose-prepare-message-completed"));
    } catch (ex) {
      console.warn(`Send FAILED; ${ex.message}`, ex);
-@@ -6482,7 +6850,8 @@ async function GenericSendMessage(msgType) {
+@@ -6482,7 +6852,8 @@ async function GenericSendMessage(msgType) {
   *
   * @param {nsIMsgCompDeliverMode} msgType - The delivery mode of the operation.
   */
@@ -21453,7 +21455,7 @@ index d5d0f97c..d04beb0c 100644
    // hook for extra compose pre-processing
    Services.obs.notifyObservers(window, "mail:composeOnSend");
  
-@@ -6581,6 +6950,9 @@ async function CompleteGenericSendMessage(msgType) {
+@@ -6581,6 +6952,9 @@ async function CompleteGenericSendMessage(msgType) {
      }
      window.browsingContext.docShell.allowAuth = true;
      progress.interactive = true;
@@ -21463,7 +21465,7 @@ index d5d0f97c..d04beb0c 100644
      await gMsgCompose.sendMsg(
        msgType,
        gCurrentIdentity,
-@@ -6606,6 +6978,11 @@ async function CompleteGenericSendMessage(msgType) {
+@@ -6606,6 +6980,11 @@ async function CompleteGenericSendMessage(msgType) {
      msgType == Ci.nsIMsgCompDeliverMode.Later ||
      msgType == Ci.nsIMsgCompDeliverMode.Background
    ) {
@@ -21475,7 +21477,7 @@ index d5d0f97c..d04beb0c 100644
      window.dispatchEvent(new CustomEvent("aftersend"));
  
      const maxSize =
-@@ -6638,6 +7015,7 @@ async function CompleteGenericSendMessage(msgType) {
+@@ -6638,6 +7017,7 @@ async function CompleteGenericSendMessage(msgType) {
    ) {
      // We keep the compose window open so the recovery dialog can be shown if copying fails.
      await progressListener.waitForStop();
@@ -21483,7 +21485,7 @@ index d5d0f97c..d04beb0c 100644
      window.close();
    }
  }
-@@ -8219,6 +8597,19 @@ function AttachFile() {
+@@ -8219,6 +8599,19 @@ function AttachFile() {
    });
  }
  
@@ -21503,7 +21505,7 @@ index d5d0f97c..d04beb0c 100644
  /**
   * Convert an nsIFile instance into an nsIMsgAttachment.
   *
-@@ -8327,15 +8718,21 @@ async function AddAttachments(aAttachments, aContentChanged = true) {
+@@ -8327,15 +8720,21 @@ async function AddAttachments(aAttachments, aContentChanged = true) {
      // or hostname.
      // Don't allow file or mail/news protocol uris to leak out either.
      if (
@@ -21530,7 +21532,7 @@ index d5d0f97c..d04beb0c 100644
        attachment.name = await document.l10n.formatValue(
          "compose-message-part-attachment-name"
        );
-@@ -8346,7 +8743,7 @@ async function AddAttachments(aAttachments, aContentChanged = true) {
+@@ -8346,7 +8745,7 @@ async function AddAttachments(aAttachments, aContentChanged = true) {
  
      // Create temporary files for message attachments.
      if (
@@ -21539,7 +21541,7 @@ index d5d0f97c..d04beb0c 100644
      ) {
        try {
          const messageFile = await messageAttachmentToFile(attachment);
-@@ -8362,11 +8759,11 @@ async function AddAttachments(aAttachments, aContentChanged = true) {
+@@ -8362,11 +8761,11 @@ async function AddAttachments(aAttachments, aContentChanged = true) {
  
      if (
        attachment.msgUri &&
@@ -21553,7 +21555,7 @@ index d5d0f97c..d04beb0c 100644
      ) {
        // This is an attachment of another message, create a temporary file and
        // update the url.
-@@ -9394,7 +9791,7 @@ function OpenSelectedAttachment() {
+@@ -9394,7 +9793,7 @@ function OpenSelectedAttachment() {
    const attachment = gAttachmentBucket.getSelectedItem(0).attachment;
    const attachmentUrl = attachment.url;
  
@@ -21743,10 +21745,10 @@ index f1bbb697..dbb4e5ed 100644
  
 diff --git a/mail/components/compose/test/browser/browser_composeAccountFeatures.js b/mail/components/compose/test/browser/browser_composeAccountFeatures.js
 new file mode 100644
-index 00000000..013639ca
+index 00000000..7fef5954
 --- /dev/null
 +++ b/mail/components/compose/test/browser/browser_composeAccountFeatures.js
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,105 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -21818,7 +21820,13 @@ index 00000000..013639ca
 +    const offered = composeWindow.offerJmapUndo({
 +      delaySeconds: 15,
 +      result: { submissionId: "s1", sendAt: new Date(Date.now() + 15000).toISOString() },
-+      api: { change: async (...args) => calls.push(args) },
++      api: {
++        async change(...args) {
++          if (calls.push(args) == 1) {
++            throw new Error("connection lost");
++          }
++        },
++      },
 +    });
 +    const dialog = composeWindow.document.getElementById("jmapUndoSend");
 +    Assert.ok(dialog.open);
@@ -21831,6 +21839,13 @@ index 00000000..013639ca
 +    await TestUtils.waitForCondition(() => calls.length);
 +    Assert.equal(calls[0][0], "s1");
 +    Assert.ok(calls[0][2].undo);
++    const undo = dialog.querySelector("button[value=undo]");
++    await TestUtils.waitForCondition(() => !undo.disabled, "it can be tried again");
++    undo.click();
++    await TestUtils.waitForCondition(() => calls.length == 2);
++    await TestUtils.waitForCondition(() =>
++      dialog.querySelector("[data-l10n-id=compose-jmap-schedule-back]"));
++    Assert.ok(undo.disabled, "done");
 +    dialog.querySelector("button[value=close]").click();
 +    await offered;
 +  } finally {
