@@ -36,7 +36,7 @@ export const details = value => JSON.stringify(value, null, 2).replace(
 );
 
 export const api = () => messenger.aiJmap;
-export const label = a => details({ name: a.name, login: a.username, account: a.accountName, id: a.id });
+export const label = a => `${details(a.name)} (${details(a.username)}, id ${details(a.id)}).`;
 export async function bind(account, feature) {
   requireThat(api()?.featureAccount, "This Thunderbird build does not support this JMAP tool.");
   return api().featureAccount(account || "", feature);
