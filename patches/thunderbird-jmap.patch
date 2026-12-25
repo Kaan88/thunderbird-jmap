@@ -927,10 +927,10 @@ index 8dd64538..a3a63375 100644
 +jmap-calendar-sync-before-move = Sync “{ $title }” before moving it to another calendar.
 diff --git a/calendar/providers/jmap/CalJmapCalendar.sys.mjs b/calendar/providers/jmap/CalJmapCalendar.sys.mjs
 new file mode 100644
-index 00000000..b7b6f5f2
+index 00000000..9fc97916
 --- /dev/null
 +++ b/calendar/providers/jmap/CalJmapCalendar.sys.mjs
-@@ -0,0 +1,2162 @@
+@@ -0,0 +1,2173 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -1793,6 +1793,16 @@ index 00000000..b7b6f5f2
 +    return item;
 +  }
 +
++  // A deletion can remove the only cache row holding local edits.
++  // Retain their inverse, not a whole snapshot. The transaction that
++  // restores the item can predate unrelated changes from another client.
++  #rememberEdits(record, stored, base) {
++    const before = fromJSCalendar(base, this.superCalendar);
++    // An empty patch means no local edits. If the earlier attachment
++    // arrived, its server version may already include another user's note.
++    record.undoPatch = toJSCalendarPatch(before, stored);
++  }
++
 +  async onOfflineDelete(item) {
 +    const parent = item.parentItem ?? item;
 +    if (!(await this.backingCalendar.getItem(parent.id))) {
@@ -1806,10 +1816,15 @@ index 00000000..b7b6f5f2
 +      // request may nevertheless have arrived.
 +      if (
 +        (await this.#offlineStorage.getItemOfflineFlag(stored)) ==
-+          Ci.calIChangeLog.OFFLINE_FLAG_CREATED_RECORD &&
-+        (record.pending || record.live)
++        Ci.calIChangeLog.OFFLINE_FLAG_CREATED_RECORD
 +      ) {
-+        record.cancel = true;
++        if (record.pending || record.live) {
++          record.cancel = true;
++        }
++        if (record.added) {
++          this.#rememberEdits(record, stored, record.added);
++          delete record.added;
++        }
 +      }
 +      this.#records.save(record);
 +    } catch (error) {
@@ -1913,7 +1928,7 @@ index 00000000..b7b6f5f2
 +    item = this.prepareAddition(item);
 +    const record = this.#records.get(item.wrappedJSObject.mJmapKey);
 +    const existing = await this.backingCalendar.getItem(item.id);
-+    if (record.undoPatch && (!record.live || record.pending?.kind == "detach")) {
++    if (record.undoPatch && (!existing || record.pending?.kind == "detach")) {
 +      // A detached event may still have edits that never reached the
 +      // other calendar. Undo restores just these fields, even if its
 +      // snapshot predates other clients' changes to the cached item.
@@ -2873,11 +2888,7 @@ index 00000000..b7b6f5f2
 +      // record itself remains the base and no reattachment is needed.
 +      delete record.undoPatch;
 +      if (record.base && (await this.#hasUnsentChange(stored))) {
-+        const before = fromJSCalendar(record.base, this.superCalendar);
-+        const inverse = toJSCalendarPatch(before, stored);
-+        if (Object.keys(inverse).length) {
-+          record.undoPatch = inverse;
-+        }
++        this.#rememberEdits(record, stored, record.base);
 +      }
 +      await this.#destroy(events, record, parent.title);
 +    } else {
@@ -3416,10 +3427,10 @@ index 00000000..7bbe873f
 +};
 diff --git a/calendar/providers/jmap/JmapEventRecords.sys.mjs b/calendar/providers/jmap/JmapEventRecords.sys.mjs
 new file mode 100644
-index 00000000..a3652fd9
+index 00000000..c1cd8b0d
 --- /dev/null
 +++ b/calendar/providers/jmap/JmapEventRecords.sys.mjs
-@@ -0,0 +1,333 @@
+@@ -0,0 +1,337 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -3631,6 +3642,9 @@ index 00000000..a3652fd9
 +  cached(item) {
 +    const raw = item.wrappedJSObject;
 +    if (raw.mJmapKey) {
++      // Used since startup. A new transaction can already hold the
++      // item when the first sync prunes the previous session's records.
++      this.#old.delete(raw.mJmapKey);
 +      return this.get(raw.mJmapKey);
 +    }
 +    const id = item.getProperty("X-JMAP-ID");
@@ -3648,6 +3662,7 @@ index 00000000..a3652fd9
 +        this.save(r);
 +      }
 +    }
++    this.#old.delete(r.key);
 +    raw.mJmapKey = r.key;
 +    return r;
 +  }
@@ -9949,10 +9964,10 @@ index 00000000..c9d023b6
 +});
 diff --git a/calendar/providers/jmap/test/test_jmapCalendarRandom.js b/calendar/providers/jmap/test/test_jmapCalendarRandom.js
 new file mode 100644
-index 00000000..3b0b1150
+index 00000000..653c8d66
 --- /dev/null
 +++ b/calendar/providers/jmap/test/test_jmapCalendarRandom.js
-@@ -0,0 +1,2954 @@
+@@ -0,0 +1,2984 @@
 +/* Any copyright is dedicated to the Public Domain.
 + * http://creativecommons.org/publicdomain/zero/1.0/ */
 +
@@ -11606,6 +11621,36 @@ index 00000000..3b0b1150
 + * are written here, with the same checks as the random ones.
 + */
 +const ONCE_FAILED = {
++  // Seed 425644
++  redo_after_cancelled_reattachment_keeps_the_other_clients_note: [
++    { t: "add", n: 1, uid: "u1", series: false, guests: true, silent: true, day: 10 },
++    { t: "edit", uid: "u1", what: "loc", value: 2 },
++    { t: "o-share", uid: "u1" },
++    { t: "lose" },
++    { t: "fail" },
++    { t: "o-edit", uid: "u1", value: 3 },
++    { t: "sync" },
++    { t: "delete", uid: "u1" },
++    { t: "undo" },
++    { t: "undo" },
++    { t: "undo" },
++    { t: "redo" },
++  ],
++  // Seed 486895
++  first_sync_after_restart_keeps_the_key_of_a_new_delete_transaction: [
++    { t: "add", n: 1, uid: "u1", series: false, guests: true, silent: true, day: 14 },
++    { t: "copy", uid: "u1", how: "drag", shift: 2, newUid: "u2", silent: true },
++    { t: "o-replace", uid: "u2", n: 3 },
++    { t: "edit", uid: "u2", what: "title", value: 4 },
++    { t: "restart" },
++    { t: "delete", uid: "u2" },
++    { t: "check" },
++    { t: "undo" },
++    { t: "delete", uid: "u2" },
++    { t: "redo" },
++    { t: "undo" },
++    { t: "undo" },
++  ],
 +  // Seed 303306
 +  redo_after_a_failed_deletion_fetches_the_note_skipped_during_sync: [
 +    { t: "add", n: 1, uid: "u1", series: true, guests: false, silent: false, day: 14 },
