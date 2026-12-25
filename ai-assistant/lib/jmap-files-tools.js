@@ -3,7 +3,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 import {
-  action, api, bind, get, matched, one, read, report, requiredText,
+  action, api, attachmentOf, attachmentRef, bind, emailIdOf, get, matched, messageRef, one, read, report, requiredText,
   requireThat, scan, set, str, textBlob, upload,
 } from "./jmap-action.js";
 
@@ -103,7 +103,10 @@ function change(kind, description, properties, required) {
       requireFree(list, proposed, current.id);
       requireThat(name !== current.name || targetId !== parentOf(current), "The Files entry is already there under that name.");
       const patch = kind == "move" ? { parentId: targetId } : { name };
-      return { state, id: current.id, proposed, patch, show: { source, destination, proposed } };
+      // Moving something into a shared folder shows it to other people.
+      const shared = kind == "move" && destination.some(x => Object.keys(x.shareWith ?? {}).length);
+      return { state, id: current.id, proposed, patch, mustAsk: shared,
+        summary: shared ? "The destination is shared with other people." : undefined, show: { source, destination, proposed } };
     },
     async (binding, plan) => {
       const deleting = kind == "delete";
@@ -155,17 +158,16 @@ export const FILES_TOOLS = [
       return { text: args.text, node: { "@type": "File", mediaType: "text/plain" }, show: { exactText: args.text } };
     }),
   create("save_attachment_to_files", "Save the selected mail attachment in JMAP Files.", "confirm",
-    { emailId: str("JMAP Email id (not a Thunderbird message number)."), partId: str("Attachment partId from JMAP Email/get.") },
-    ["emailId", "partId"],
+    { ...messageRef, ...attachmentRef },
+    [],
     async (binding, args) => {
       const mail = await bind(binding.server, "mail");
       requireThat(mail.id === binding.id && mail.identity === binding.identity, "The mail and Files accounts differ.");
-      const message = one((await get(mail, "Email", [args.emailId], {
+      const emailId = await emailIdOf(binding, args);
+      const message = one((await get(mail, "Email", [emailId], {
         properties: ["id", "blobId", "subject", "from", "attachments"],
-      })).list, args.emailId, "message");
-      const attachments = (message.attachments ?? []).filter(x => x.partId === args.partId);
-      requireThat(attachments.length == 1 && attachments[0].blobId, "No unique attachment matches that part id.");
-      const attachment = attachments[0];
+      })).list, emailId, "message");
+      const attachment = attachmentOf(message, args);
       requireThat(Number.isFinite(attachment.size) && attachment.size <= 25 * 1024 * 1024,
         "This attachment is too large to verify.");
       const fingerprint = await api().featureBlob(mail, "digest", { blobId: attachment.blobId });

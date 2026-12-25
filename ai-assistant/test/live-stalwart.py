@@ -247,3 +247,52 @@ r = alice.call("EmailSubmission/set", {"ifInState": get(alice, "EmailSubmission"
 }}, MAIL, SUBMISSION)
 assert get(alice, "EmailSubmission", SUBMISSION, [r["created"]["s"]["id"]])["list"][0]["emailId"] == imported
 print("Raw List-Unsubscribe header, CAS draft import, exact draft read-back, recovery query and local mailto submission verified")
+
+# What schedule_message and cancel_scheduled do: a second copy with the same
+# Message-ID, submitted from Drafts, moved to Sent while it is held.
+draft_raw = (b"From: alice@test.localhost\r\nTo: bob@test.localhost\r\nSubject: Held\r\n"
+             b"X-Mozilla-Draft-Info: internal/draft\r\nMessage-ID: <held-probe@test.localhost>\r\n\r\nHeld text\r\n")
+clean_raw = draft_raw.replace(b"X-Mozilla-Draft-Info: internal/draft\r\n", b"")
+first = import_mail(draft_raw, [boxes["drafts"]], {"$draft": True})
+copy = import_mail(clean_raw, [boxes["drafts"]], {"$draft": True, "$seen": True})
+assert first != copy and download(alice, get(alice, "Email", MAIL, [copy])["list"][0]["blobId"]) == clean_raw
+until = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+held = alice.call("EmailSubmission/set", {"create": {"s": {"emailId": copy, "identityId": identity, "envelope": {
+    "mailFrom": {"email": alice.email, "parameters": {"HOLDUNTIL": until}}, "rcptTo": [{"email": bob.email}]}}}},
+    MAIL, SUBMISSION)["created"]["s"]["id"]
+alice.call("Email/set", {"update": {copy: {"mailboxIds": {boxes["sent"]: True}, "keywords/$draft": None}}, "destroy": [first]}, MAIL)
+row = get(alice, "Email", MAIL, [copy])["list"][0]
+assert list(row["mailboxIds"]) == [boxes["sent"]] and "$draft" not in row["keywords"], row
+pending = get(alice, "EmailSubmission", SUBMISSION, [held])["list"][0]
+assert pending["undoStatus"] == "pending" and pending["emailId"] == copy, pending
+print("held envelope:", json.dumps(pending["envelope"]), "sendAt", pending["sendAt"], "asked", until)
+alice.call("Email/set", {"destroy": [copy]}, MAIL)
+after = get(alice, "EmailSubmission", SUBMISSION, [held])["list"]
+print("submission after its message was destroyed:", after[0]["undoStatus"] if after else "gone")
+if after:
+    alice.call("EmailSubmission/set", {"update": {held: {"undoStatus": "canceled"}}}, SUBMISSION)
+    assert get(alice, "EmailSubmission", SUBMISSION, [held])["list"][0]["undoStatus"] == "canceled"
+print("Held message moved to Sent, still held, and cancelable after it was destroyed")
+
+r = alice.call("FileNode/set", {"create": {"outer": {"@type": "Directory", "name": "Outer", "parentId": None}}}, FILES)
+outer = r["created"]["outer"]["id"]
+nested = alice.call("FileNode/set", {"create": {"n": {"@type": "File", "name": "nested.txt", "parentId": outer,
+    "blobId": alice.upload(b"nested", "text/plain"), "mediaType": "text/plain"}}}, FILES)["created"]["n"]["id"]
+assert {outer, nested} <= set(alice.call("FileNode/query", {"position": 0, "limit": 200}, FILES)["ids"])
+print("Unfiltered FileNode/query returns nested files; shareWith:", get(alice, "FileNode", FILES, [outer])["list"][0].get("shareWith", "absent"))
+
+lot = [import_mail(f"From: a@example.invalid\r\nSubject: {i}\r\n\r\n{i}\r\n".encode(), [boxes["trash"]]) for i in range(3)]
+q = alice.call("Email/query", {"filter": {"inMailbox": boxes["trash"]}, "position": 0, "limit": 501,
+    "sort": [{"property": "receivedAt", "isAscending": True}]}, MAIL)
+assert set(lot) <= set(q["ids"])
+gone = alice.call("Email/set", {"ifInState": get(alice, "Email", MAIL, [])["state"], "destroy": lot}, MAIL)
+assert set(gone["destroyed"]) == set(lot) and not get(alice, "Email", MAIL, lot)["list"]
+print("Trash listed oldest first and deleted as one group")
+
+export = (b"BEGIN:VCARD\r\nVERSION:3.0\r\nUID:own-uid-1\r\nN:Doe;Ann;;;\r\nFN:Ann Doe\r\nitem1.EMAIL;type=INTERNET:ann@example.invalid\r\n"
+          b"item1.X-ABLabel:Private\r\nX-ABUID:123\r\nEND:VCARD\r\n")
+blob = alice.upload(export, "text/vcard")
+card = alice.call("ContactCard/parse", {"blobIds": [blob]}, CONTACTS, CONTACTS + ":parse")["parsed"][blob]
+card = card[0] if isinstance(card, list) else card
+print("vCard with own uid and X- lines:", json.dumps(card))
+assert card["uid"] == "own-uid-1"

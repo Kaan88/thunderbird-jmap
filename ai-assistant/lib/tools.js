@@ -1028,11 +1028,12 @@ export const TOOLS = [
     describe: a => describeMail(a, "Save a draft"),
     async run(a) {
       const tab = await composeFor(a);
-      await messenger.compose.saveMessage(tab.id, { mode: "draft" });
+      const saved = await messenger.compose.saveMessage(tab.id, { mode: "draft" });
       try {
         await messenger.tabs.remove(tab.id);
       } catch (e) {}
-      return { content: "Saved to Drafts." };
+      const ids = (saved?.messages ?? []).map(m => m.id).filter(Boolean);
+      return { content: `Saved to Drafts.${ids.length ? ` Message number: ${ids.join(", ")}.` : ""}` };
     },
   },
   {

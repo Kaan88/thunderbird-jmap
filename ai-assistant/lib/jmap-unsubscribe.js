@@ -4,8 +4,8 @@
 
 import {
   action, bind, equal, get, integer, one, report, requireThat, scan, set, str,
-  textBlob, upload,
 } from "./jmap-action.js";
+import { fileAs, importDraft, mailbox } from "./jmap-mail-tools.js";
 
 const listHeader = "header:List-Unsubscribe:asRaw:all";
 const address = /^[a-z0-9!#$&'*+/=?^_`{|}~.-]+@[a-z0-9.-]+\.[a-z0-9-]+$/i;
@@ -65,10 +65,13 @@ async function source(binding, args, ctx) {
   "No unsubscribe request: the source is junk, phishing, or outgoing mail.");
   const drafts = boxes.list.filter(b => b.role === "drafts");
   requireThat(drafts.length == 1, "The selected account needs one Drafts folder.");
-  return { mailState: messages.state, message, draftsId: drafts[0].id, draftsName: drafts[0].name };
+  return { message, draftsId: drafts[0].id };
 }
 async function plan(binding, args, nonce, ctx) {
-  const { mailState, message, draftsId, draftsName } = await source(binding, args, ctx);
+  const { message, draftsId } = await source(binding, args, ctx);
+  const sentBox = await mailbox(binding, "sent");
+  // Kept for the check after the approval, which must build the same message.
+  args.$date ??= new Date().toUTCString().replace("GMT", "+0000");
   const target = mailtoRequest(message[listHeader]);
   const submission = await bind(binding.server, "submission");
   requireThat(submission.id === binding.id && submission.identity === binding.identity,
@@ -81,51 +84,37 @@ async function plan(binding, args, nonce, ctx) {
   const messageId = "tb-unsubscribe-" + nonce + "@" + identity.email.split("@")[1];
   const raw = [
     "From: " + identity.email, "To: " + target.to, "Subject: " + target.subject,
-    "Message-ID: <" + messageId + ">", "MIME-Version: 1.0",
+    "Date: " + args.$date, "Message-ID: <" + messageId + ">", "MIME-Version: 1.0",
     "Content-Type: text/plain; charset=UTF-8", "Content-Transfer-Encoding: base64", "",
     encodeBody(target.body), "",
   ].join("\r\n");
-  return { mailState, submissionState, message, draftsId, messageId, raw,
+  return { submissionState, message, draftsId, sentId: sentBox.id, messageId, raw,
     submission, identityId: identity.id, envelope: { mailFrom: { email: identity.email },
       rcptTo: [{ email: target.to }] },
     show: { sourceMessage: message, exactListUnsubscribeTarget: target.uri, sendingFrom: identity.email,
       sendingTo: target.to, subject: target.subject, body: target.body,
-      stagedDraftFolder: draftsName, exactMessageSource: raw } };
+      copyGoesTo: sentBox.name, exactMessageSource: raw } };
 }
 
 export const UNSUBSCRIBE_TOOL = action("unsubscribe",
-  "Email the shown List-Unsubscribe mailto request. This leaves a copy in Drafts. No links in the message body are used.",
+  "Email the shown List-Unsubscribe mailto request. A copy goes to Sent. No links in the message body are used.",
   "confirm", "mail", { messageId: integer, from: str("Optional sending identity email on this account.") }, ["messageId"],
   plan,
   async (binding, approved, signal, recheck) => {
-    let blobId;
-    try {
-      blobId = await upload(binding, approved.raw, "message/rfc822");
-    } catch (error) {
-      throw new Error(`No draft was made and nothing was sent. ${error.message}`);
-    }
-    signal?.throwIfAborted();
     let draft;
     try {
-      draft = await set(binding, "Email/import", approved.mailState, "create", "draft",
-        { blobId, mailboxIds: { [approved.draftsId]: true }, keywords: { "$draft": true } },
-        async reply => {
-          const id = reply?.created?.draft?.id;
-          const { list } = id ? await get(binding, "Email", [id]) :
-            await scan(binding, "Email", { inMailbox: approved.draftsId });
-          const observed = list.find(row => row.messageId?.includes(approved.messageId));
-          return { ok: !!observed?.mailboxIds?.[approved.draftsId] && observed.keywords?.$draft === true &&
-            await textBlob(binding, observed.blobId) === approved.raw, id: observed?.id };
-        });
+      signal?.throwIfAborted();
+      draft = await importDraft(binding, approved.raw, approved.draftsId, approved.messageId);
     } catch (error) {
       throw new Error(`No unsubscribe email was sent. ${error.message}`);
     }
+    let result;
     try {
       const current = await recheck();
-      requireThat(equal({ ...current, mailState: approved.mailState }, approved),
+      requireThat(equal(current, approved),
         "The unsubscribe target, source, or sending account changed.");
       signal?.throwIfAborted();
-      const result = await set(approved.submission, "EmailSubmission", approved.submissionState, "create", "send",
+      result = await set(approved.submission, "EmailSubmission", approved.submissionState, "create", "send",
         { emailId: draft.id, identityId: approved.identityId, envelope: approved.envelope },
         async reply => {
           const id = reply?.created?.send?.id;
@@ -137,8 +126,15 @@ export const UNSUBSCRIBE_TOOL = action("unsubscribe",
             ["pending", "final"].includes(row.undoStatus));
           return { ok: observed.length === 1, observed };
         });
-      return report("Stalwart accepted the approved unsubscribe message. Its draft copy remains.", result.recovered || draft.recovered);
     } catch (error) {
       throw new Error(`The approved request was staged as draft ${JSON.stringify(draft.id)}; it was not deleted. ${error.message}`);
     }
+    const accepted = "Stalwart accepted the approved unsubscribe message.";
+    let recovered = result.recovered || draft.recovered;
+    try {
+      recovered = (await fileAs(binding, draft.id, approved.sentId, false)).recovered || recovered;
+    } catch (error) {
+      return report(`${accepted} Its copy is still in Drafts; it does not need to be sent again. ${error.message}`, recovered);
+    }
+    return report(`${accepted} A copy is in Sent.`, recovered);
   });

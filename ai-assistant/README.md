@@ -66,9 +66,9 @@ folder Projects and move all mail from Acme there").
 | Contacts | address books, search, full vCard, mailing lists | add, update, delete (always asks), create lists, add/remove members |
 | Calendar | calendars, events, tasks | add events and tasks, change them (times, place, notes, done), delete (always asks) |
 | Thunderbird | | open a message, show a folder, open the address book |
-| JMAP mail | scheduled messages | schedule a saved draft or cancel it, empty Trash or Junk, unsubscribe from a mailing list, answer an invitation (all always ask) |
+| JMAP mail | scheduled messages | schedule a saved draft (not with Bcc) or cancel it, empty Trash or Junk (500 messages at a time), unsubscribe from a mailing list, answer an invitation (all always ask) |
 | JMAP settings | filter rules, vacation reply, masked addresses | add, edit, switch, move and remove filter rules, set the vacation reply, manage masked addresses (all always ask) |
-| JMAP files | list, find, read text files | create a folder, rename, move; create a text file, save an attachment, delete (these three always ask) |
+| JMAP files | list, find, read text files | create a folder, rename, move (asks when the destination is shared); create a text file, save an attachment, delete (these three always ask) |
 | JMAP contacts | find duplicates | merge duplicates, import vCards from an attachment (both always ask) |
 | JMAP directly | accounts and capabilities, selected read calls | upload text as a temporary blob; there are no direct write calls |
 

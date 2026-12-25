@@ -4,6 +4,14 @@
     "description": "JMAP access through Thunderbird's own JMAP sessions (thunderbird-jmap build).",
     "functions": [
       {
+        "name": "messageEmailId",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          {"name":"messageId","type":"integer"}
+        ]
+      },
+      {
         "name": "validateRaw",
         "type": "function",
         "async": true,

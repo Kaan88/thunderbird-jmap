@@ -47,7 +47,12 @@ const noWrite = new Set([
   "accountNotFound", "accountNotSupportedByMethod", "accountReadOnly",
   "requestTooLarge", "stateMismatch", "serverUnavailable",
 ]);
-class Refused extends Error {}
+class Refused extends Error {
+  constructor(message, type) {
+    super(message);
+    this.type = type;
+  }
+}
 export async function call(binding, method, args) {
   const response = await api().featureCall(binding, method, args);
   if (response?.error) {
@@ -55,7 +60,7 @@ export async function call(binding, method, args) {
     const message = type == "stateMismatch"
       ? "The target changed on the server. This step was not done."
       : `The server reported ${JSON.stringify(type)}.`;
-    throw noWrite.has(type) ? new Refused(message) : new Error(message);
+    throw noWrite.has(type) ? new Refused(message, type) : new Error(message);
   }
   requireThat(response?.value && typeof response.value == "object", "Malformed JMAP response.");
   return response.value;
@@ -69,13 +74,13 @@ export async function get(binding, type, ids = null, args = {}) {
 }
 // Bounded, consistent enumeration. Refuse a destructive action instead of
 // silently working on only the first page or on a mix of two versions.
-export async function scan(binding, type, filter, max = 1000) {
+export async function scan(binding, type, filter, max = 5000) {
   const { state } = await get(binding, type, []);
   const ids = [];
   const seen = new Set();
   let queryState;
   for (;;) {
-    const result = await call(binding, type + "/query", { position: ids.length, limit: 50, ...(filter ? { filter } : {}) });
+    const result = await call(binding, type + "/query", { position: ids.length, limit: 200, ...(filter ? { filter } : {}) });
     requireThat(Array.isArray(result.ids) && result.position == ids.length &&
       typeof result.queryState == "string" && (!queryState || result.queryState === queryState),
     `The ${type} query changed while reading.`);
@@ -89,8 +94,8 @@ export async function scan(binding, type, filter, max = 1000) {
     requireThat(ids.length <= max, `More than ${max} ${type} results. Narrow the request or use Thunderbird directly.`);
   }
   const list = [];
-  for (let i = 0; i < ids.length; i += 50) {
-    const batch = ids.slice(i, i + 50);
+  for (let i = 0; i < ids.length; i += 200) {
+    const batch = ids.slice(i, i + 200);
     const rows = await get(binding, type, batch);
     requireThat(rows.state === state && rows.list.length === batch.length,
       `The ${type} list changed while reading.`);
@@ -115,24 +120,72 @@ export async function upload(binding, text, type) {
   return result.blobId;
 }
 
-// Submit a single identifiable mutation. A missing, malformed or ambiguous
+/**
+ * Runs a write that does not depend on other objects of its type. Unrelated
+ * changes, such as new mail, move the account's state: the server then refuses
+ * without doing anything, so reading the state again and repeating is safe.
+ */
+export async function fresh(binding, type, write) {
+  for (let left = 3; ; left--) {
+    const { state } = await get(binding, type, []);
+    try {
+      return await write(state);
+    } catch (error) {
+      if (error.type != "stateMismatch" || left <= 1) throw error;
+    }
+  }
+}
+
+/** A UTC time as the user reads it, with the name of the time zone. */
+export const localTime = value => value
+  ? new Date(value).toLocaleString("en-GB", { dateStyle: "full", timeStyle: "long" }) : null;
+
+/** The JMAP id for a Thunderbird message number, or the id that was given. */
+export async function emailIdOf(binding, args) {
+  if (args.messageId == null) {
+    requireThat(typeof args.emailId == "string" && args.emailId, "Give the messageId of the message.");
+    return args.emailId;
+  }
+  const found = await api().messageEmailId(args.messageId);
+  requireThat(found.server === binding.server && found.emailId, "That message is not from the selected JMAP account.");
+  return found.emailId;
+}
+export const messageRef = {
+  messageId: { type: "integer", description: "Message number, as the mail tools give it." },
+  emailId: str("JMAP Email id, only when there is no message number."),
+};
+export const attachmentRef = {
+  attachment: str("Attachment name, as read_message gives it."),
+  partId: str("Attachment partId from JMAP Email/get, when names are not unique."),
+};
+export function attachmentOf(message, args) {
+  requireThat(args.partId || args.attachment, "Name the attachment.");
+  const matches = (message.attachments ?? []).filter(x => args.partId ? x.partId === args.partId : x.name === args.attachment);
+  requireThat(matches.length == 1 && matches[0].blobId, "No unique attachment matches.");
+  return matches[0];
+}
+
+// Submit a single identifiable mutation, or the same one for a list of ids. A missing, malformed or ambiguous
 // acknowledgement is followed by a fresh read, never a repeat of the write.
 export async function set(binding, type, state, kind, id, value, verify, extra = {}) {
   requireThat(typeof state == "string" && state, "The server provided no version. Nothing was done.");
   let result, acknowledged = false;
+  const ids = [].concat(id);
   try {
     const importing = type == "Email/import" && kind == "create";
     result = await call(binding, importing ? type : type + "/set", {
       ...extra, ifInState: state,
-      [importing ? "emails" : kind]: kind == "destroy" ? [id] : { [id]: value },
+      [importing ? "emails" : kind]: kind == "destroy" ? ids : Object.fromEntries(ids.map(x => [x, value])),
     });
-    const rejected = result[{ create: "notCreated", update: "notUpdated", destroy: "notDestroyed" }[kind]]?.[id];
+    // In a group some may have succeeded: the read-back below tells.
+    const rejected = ids.length == 1 &&
+      result[{ create: "notCreated", update: "notUpdated", destroy: "notDestroyed" }[kind]]?.[ids[0]];
     if (rejected && !["serverFail", "serverPartialFail"].includes(rejected.type)) {
-      throw new Refused(`The server refused this step: ${JSON.stringify(rejected.type)}.`);
+      throw new Refused(`The server refused this step: ${JSON.stringify(rejected.type)}.`, rejected.type);
     }
-    acknowledged = kind == "create" ? !!result.created?.[id]?.id
-      : kind == "update" ? Object.hasOwn(result.updated ?? {}, id)
-      : result.destroyed?.includes(id);
+    acknowledged = ids.every(x => kind == "create" ? !!result.created?.[x]?.id
+      : kind == "update" ? Object.hasOwn(result.updated ?? {}, x)
+      : result.destroyed?.includes(x));
   } catch (error) {
     if (error instanceof Refused) throw error;
   }
@@ -182,7 +235,9 @@ export function action(name, description, risk, feature, properties, required, p
         "The approval would be too large to show in full. Narrow the request.");
       a.$review = { binding, nonce, approved };
     },
-    describe: a => description + " Account: " + label(a.$review.binding),
+    describe: a => [description, a.$review.approved.summary, "Account: " + label(a.$review.binding)].filter(Boolean).join(" "),
+    // Asks in Automatic mode too when the plan says so.
+    mustAsk: a => !!a.$review.approved.mustAsk,
     details: a => details(a.$review.approved.show),
     async run(a, ctx) {
       const controller = new AbortController();

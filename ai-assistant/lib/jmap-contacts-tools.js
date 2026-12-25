@@ -3,7 +3,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 import {
-  action, bind, call, equal, get, matched, one, read, report, requireThat,
+  action, attachmentOf, attachmentRef, bind, call, emailIdOf, equal, get, matched, messageRef, one, read, report, requireThat,
   scan, set, str, strings, textBlob,
 } from "./jmap-action.js";
 
@@ -14,18 +14,13 @@ const mapFields = new Set(["addressBookIds", "addresses", "anniversaries", "cryp
   "media", "nicknames", "notes", "onlineServices", "organizations", "personalInfo",
   "phones", "preferredContactLanguages", "speakToAs", "titles"]);
 const fields = card => Object.fromEntries(Object.entries(card ?? {}).filter(([k]) => !nonContent.has(k)));
-function parsedFields(card) {
-  // Stalwart includes the source VERSION in vCard conversion metadata but
-  // does not store it as a ContactCard field. Refuse other unmapped data
-  // before any create rather than silently dropping properties.
-  const converted = fields(card);
-  const legacy = converted.vCard;
-  requireThat(!legacy || Object.keys(legacy).every(k => k == "properties") &&
-    Array.isArray(legacy.properties) && legacy.properties.every(row =>
-      Array.isArray(row) && String(row[0]).toLowerCase() === "version"),
-  "This vCard has properties that the server did not convert; nothing was imported.");
-  delete converted.vCard;
-  return converted;
+function parsedFields(source) {
+  // Stalwart lists what it could not convert, and the source VERSION, under
+  // "vCard". It does not store that, so the approval has to name it.
+  const { vCard, ...card } = fields(source);
+  const lost = (Array.isArray(vCard?.properties) ? vCard.properties : [])
+    .map(row => String(Array.isArray(row) ? row[0] : row).toUpperCase()).filter(name => name != "VERSION");
+  return { card, lost };
 }
 const belongs = (c, id) => !!c.addressBookIds?.[id];
 function duplicateKeys(card) {
@@ -37,31 +32,63 @@ function duplicateKeys(card) {
   ];
   return [...new Set(groups.flatMap(([kind, values]) => values.filter(Boolean).map(value => kind + ":" + value)))];
 }
+/**
+ * Adds what the other cards have to the first one. Thunderbird numbers the
+ * entries of every card alike (e1, e2, …), so different entries under one key
+ * are normal: they get a new key.
+ */
 function mergeFields(cards) {
   const combined = new Map(Object.entries(fields(cards[0])));
+  const unused = [];
   for (const source of cards.slice(1)) {
-    for (const [name, value] of Object.entries(fields(source))) {
+    const renamed = new Map();
+    // Titles refer to organizations by key, so organizations come first.
+    const values = Object.entries(fields(source)).sort(([a], [b]) => (b == "organizations") - (a == "organizations"));
+    for (const [name, value] of values) {
       const previous = combined.get(name);
-      if (value == null || equal(previous, value)) continue;
-      if (previous == null) {
+      if (value == null || equal(previous, value) && name != "titles") continue;
+      if (name == "prodId" || name == "version") continue;
+      if (previous == null && !(name == "titles" && renamed.size)) {
         combined.set(name, value);
         continue;
       }
-      requireThat(mapFields.has(name) && previous && value && !Array.isArray(previous) &&
-        !Array.isArray(value) && typeof previous == "object" && typeof value == "object",
+      if (name == "name") {
+        // A contact has one name; the approval shows the one that goes.
+        unused.push({ name: value });
+        continue;
+      }
+      requireThat(mapFields.has(name) && !Array.isArray(previous) && !Array.isArray(value) &&
+        typeof (previous ?? {}) == "object" && typeof value == "object",
       `The duplicates disagree on ${JSON.stringify(name)}. Edit them first so the merge loses no field.`);
-      const entries = new Map(Object.entries(previous));
-      for (const [key, item] of Object.entries(value)) {
+      const entries = new Map(Object.entries(previous ?? {}));
+      for (const [key, original] of Object.entries(value)) {
+        const item = name == "titles" && renamed.has(original?.organizationId)
+          ? { ...original, organizationId: renamed.get(original.organizationId) } : original;
         if (entries.has(key) && equal(entries.get(key), item)) continue;
-        // Preserve JSContact member keys. Other fields (e.g. localizations
-        // and titles) may refer to them; renamed keys could lose meaning.
-        requireThat(!entries.has(key), `Contacts have different values under the same ${name} key. The assistant cannot merge them without loss.`);
-        entries.set(key, item);
+        if (typeof item != "object" || !item) {
+          requireThat(!entries.has(key), `The duplicates disagree on ${JSON.stringify(name)}. Edit them first so the merge loses no field.`);
+          entries.set(key, item);
+          continue;
+        }
+        const same = [...entries].find(([, x]) => equal(x, item));
+        if (same) {
+          if (name == "organizations") renamed.set(key, same[0]);
+          continue;
+        }
+        let free = key;
+        if (entries.has(key)) {
+          // Translations refer to entries by key.
+          requireThat(!cards.some(card => Object.keys(card.localizations ?? {}).length),
+            "These contacts have translated fields. Merge them in the address book.");
+          for (let i = 2; entries.has(free); i++) free = `${key}-${i}`;
+          if (name == "organizations") renamed.set(key, free);
+        }
+        entries.set(free, item);
       }
       combined.set(name, Object.fromEntries(entries));
     }
   }
-  return Object.fromEntries(combined);
+  return { merged: Object.fromEntries(combined), unused };
 }
 async function addressBook(binding, id) {
   const { list } = await get(binding, "AddressBook", [id]);
@@ -103,10 +130,13 @@ export const CONTACT_TOOLS = [
       const shared = duplicateKeys(keep);
       requireThat(cards.slice(1).every(c => duplicateKeys(c).some(key => shared.includes(key))),
         "Every source must share a name, email address or phone number with the retained contact.");
-      const merged = mergeFields(cards);
+      const everyone = (await scan(binding, "ContactCard")).list;
+      const groups = everyone.filter(c => cards.slice(1).some(s => s.uid && c.members?.[s.uid]));
+      requireThat(!groups.length, `A contact to be deleted belongs to the group ${JSON.stringify(groups[0]?.name?.full ?? groups[0]?.id)}. Take it out of the group first.`);
+      const { merged, unused } = mergeFields(cards);
       const patch = Object.fromEntries(Object.entries(merged).filter(([key, value]) => !equal(keep[key], value)));
       return { state, cards, merged, patch, show: {
-        retaining: keep, permanentlyDeletingAfterVerification: cards.slice(1),
+        retaining: keep, valuesNotKept: unused, permanentlyDeletingAfterVerification: cards.slice(1),
         exactRetainedContact: { id: keep.id, uid: keep.uid, ...merged },
       } };
     },
@@ -151,20 +181,19 @@ export const CONTACT_TOOLS = [
       return report(`Merged and verified contact ${JSON.stringify(keep.id)}; deleted ${JSON.stringify(deleted)}.`, recovered);
     }),
   action("import_vcard", "Import the shown vCards from a mail attachment into the selected JMAP address book.", "confirm", "contacts",
-    { bookId, emailId: str("JMAP Email id"), partId: str("Attachment partId from JMAP Email/get") },
-    ["bookId", "emailId", "partId"],
+    { bookId, ...messageRef, ...attachmentRef },
+    ["bookId"],
     async (binding, args, nonce) => {
       requireThat(binding.canParse, "This JMAP account does not advertise vCard parsing.");
       const book = await addressBook(binding, args.bookId);
       const mail = await bind(binding.server, "mail");
       requireThat(mail.id == binding.id && mail.identity == binding.identity, "The mail and contact accounts differ.");
-      const message = one((await get(mail, "Email", [args.emailId], {
+      const emailId = await emailIdOf(binding, args);
+      const message = one((await get(mail, "Email", [emailId], {
         properties: ["id", "blobId", "subject", "from", "attachments"],
-      })).list, args.emailId, "message");
-      const matches = (message.attachments ?? []).filter(x => x.partId === args.partId);
-      const attachment = matches[0];
-      requireThat(matches.length === 1 && attachment.blobId &&
-        (/^text\/(x-)?vcard(?:$|;)/i.test(attachment.type ?? "") || /\.vcf$/i.test(attachment.name ?? "")),
+      })).list, emailId, "message");
+      const attachment = attachmentOf(message, args);
+      requireThat((/^text\/(x-)?vcard(?:$|;)/i.test(attachment.type ?? "") || /\.vcf$/i.test(attachment.name ?? "")),
       "Select a vCard attachment.");
       const text = await textBlob(mail, attachment.blobId, 110000);
       const count = [...text.matchAll(/^BEGIN:VCARD\s*$/gim)].length;
@@ -176,10 +205,16 @@ export const CONTACT_TOOLS = [
       requireThat(!parsed.notParsable?.length && !parsed.notFound?.length && cards.length === count &&
         cards.every(c => c["@type"] == "Card" && !Object.keys(c.cryptoKeys ?? {}).length),
       "The server did not parse every vCard as a contact without encryption keys.");
-      const entries = cards.map((card, i) => ({ ...parsedFields(card), uid: `tb-import-${nonce}-${i + 1}`, addressBookIds: { [book.id]: true } }));
-      const { state } = await get(binding, "ContactCard", []);
+      // The server makes up a uid for a vCard without one, a new one each time.
+      const ownUids = [...text.matchAll(/^UID[;:]/gim)].length === count && new Set(cards.map(c => c.uid)).size === count;
+      const converted = cards.map(parsedFields);
+      const entries = converted.map(({ card }, i) => ({ ...card, uid: ownUids ? cards[i].uid : `tb-import-${nonce}-${i + 1}`, addressBookIds: { [book.id]: true } }));
+      const notImported = [...new Set(converted.flatMap(x => x.lost))];
+      const { state, list: known } = await scan(binding, "ContactCard");
+      const existing = known.find(c => entries.some(e => e.uid === c.uid));
+      requireThat(!existing, `This vCard is already in the address books as ${JSON.stringify(existing?.name?.full ?? existing?.id)}. Nothing was imported.`);
       return { state, entries, book, show: { book, message: { id: message.id, blobId: message.blobId, from: message.from, subject: message.subject },
-        attachment, exactAttachmentText: text, contactsToCreate: entries } };
+        attachment, vCardPropertiesNotImported: notImported, exactAttachmentText: text, contactsToCreate: entries } };
     },
     async (binding, plan, signal) => {
       let state = plan.state, recovered = false;

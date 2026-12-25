@@ -16,6 +16,8 @@ var { ExtensionUtils } = ChromeUtils.importESModule(
   "resource://gre/modules/ExtensionUtils.sys.mjs"
 );
 var { ExtensionError } = ExtensionUtils;
+// Experiment scripts run in a sandbox that has only a few globals.
+Cu.importGlobalProperties(["AbortController"]);
 var { MailServices } = ChromeUtils.importESModule(
   "resource:///modules/MailServices.sys.mjs"
 );
@@ -210,6 +212,7 @@ async function featureSession(binding) {
 
 this.aiJmap = class extends ExtensionCommon.ExtensionAPI {
   getAPI() {
+    const { extension } = this;
     return {
       aiJmap: {
         listAccounts: wrap(async () => {
@@ -277,6 +280,15 @@ this.aiJmap = class extends ExtensionCommon.ExtensionAPI {
             result.jmapAccountName = jmapAccount.name || "";
           }
           return result;
+        }),
+
+        // The JMAP id of a message the mail tools know by its number.
+        messageEmailId: wrap(async messageId => {
+          const hdr = extension.messageManager.get(messageId);
+          if (hdr?.folder?.server?.type != "jmap") {
+            throw new ExtensionError("That message is not in a JMAP account.");
+          }
+          return { server: hdr.folder.server.key, emailId: hdr.getStringProperty("jmapId") };
         }),
 
         validateRaw: wrap(async (calls, using) => validateRaw(calls, using)),

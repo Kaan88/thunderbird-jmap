@@ -3,7 +3,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 import {
-  action, api, bind, bool, call, equal, get, integer, matched, object, one,
+  action, api, bind, bool, call, equal, get, integer, localTime, matched, object, one,
   read, report, requiredText, requireThat, set, str, textBlob, upload,
 } from "./jmap-action.js";
 
@@ -25,10 +25,10 @@ async function listFilters(binding) {
       continue;
     }
     try {
-      const { model, includesManaged } = await inspectScript(binding, script);
+      const { text, model, includesManaged } = await inspectScript(binding, script);
       results.push({ ...script, includesManaged, ...(model
         ? { rules: model.meta.rules }
-        : { message: "Not a supported visual rules script; left alone." }) });
+        : { message: "Written by hand, so it cannot be edited here.", sieve: text.slice(0, 20000) }) });
     } catch {
       results.push({ ...script, message: "Script could not be opened; left alone." });
     }
@@ -53,7 +53,7 @@ function ruleChange(kind, ruleFields, required, description) {
       const rules = model.meta.rules;
       let previous, next;
       if (kind == "add") {
-        next = { ...args.rule, id: "bw-" + nonce };
+        next = { ...await withFolders(binding, args.rule), id: "bw-" + nonce };
         validateRule(next);
         rules.push(next);
       } else {
@@ -70,7 +70,7 @@ function ruleChange(kind, ruleFields, required, description) {
           next = previous;
         } else {
           if (kind == "enable") requireThat(typeof args.enabled == "boolean", "Give enabled as true or false.");
-          next = { ...previous, ...(kind == "edit" ? args.rule : { enabled: args.enabled }), id: previous.id };
+          next = { ...previous, ...(kind == "edit" ? await withFolders(binding, args.rule) : { enabled: args.enabled }), id: previous.id };
           validateRule(next);
           rules[i] = next;
         }
@@ -103,11 +103,35 @@ function ruleChange(kind, ruleFields, required, description) {
           const { list } = await get(binding, "SieveScript");
           const saved = list.find(s => s.name == plan.name && (!plan.script || s.id == id));
           const ok = saved && saved.isActive == (!plan.script || !!plan.script.isActive) &&
-            await scriptText(binding, saved) === plan.output;
+            sameText(await scriptText(binding, saved), plan.output);
           return { ok, observed: saved ?? null };
         }, plan.script ? {} : { onSuccessActivateScript: "#rules" });
       return report("Saved and verified the approved rules.", result.recovered);
     });
+}
+
+const sameText = (a, b) => a.replace(/\r\n/g, "\n").trim() === b.replace(/\r\n/g, "\n").trim();
+
+/** Finds the folders a new rule files into, so that it cannot name a wrong one. */
+async function withFolders(binding, rule) {
+  requireThat(rule && typeof rule == "object" && !Array.isArray(rule), "Give the rule.");
+  if (!Array.isArray(rule.actions) || !rule.actions.some(a => ["move", "copy"].includes(a?.type))) {
+    return rule;
+  }
+  const mail = await bind(binding.server, "mail");
+  requireThat(mail.identity == binding.identity && mail.id == binding.id, "The mail and Sieve accounts differ.");
+  const { list } = await get(mail, "Mailbox");
+  const path = box => {
+    const parent = box.parentId && list.find(x => x.id === box.parentId);
+    return parent ? `${path(parent)}/${box.name}` : box.name;
+  };
+  return { ...rule, actions: rule.actions.map(a => {
+    if (!["move", "copy"].includes(a?.type)) return a;
+    const found = list.filter(box => a.mailboxId ? box.id === a.mailboxId
+      : path(box).toLowerCase() === String(a.value ?? "").replace(/^\//, "").toLowerCase());
+    requireThat(found.length == 1, `No folder ${JSON.stringify(a.value ?? a.mailboxId)} on the server. Give its full path, such as "Work/Projects".`);
+    return { ...a, value: path(found[0]), mailboxId: found[0].id };
+  }) };
 }
 
 function validateRule(rule) {
@@ -117,6 +141,9 @@ function validateRule(rule) {
     Array.isArray(rule.conditions) && rule.conditions.length > 0 && rule.conditions.length <= 30 &&
     Array.isArray(rule.actions) && rule.actions.length > 0 && rule.actions.length <= 30,
   "A rule needs enabled, matchType (all/any), stopProcessing, conditions and actions.");
+  // An empty text would match every message.
+  requireThat(rule.conditions.every(c => c?.field == "all" || c?.comparator == "has_any" ||
+    [].concat(c?.value ?? "").every(v => String(v).trim())), "A condition needs a value to look for.");
 }
 
 const vacationFields = {
@@ -125,7 +152,7 @@ const vacationFields = {
   toDate: str("End as a UTC ISO timestamp or null"),
 };
 function normalizeDate(value) {
-  if (value == null) return null;
+  if (value == null || value === "") return null;
   requireThat(typeof value == "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(value) &&
     Number.isFinite(Date.parse(value)) && new Date(value).toISOString().replace(".000Z", "Z") == value,
   "Use a valid UTC time (YYYY-MM-DDTHH:MM:SSZ).");
@@ -152,7 +179,7 @@ async function vacationSieve(binding) {
 
 export const SETTINGS_TOOLS = [
   read("list_filters", "List visual Sieve rules and flag scripts that cannot be opened.", "sieve", {}, [], listFilters),
-  ruleChange("add", { rule: { ...object, description: "Rule: name, enabled, matchType (all/any), stopProcessing, conditions [{field,comparator,value}], actions [{type,value}]. Example: subject contains Reports, action mark_read. Other actions include star, move, copy, forward, discard and stop." } }, ["rule"], "Add a server-side filter rule."),
+  ruleChange("add", { rule: { ...object, description: "Rule: name, enabled, matchType (all/any), stopProcessing, conditions [{field,comparator,value}], actions [{type,value}]. Example: subject contains Reports, action mark_read. For move and copy the value is the full path of the folder, e.g. Work/Projects. Other actions include star, forward, discard and stop." } }, ["rule"], "Add a server-side filter rule."),
   ruleChange("edit", { id: ruleId, rule: { ...object, description: "Replacement fields (e.g. name, conditions or actions) of the selected rule." } }, ["id", "rule"], "Edit a server-side filter rule."),
   ruleChange("enable", { id: ruleId, enabled: bool }, ["id", "enabled"], "Switch a server-side filter rule on or off."),
   ruleChange("move", { id: ruleId, position: integer }, ["id", "position"], "Reorder a server-side filter rule."),
@@ -161,7 +188,6 @@ export const SETTINGS_TOOLS = [
   action("set_vacation", "Change the server's out-of-office reply.", "confirm", "vacationresponse", vacationFields, [],
     async (binding, args) => {
       const { state, before } = await vacation(binding);
-      const active = await vacationSieve(binding);
       const after = Object.fromEntries(Object.keys(vacationFields).map(key => [key, before[key] ?? null]));
       let changed = false;
       for (const key of Object.keys(vacationFields)) {
@@ -176,7 +202,12 @@ export const SETTINGS_TOOLS = [
       requireThat(changed, "No out-of-office change requested.");
       requireThat(!after.fromDate || !after.toDate || Date.parse(after.fromDate) < Date.parse(after.toDate),
         "The end of the reply period must be after its start.");
-      return { state, active, after, show: { before, after } };
+      // Switching the reply off cannot replace another script.
+      const active = after.isEnabled ? await vacationSieve(binding) : null;
+      const period = after.fromDate || after.toDate;
+      return { state, active, after,
+        summary: period ? `From ${localTime(after.fromDate) ?? "now"} to ${localTime(after.toDate) ?? "whenever it is switched off"}.` : undefined,
+        show: { before, after } };
     },
     async (binding, plan) => {
       const result = await set(binding, "VacationResponse", plan.state, "update", "singleton", plan.after,
