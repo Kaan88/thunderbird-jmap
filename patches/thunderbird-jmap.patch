@@ -927,10 +927,10 @@ index 8dd64538..a3a63375 100644
 +jmap-calendar-sync-before-move = Sync “{ $title }” before moving it to another calendar.
 diff --git a/calendar/providers/jmap/CalJmapCalendar.sys.mjs b/calendar/providers/jmap/CalJmapCalendar.sys.mjs
 new file mode 100644
-index 00000000..71c43dca
+index 00000000..b7b6f5f2
 --- /dev/null
 +++ b/calendar/providers/jmap/CalJmapCalendar.sys.mjs
-@@ -0,0 +1,2151 @@
+@@ -0,0 +1,2162 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -2432,9 +2432,20 @@ index 00000000..71c43dca
 +    if (!record.live && !isChange && record.ids.length && (await this.#attach(events, record))) {
 +      // A move can include an edit. Compare only against the source as
 +      // shown, never against what another client may have changed since.
-+      const before = record.added;
-+      if (before) {
-+        await this.#update(events, record, item, fromJSCalendar(before, this.superCalendar));
++      const before = record.added && fromJSCalendar(record.added, this.superCalendar);
++      if (before && Object.keys(toJSCalendarPatch(item, before)).length) {
++        try {
++          await this.#update(events, record, item, before);
++        } catch (error) {
++          if (error.type != "notFound") {
++            throw error;
++          }
++          // Membership was restored, but the event disappeared before
++          // the edit. Preserve the edit apart from any replacement.
++          this.#records.absent(record);
++          this.resetLog();
++          throw new UidConflictError(item.id, true);
++        }
 +      }
 +      item = this.#asShown(record.base, item);
 +    }
@@ -2630,7 +2641,7 @@ index 00000000..71c43dca
 +      }
 +      const names = Object.keys(patch);
 +      if (!names.length) {
-+        if (isLate) {
++        if (isLate || record.added) {
 +          // A sync may have skipped a newer version of this event, and the
 +          // server won't report it again.
 +          this.resetLog();
@@ -3405,10 +3416,10 @@ index 00000000..7bbe873f
 +};
 diff --git a/calendar/providers/jmap/JmapEventRecords.sys.mjs b/calendar/providers/jmap/JmapEventRecords.sys.mjs
 new file mode 100644
-index 00000000..0fd0a9d0
+index 00000000..a3652fd9
 --- /dev/null
 +++ b/calendar/providers/jmap/JmapEventRecords.sys.mjs
-@@ -0,0 +1,331 @@
+@@ -0,0 +1,333 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -3510,18 +3521,22 @@ index 00000000..0fd0a9d0
 +  wasReplaced(record) {
 +    // A UID can rule out a restore, never select its target. Even
 +    // deleting a replacement does not make the old transaction valid.
-+    if (record.ids.length) {
-+      for (const other of this.all()) {
-+        if (other.uid == record.uid && other.order > (record.order ?? 0)) {
-+          return true;
-+        }
++    if (record.order == this.#order) {
++      return false;
++    }
++    for (const other of this.all()) {
++      if (other.ids.length && other.uid == record.uid && other.order > (record.order ?? 0)) {
++        return true;
 +      }
 +    }
 +    return false;
 +  }
 +
 +  make(uid, notice = "invited", key = Services.uuid.generateUUID().toString()) {
-+    const record = { key, uid, ids: [], live: null, base: null, notice, pending: null };
++    // Order starts with the local identity. Even a creation that never
++    // learned its id can be superseded before the user presses Redo.
++    const order = ++this.#order;
++    const record = { key, uid, order, ids: [], live: null, base: null, notice, pending: null };
 +    this.save(record);
 +    return record;
 +  }
@@ -3547,8 +3562,6 @@ index 00000000..0fd0a9d0
 +    if (!record.ids.includes(js.id)) {
 +      record.ids.push(js.id);
 +    }
-+    // Order by first confirmed identity, including across cache reloads.
-+    record.order ??= ++this.#order;
 +    record.live = js.id;
 +    record.base = js;
 +    delete record.missed;
@@ -9936,10 +9949,10 @@ index 00000000..c9d023b6
 +});
 diff --git a/calendar/providers/jmap/test/test_jmapCalendarRandom.js b/calendar/providers/jmap/test/test_jmapCalendarRandom.js
 new file mode 100644
-index 00000000..af8d1d97
+index 00000000..3b0b1150
 --- /dev/null
 +++ b/calendar/providers/jmap/test/test_jmapCalendarRandom.js
-@@ -0,0 +1,2879 @@
+@@ -0,0 +1,2954 @@
 +/* Any copyright is dedicated to the Public Domain.
 + * http://creativecommons.org/publicdomain/zero/1.0/ */
 +
@@ -11593,6 +11606,81 @@ index 00000000..af8d1d97
 + * are written here, with the same checks as the random ones.
 + */
 +const ONCE_FAILED = {
++  // Seed 303306
++  redo_after_a_failed_deletion_fetches_the_note_skipped_during_sync: [
++    { t: "add", n: 1, uid: "u1", series: true, guests: false, silent: false, day: 14 },
++    { t: "add", n: 2, uid: "u2", series: true, guests: false, silent: false, day: 15 },
++    { t: "delete", uid: "u2" },
++    { t: "undo" },
++    { t: "offline" },
++    { t: "undo" },
++    { t: "undo" },
++    { t: "redo" },
++    { t: "fail" },
++    { t: "o-edit", uid: "u2", value: 4 },
++    { t: "online" },
++    { t: "sync" },
++    { t: "redo" },
++  ],
++  // Seed 329537
++  a_replacement_outlives_redo_of_an_unconfirmed_creation: [
++    { t: "lose" },
++    { t: "add", n: 1, uid: "u1", series: false, guests: true, silent: true, day: 15 },
++    { t: "meanwhile", when: "before", sync: false, action: { t: "o-replace", uid: "u1", n: 3 } },
++    { t: "delete", uid: "u1" },
++    { t: "add", n: 4, uid: "u4", series: true, guests: false, silent: false, day: 16 },
++    { t: "undo" },
++    { t: "add", n: 5, uid: "u5", series: false, guests: true, silent: true, day: 15 },
++    { t: "add", n: 6, uid: "u6", series: true, guests: true, silent: false, day: 9 },
++    { t: "undo" },
++    { t: "delete", uid: "u5" },
++    { t: "undo" },
++    { t: "undo" },
++    { t: "offline" },
++    { t: "undo" },
++    { t: "delete", uid: "u1" },
++    { t: "undo" },
++    { t: "redo" },
++    { t: "undo" },
++    { t: "redo" },
++    { t: "online" },
++    { t: "check" },
++    { t: "delete", uid: "u1" },
++    { t: "redo" },
++    { t: "undo" },
++    { t: "undo" },
++  ],
++  // Seed 372593
++  undo_of_a_later_delete_cannot_cancel_an_unrelated_creation: [
++    { t: "lose" },
++    { t: "add", n: 1, uid: "u1", series: false, guests: false, silent: false, day: 11 },
++    { t: "o-edit", uid: "u1", value: 2 },
++    { t: "undo" },
++    { t: "sync" },
++    { t: "delete", uid: "u1" },
++    { t: "lose" },
++    { t: "redo" },
++    { t: "undo" },
++    // Redo was refused. Undo now restored the event, which must be editable.
++    { t: "check" },
++    { t: "edit", uid: "u1", what: "title", value: 3 },
++  ],
++  // Seed 394190
++  replacement_during_reattachment_is_shown_after_playback: [
++    { t: "lose" },
++    { t: "fail" },
++    { t: "add", n: 1, uid: "u1", series: false, guests: false, silent: false, day: 9 },
++    { t: "sync" },
++    { t: "meanwhile", when: "after", sync: false, action: { t: "o-replace", uid: "u1", n: 2 } },
++    { t: "undo" },
++    { t: "offline" },
++    { t: "o-move", uid: "u1" },
++    { t: "add", n: 6, uid: "u6", series: true, guests: true, silent: true, day: 9 },
++    { t: "redo" },
++    { t: "fail" },
++    { t: "online" },
++    { t: "sync" },
++  ],
 +  // Seed 203996
 +  redo_a_silent_add_after_a_lost_title_edit: [
 +    { t: "add", n: 1, uid: "u1", series: false, guests: true, silent: true, day: 13 },
@@ -12821,10 +12909,10 @@ index 00000000..af8d1d97
 +});
 diff --git a/calendar/providers/jmap/test/test_jmapEventRecords.js b/calendar/providers/jmap/test/test_jmapEventRecords.js
 new file mode 100644
-index 00000000..7ad481e6
+index 00000000..9eb9ca24
 --- /dev/null
 +++ b/calendar/providers/jmap/test/test_jmapEventRecords.js
-@@ -0,0 +1,200 @@
+@@ -0,0 +1,202 @@
 +/* Any copyright is dedicated to the Public Domain.
 + * http://creativecommons.org/publicdomain/zero/1.0/ */
 +
@@ -12913,6 +13001,7 @@ index 00000000..7ad481e6
 +      change("copy", { create: { c1: { uid: "separate" } }, sendSchedulingMessages: false }, null);
 +      Assert.equal(record.live, "b");
 +      Assert.equal(storage.getAllMetaDataIds().length, 1);
++      const unanswered = store.make(record.uid);
 +      const replacement = store.make(record.uid);
 +      Assert.notEqual(replacement.key, key);
 +      Assert.ok(!replacement.ids.length);
@@ -12921,6 +13010,7 @@ index 00000000..7ad481e6
 +      store.live(replacement, { ...event, id: "c" });
 +      store.absent(replacement);
 +      read();
++      Assert.ok(store.wasReplaced(unanswered), "an unanswered creation is superseded too");
 +      Assert.ok(store.wasReplaced(record), "Undo cannot bring back the old event");
 +      Assert.ok(!store.wasReplaced(replacement), "the replacement can still be restored");
 +      Assert.equal(record.notice, "invited");
