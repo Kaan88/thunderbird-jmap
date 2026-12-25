@@ -75,9 +75,9 @@ jobs:
         run: |
           # Single-file xpcshell runs use a fixed profile under TMPDIR.
           pids=()
-          for ((first=RANDOM_FROM; first<=RANDOM_TO; first+=25000)); do
+          for ((first=RANDOM_FROM; first<=RANDOM_TO; first+=50000)); do
             dir="$(mktemp -d)"
-            TMPDIR="$dir" RANDOM_FROM="$first" RANDOM_TO="$((first+24999))" \
+            TMPDIR="$dir" RANDOM_FROM="$first" RANDOM_TO="$((first+49999))" \
               ci/build-and-test.sh random "$THUNDERBIRD" "$RUNNER_TEMP/tb" &
             pids+=("$!")
           done
@@ -87,8 +87,8 @@ jobs:
           done
           exit "$failed"
         env:
-          RANDOM_FROM: "300001"
-          RANDOM_TO: "400000"
+          RANDOM_FROM: "400001"
+          RANDOM_TO: "500000"
       - name: Upload the logs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

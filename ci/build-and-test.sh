@@ -191,14 +191,14 @@ case "$stage" in
 
   random)
     failed=0
-    for ((from = ${RANDOM_FROM:-1}; from <= ${RANDOM_TO:-10000}; from += 1000)); do
-      seeds="$from-$((from + 999))"
+    for ((from = ${RANDOM_FROM:-1}; from <= ${RANDOM_TO:-10000}; from += 500)); do
+      seeds="$from-$((from + 499))"
       log="$work/random-$seeds.log"
       code=0
       JMAP_RANDOM_SEEDS="$seeds" mach xpcshell-test \
         comm/calendar/providers/jmap/test/test_jmapCalendarRandom.js >"$log" 2>&1 || code=$?
       grep -oE 'RANDOM-(KIND|SUMMARY)[^"]*' "$log" | sort -u || true
-      if [ "$code" != 0 ] || ! grep -q "RANDOM-SUMMARY seeds $seeds: 1000 sequences, 0 failed" "$log"; then
+      if [ "$code" != 0 ] || ! grep -q "RANDOM-SUMMARY seeds $seeds: 500 sequences, 0 failed" "$log"; then
         echo "FAILED: seeds $seeds"
         failed=1
       fi
