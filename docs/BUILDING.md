@@ -2,7 +2,8 @@
 
 ## Where the code lives
 
-`patches/thunderbird-jmap.patch` holds the JMAP code. After it is applied, look in `comm/`:
+`patches/thunderbird-jmap.patch` holds the JMAP code and the app icon
+(`mail/branding/jmap`). Make it with `git diff --binary`. After it is applied, look in `comm/`:
 
 - `mailnews/protocols/jmap/`: protocol layer (JS) and folder/server classes (C++)
 - `mail/components/accountcreation/modules/JmapDiscovery.sys.mjs`: setup discovery
