@@ -379,7 +379,7 @@ index 47775056..3f05a256 100644
 +  },
  };
 diff --git a/calendar/base/src/CalCachedCalendar.sys.mjs b/calendar/base/src/CalCachedCalendar.sys.mjs
-index a05b0ce1..ee8bc5a9 100644
+index a05b0ce1..2319df9d 100644
 --- a/calendar/base/src/CalCachedCalendar.sys.mjs
 +++ b/calendar/base/src/CalCachedCalendar.sys.mjs
 @@ -122,6 +122,10 @@ export function calCachedCalendar(uncachedCalendar) {
@@ -393,7 +393,7 @@ index a05b0ce1..ee8bc5a9 100644
  }
  
  calCachedCalendar.prototype = {
-@@ -271,13 +275,59 @@ calCachedCalendar.prototype = {
+@@ -271,13 +275,60 @@ calCachedCalendar.prototype = {
      }
    },
  
@@ -418,9 +418,10 @@ index a05b0ce1..ee8bc5a9 100644
    },
 +
 +  /**
-+   * Run something that sends or replaces the offline change of an item. One at
-+   * a time per item: when the item is changed again while its last change is
-+   * being sent, the new change must not be marked as sent as well.
++   * Run something that changes an item, here or on the server. One at a time
++   * per item: when the item is changed again while its last change is being
++   * sent, the new change must not be marked as sent as well, and the answer to
++   * the last one must not be stored over it.
 +   *
 +   * Only for a provider that asks for it ("cache.oneChangeAtATime"), and
 +   * whose changes always end. Some providers never answer in some cases; with
@@ -454,7 +455,7 @@ index a05b0ce1..ee8bc5a9 100644
    async _doSynchronize() {
      const clearPending = () => {
        this.mPendingSync = null;
-@@ -476,6 +526,10 @@ calCachedCalendar.prototype = {
+@@ -476,6 +527,10 @@ calCachedCalendar.prototype = {
     *   `calIChangeLog` interface.
     */
    async playbackOfflineItems(aPlaybackType) {
@@ -465,7 +466,7 @@ index a05b0ce1..ee8bc5a9 100644
      const self = this;
      const offlineStorage = this.mCachedCalendar.QueryInterface(Ci.calIOfflineStorage);
  
-@@ -526,63 +580,83 @@ calCachedCalendar.prototype = {
+@@ -526,63 +581,83 @@ calCachedCalendar.prototype = {
          }
        } else {
          // perform operation on the next offline item in the queue
@@ -494,13 +495,7 @@ index a05b0ce1..ee8bc5a9 100644
 -            self.mCachedCalendar.deleteItem(item);
 -          } else {
 -            offlineStorage.resetItemOfflineFlag(item);
-+        const { id } = itemQueue.pop();
-+        await self._withOfflineLock(id, async () => {
-+          // It may have been changed again since the queue was read.
-+          const item = await self.mCachedCalendar.getItem(id);
-+          if (item && (await self.mCachedCalendar.getItemOfflineFlag(item)) == aPlaybackType) {
-+            await playItem(item);
-           }
+-          }
 -        } else if (
 -          aPlaybackType == Ci.calIChangeLog.OFFLINE_FLAG_CREATED_RECORD &&
 -          error.result == Ci.calIErrors.UID_CONFLICT
@@ -510,7 +505,13 @@ index a05b0ce1..ee8bc5a9 100644
 -          // response onto the server's copy once the next sync has fetched it.
 -          if (!self.mPendingUidConflicts.some(pending => pending.id == item.id)) {
 -            self.mPendingUidConflicts.push(item);
--          }
++        const { id } = itemQueue.pop();
++        await self._withOfflineLock(id, async () => {
++          // It may have been changed again since the queue was read.
++          const item = await self.mCachedCalendar.getItem(id);
++          if (item && (await self.mCachedCalendar.getItemOfflineFlag(item)) == aPlaybackType) {
++            await playItem(item);
+           }
 -          offlineStorage.resetItemOfflineFlag(item);
 -        } else {
 -          // If the playback action could not be performed, then there
@@ -599,69 +600,130 @@ index a05b0ce1..ee8bc5a9 100644
      itemQueue = itemQueue.concat(
        await this.mCachedCalendar.getItemsAsArray(
          Ci.calICalendar.ITEM_FILTER_ALL_ITEMS | filter,
-@@ -631,6 +705,11 @@ calCachedCalendar.prototype = {
+@@ -631,6 +706,18 @@ calCachedCalendar.prototype = {
            this.mPendingUidConflicts.push(offlineItem);
            continue;
          }
 +        // The same UID and SEQUENCE can be used by a replacement. An
 +        // answer to the old invitation must never go to the new one.
-+        if (await this.mUncachedCalendar.wrappedJSObject?.hasOtherEventNow?.(offlineItem)) {
++        const provider = this.mUncachedCalendar.wrappedJSObject;
++        if (
++          (await provider?.hasOtherEventNow?.(offlineItem)) &&
++          !provider.isSameInvitation?.(offlineItem, serverItem)
++        ) {
++          lazy.log.warn(
++            `[calCachedCalendar] discarding offline response for ${offlineItem.id}, the server has another event`
++          );
 +          continue;
 +        }
          let attendee = cal.itip.getInvitedAttendee(serverItem, this);
          if (!attendee || attendee.participationStatus == partStat) {
            continue;
-@@ -752,7 +831,7 @@ calCachedCalendar.prototype = {
-     return new Promise((resolve, reject) => {
-       this.doAdoptItem(item, (calendar, status, opType, id, detail) => {
-         if (!Components.isSuccessCode(status)) {
+@@ -749,14 +836,18 @@ calCachedCalendar.prototype = {
+   },
+ 
+   async adoptItem(item) {
+-    return new Promise((resolve, reject) => {
+-      this.doAdoptItem(item, (calendar, status, opType, id, detail) => {
+-        if (!Components.isSuccessCode(status)) {
 -          return reject(new Components.Exception(detail, status));
-+          return reject(detail?.result == status ? detail : new Components.Exception(detail, status));
-         }
-         return resolve(detail);
+-        }
+-        return resolve(detail);
++    const adopt = () =>
++      new Promise((resolve, reject) => {
++        this.doAdoptItem(item, (calendar, status, opType, id, detail) => {
++          if (!Components.isSuccessCode(status)) {
++            return reject(
++              detail?.result == status ? detail : new Components.Exception(detail, status)
++            );
++          }
++          return resolve(detail);
++        });
        });
-@@ -860,16 +939,36 @@ calCachedCalendar.prototype = {
+-    });
++    return item.id ? this._withOfflineLock(item.id, adopt) : adopt();
+   },
+ 
+   /**
+@@ -805,7 +896,7 @@ calCachedCalendar.prototype = {
+ 
+     if (this.offline) {
+       // If we are offline, don't even try to add the item
+-      this.adoptOfflineItem(item).then(onSuccess, onError);
++      this._adoptOfflineItem(item).then(onSuccess, onError);
+     } else {
+       // Otherwise ask the provider to add the item now.
+ 
+@@ -824,7 +915,7 @@ calCachedCalendar.prototype = {
+           lazy.log.debug(
+             `[calCachedCalendar] Calendar ${calendar.name}' is unavailable, adding item offline`
+           );
+-          await this.adoptOfflineItem(item).then(onSuccess, onError);
++          await this._adoptOfflineItem(item).then(onSuccess, onError);
+         } else if (Components.isSuccessCode(status)) {
+           // On success, add the item to the cache.
+           await this.mCachedCalendar.addItem(detail).then(onSuccess, onError);
+@@ -860,20 +951,49 @@ calCachedCalendar.prototype = {
     * @returns {calIItem}
     */
    async adoptOfflineItem(item) {
 -    const adoptedItem = await this.mCachedCalendar.adoptItem(item);
 -    await this.mCachedCalendar.QueryInterface(Ci.calIOfflineStorage).addOfflineItem(adoptedItem);
--    return adoptedItem;
-+    const adopt = async () => {
-+      // Lets the provider refuse an item, as adding it replaces one with the
-+      // same id. A provider can also say that the item is one whose deletion
-+      // here was never sent (Undo): then it gives the item as it was, which
-+      // is no new one, and says whether a change of it is still to be sent.
-+      const undeleted = await this.mUncachedCalendar.wrappedJSObject?.onOfflineAdd?.(item);
-+      this._countOfflineChange(item.id);
-+      const offlineStorage = this.mCachedCalendar.QueryInterface(Ci.calIOfflineStorage);
-+      if (undeleted && !undeleted.isNew) {
-+        const restoredItem = await this.mCachedCalendar.adoptItem(undeleted.item.clone());
-+        if (undeleted.isModified) {
-+          await offlineStorage.modifyOfflineItem(restoredItem);
-+        }
-+        return restoredItem;
-+      }
-+      // A provider can also give the item to store instead (`isNew`).
-+      const adoptedItem = await this.mCachedCalendar.adoptItem(undeleted?.item ?? item);
-+      await offlineStorage.addOfflineItem(adoptedItem);
-+      return adoptedItem;
-+    };
 +    // Undo adds a deleted item again. Not while its deletion is being sent:
 +    // the end of that would remove the new one as well.
++    const adopt = () => this._adoptOfflineItem(item);
 +    return item.id ? this._withOfflineLock(item.id, adopt) : adopt();
++  },
++
++  /** For a caller that has the lock of the item already. */
++  async _adoptOfflineItem(item) {
++    // Lets the provider refuse an item, as adding it replaces one with the
++    // same id. A provider can also say that the item is one whose deletion
++    // here was never sent (Undo): then it gives the item as it was, which
++    // is no new one, and says whether a change of it is still to be sent.
++    const undeleted = await this.mUncachedCalendar.wrappedJSObject?.onOfflineAdd?.(item);
++    this._countOfflineChange(item.id);
++    const offlineStorage = this.mCachedCalendar.QueryInterface(Ci.calIOfflineStorage);
++    if (undeleted && !undeleted.isNew) {
++      const restoredItem = await this.mCachedCalendar.adoptItem(undeleted.item.clone());
++      if (undeleted.isModified) {
++        await offlineStorage.modifyOfflineItem(restoredItem);
++      }
++      return restoredItem;
++    }
++    // A provider can also give the item to store instead (`isNew`).
++    const adoptedItem = await this.mCachedCalendar.adoptItem(undeleted?.item ?? item);
++    await offlineStorage.addOfflineItem(adoptedItem);
+     return adoptedItem;
    },
  
    async modifyItem(newItem, oldItem) {
-     return new Promise((resolve, reject) => {
-       this.doModifyItem(newItem, oldItem, (calendar, status, opType, id, detail) => {
-         if (!Components.isSuccessCode(status)) {
+-    return new Promise((resolve, reject) => {
+-      this.doModifyItem(newItem, oldItem, (calendar, status, opType, id, detail) => {
+-        if (!Components.isSuccessCode(status)) {
 -          return reject(new Components.Exception(detail, status));
-+          return reject(detail?.result == status ? detail : new Components.Exception(detail, status));
-         }
-         return resolve(detail);
-       });
-@@ -912,7 +1011,7 @@ calCachedCalendar.prototype = {
+-        }
+-        return resolve(detail);
+-      });
+-    });
++    return this._withOfflineLock(
++      newItem.id,
++      () =>
++        new Promise((resolve, reject) => {
++          this.doModifyItem(newItem, oldItem, (calendar, status, opType, id, detail) => {
++            if (!Components.isSuccessCode(status)) {
++              return reject(
++                detail?.result == status ? detail : new Components.Exception(detail, status)
++              );
++            }
++            return resolve(detail);
++          });
++        })
++    );
+   },
+ 
+   /**
+@@ -912,7 +1032,7 @@ calCachedCalendar.prototype = {
      // so this modifyItem() call returns first. This is a needed hack to keep the
      // cached calendar's "onModifyItem" event firing before the endBatch() call of
      // the uncached calendar.
@@ -670,9 +732,12 @@ index a05b0ce1..ee8bc5a9 100644
        // Returned Promise only available through wrappedJSObject.
        if (isUnavailableCode(status)) {
          // The item couldn't be modified at the (remote) location,
-@@ -925,8 +1024,12 @@ calCachedCalendar.prototype = {
+@@ -923,10 +1043,14 @@ calCachedCalendar.prototype = {
+             calendar.name +
+             " is unavailable, modifying item offline"
          );
-         await this.modifyOfflineItem(newItem, oldItem).then(onSuccess, onError);
+-        await this.modifyOfflineItem(newItem, oldItem).then(onSuccess, onError);
++        await this._modifyOfflineItem(newItem, oldItem).then(onSuccess, onError);
        } else if (Components.isSuccessCode(status)) {
 -        // On success, modify the item in the cache
 -        await this.mCachedCalendar.modifyItem(detail, oldItem).then(onSuccess, onError);
@@ -685,35 +750,82 @@ index a05b0ce1..ee8bc5a9 100644
        } else {
          // This happens on error, forward the error through the listener
          listener(this, status, opType, id, detail);
-@@ -977,11 +1080,22 @@ calCachedCalendar.prototype = {
+@@ -937,7 +1061,7 @@ calCachedCalendar.prototype = {
+     // already an offline item or not.
+     if (this.offline) {
+       // If we are offline, don't even try to modify the item
+-      this.modifyOfflineItem(newItem, oldItem).then(onSuccess, onError);
++      this._modifyOfflineItem(newItem, oldItem).then(onSuccess, onError);
+     } else {
+       // Otherwise, get the item flags and further process the item.
+       this.mCachedCalendar.getItemOfflineFlag(oldItem).then(offline_flag => {
+@@ -946,7 +1070,7 @@ calCachedCalendar.prototype = {
+           offline_flag == Ci.calIChangeLog.OFFLINE_FLAG_MODIFIED_RECORD
+         ) {
+           // The item is already offline, just modify it in the cache
+-          this.modifyOfflineItem(newItem, oldItem).then(onSuccess, onError);
++          this._modifyOfflineItem(newItem, oldItem).then(onSuccess, onError);
+         } else {
+           // Not an offline item, attempt to modify using provider
+ 
+@@ -965,7 +1089,7 @@ calCachedCalendar.prototype = {
+             );
+           });
+         }
+-      });
++      }, onError);
+     }
+   },
+ 
+@@ -977,19 +1101,37 @@ calCachedCalendar.prototype = {
     * @returns {calIItem}
     */
    async modifyOfflineItem(newItem, oldItem) {
 -    const modifiedItem = await this.mCachedCalendar.modifyItem(newItem, oldItem);
--    await this.mCachedCalendar
--      .QueryInterface(Ci.calIOfflineStorage)
--      .modifyOfflineItem(modifiedItem);
++    return this._withOfflineLock(newItem.id, () => this._modifyOfflineItem(newItem, oldItem));
++  },
++
++  /** For a caller that has the lock of the item already. */
++  async _modifyOfflineItem(newItem, oldItem) {
++    // Lets the provider keep the version from before the change, refuse an
++    // item that is not the one in the cache, or give the item to store.
++    const instead = await this.mUncachedCalendar.wrappedJSObject?.onOfflineModify?.(
++      newItem,
++      oldItem
++    );
++    this._countOfflineChange(newItem.id);
++    const modifiedItem = await this.mCachedCalendar.modifyItem(instead ?? newItem, oldItem);
+     await this.mCachedCalendar
+       .QueryInterface(Ci.calIOfflineStorage)
+       .modifyOfflineItem(modifiedItem);
 -    return modifiedItem;
-+    return this._withOfflineLock(newItem.id, async () => {
-+      // Lets the provider keep the version from before the change, refuse an
-+      // item that is not the one in the cache, or give the item to store.
-+      const instead = await this.mUncachedCalendar.wrappedJSObject?.onOfflineModify?.(
-+        newItem,
-+        oldItem
-+      );
-+      this._countOfflineChange(newItem.id);
-+      const modifiedItem = await this.mCachedCalendar.modifyItem(instead ?? newItem, oldItem);
-+      await this.mCachedCalendar
-+        .QueryInterface(Ci.calIOfflineStorage)
-+        .modifyOfflineItem(modifiedItem);
-+      // An item the provider had stored instead is not what the caller
-+      // changed: Undo and Redo go on with their own items.
-+      return instead ? newItem : modifiedItem;
-+    });
++    // An item the provider had stored instead is not what the caller
++    // changed: Undo and Redo go on with their own items.
++    return instead ? newItem : modifiedItem;
    },
  
    async deleteItem(item) {
-@@ -1006,6 +1120,13 @@ calCachedCalendar.prototype = {
++    return this._withOfflineLock(item.id, () => this._deleteItem(item));
++  },
++
++  async _deleteItem(item) {
+     // First of all, we should find out if the item to delete is
+     // already an offline item or not.
+     if (this.offline) {
+       // If we are offline, don't even try to delete the item
+-      await this.deleteOfflineItem(item);
++      await this._deleteOfflineItem(item);
+     } else {
+       // Otherwise, get the item flags, the listener will further
+       // process the item.
+@@ -1000,12 +1142,19 @@ calCachedCalendar.prototype = {
+       ) {
+         // The item is already offline, just mark it deleted it in
+         // the cache
+-        await this.deleteOfflineItem(item);
++        await this._deleteOfflineItem(item);
+       } else {
+         try {
            // Not an offline item, attempt to delete using provider
            await this.mUncachedCalendar.deleteItem(item);
  
@@ -727,29 +839,35 @@ index a05b0ce1..ee8bc5a9 100644
            // On success, delete the item from the cache
            await this.mCachedCalendar.deleteItem(item);
  
-@@ -1026,6 +1147,9 @@ calCachedCalendar.prototype = {
+@@ -1025,7 +1174,10 @@ calCachedCalendar.prototype = {
+                 item.calendar.name +
                  " is unavailable, deleting item offline"
              );
-             await this.deleteOfflineItem(item);
+-            await this.deleteOfflineItem(item);
++            await this._deleteOfflineItem(item);
 +          } else {
 +            // The server refused it, so the item is still there.
 +            throw e;
            }
          }
        }
-@@ -1034,7 +1158,14 @@ calCachedCalendar.prototype = {
+@@ -1033,8 +1185,18 @@ calCachedCalendar.prototype = {
+   },
  
    async deleteOfflineItem(item) {
++    return this._withOfflineLock(item.id, () => this._deleteOfflineItem(item));
++  },
++
++  /** For a caller that has the lock of the item already. */
++  async _deleteOfflineItem(item) {
      /* We do not delete the item from the cache, as we will need it when reconciling the cache content and the server content. */
 -    return this.mCachedCalendar.QueryInterface(Ci.calIOfflineStorage).deleteOfflineItem(item);
-+    return this._withOfflineLock(item.id, async () => {
-+      // Lets the provider refuse an item that is not the one in the cache.
-+      if ((await this.mUncachedCalendar.wrappedJSObject?.onOfflineDelete?.(item)) === false) {
-+        return;
-+      }
-+      this._countOfflineChange(item.id);
-+      return this.mCachedCalendar.QueryInterface(Ci.calIOfflineStorage).deleteOfflineItem(item);
-+    });
++    // Lets the provider refuse an item that is not the one in the cache.
++    if ((await this.mUncachedCalendar.wrappedJSObject?.onOfflineDelete?.(item)) === false) {
++      return;
++    }
++    this._countOfflineChange(item.id);
++    await this.mCachedCalendar.QueryInterface(Ci.calIOfflineStorage).deleteOfflineItem(item);
    },
  };
  (function () {
@@ -927,10 +1045,10 @@ index 8dd64538..a3a63375 100644
 +jmap-calendar-sync-before-move = Sync “{ $title }” before moving it to another calendar.
 diff --git a/calendar/providers/jmap/CalJmapCalendar.sys.mjs b/calendar/providers/jmap/CalJmapCalendar.sys.mjs
 new file mode 100644
-index 00000000..5b3c8224
+index 00000000..6331723c
 --- /dev/null
 +++ b/calendar/providers/jmap/CalJmapCalendar.sys.mjs
-@@ -0,0 +1,2165 @@
+@@ -0,0 +1,2307 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -995,7 +1113,10 @@ index 00000000..5b3c8224
 +
 +const STATE_METADATA_KEY = "jmap-calendarevent-state";
 +const VERSION_METADATA_KEY = "jmap-cache-version";
-+const CACHE_VERSION = "2";
++// The versions before 3 kept what is in the records now under other names. They
++// find another version than theirs, and then read everything again.
++const CACHE_VERSION = "3";
++const VERSION_WITHOUT_RECORDS = "2";
 +const UNNOTIFIED_PROPERTY = "X-MOZ-JMAP-UNNOTIFIED";
 +
 +/** How often to send a change again when the server's data changed meanwhile. */
@@ -1224,8 +1345,12 @@ index 00000000..5b3c8224
 +  #records = new JmapEventRecords();
 +  #syncsDone = 0;
 +  // Only a guard against re-entrant push during /set. The request itself
-+  // is already durable, so a new provider can recover without this set.
++  // is already durable, so a new provider can recover without this map. By
++  // UID, the id of the event that is being removed, or null for another write.
 +  #writing = new Map();
++  // The same for what was written since the running sync began to read. What it
++  // has read of these can be older than what is stored.
++  #written = new Map();
 +
 +  constructor() {
 +    super();
@@ -1341,8 +1466,16 @@ index 00000000..5b3c8224
 +
 +  set offlineStorage(storage) {
 +    this.#offlineStorage = storage;
-+    this.#records = new JmapEventRecords(storage);
++    const isOlder = storage?.getMetaData(VERSION_METADATA_KEY) == VERSION_WITHOUT_RECORDS;
++    this.#records = new JmapEventRecords(storage, isOlder);
++    if (isOlder) {
++      // Its events are up to date. Only its notes had to be converted.
++      storage.setMetaData(VERSION_METADATA_KEY, CACHE_VERSION);
++    }
 +    this.#state = storage?.getMetaData(STATE_METADATA_KEY) || "";
++    if (this.#records.isDamaged) {
++      this.resetLog();
++    }
 +  }
 +
 +  resetLog() {
@@ -1427,6 +1560,8 @@ index 00000000..5b3c8224
 +    const calendarId = this.calendarId;
 +    await this.#records.prune();
 +    await this.#recover(events);
++    this.#written.clear();
++    let isComplete = true;
 +
 +    // The events that changed since the last sync. Null if nobody can tell.
 +    let changedIds = null;
@@ -1458,19 +1593,21 @@ index 00000000..5b3c8224
 +          // Remove first: an event may have been deleted and created again
 +          // with the same UID.
 +          for (const id of [...(changes.destroyed ?? []), ...(fetched.notFound ?? [])]) {
-+            await this.#removeByJmapId(id);
++            isComplete = (await this.#removeByJmapId(id)) && isComplete;
 +          }
 +          for (const js of fetched.list) {
 +            if (js.calendarIds?.[calendarId]) {
-+              await this.#storeEvent(js, true);
++              isComplete = (await this.#storeEvent(js, true)) && isComplete;
 +            } else {
-+              await this.#removeByJmapId(js.id);
++              isComplete = (await this.#removeByJmapId(js.id)) && isComplete;
 +            }
 +          }
 +        } finally {
 +          this.endBatch();
 +        }
-+        this.#setState(changes.newState);
++        if (isComplete) {
++          this.#setState(changes.newState);
++        }
 +        return;
 +      }
 +      lazy.log.info(`Cannot calculate changes for ${this.name}, doing full sync`);
@@ -1492,7 +1629,8 @@ index 00000000..5b3c8224
 +          continue;
 +        }
 +        seen.add(js.uid);
-+        await this.#storeEvent(js, wasUpgraded && changedIds ? changedIds.has(js.id) : null);
++        const isChanged = wasUpgraded && changedIds ? changedIds.has(js.id) : null;
++        isComplete = (await this.#storeEvent(js, isChanged)) && isComplete;
 +      }
 +      const local = await this.backingCalendar.getItemsAsArray(
 +        Ci.calICalendar.ITEM_FILTER_ALL_ITEMS,
@@ -1504,19 +1642,16 @@ index 00000000..5b3c8224
 +        if (seen.has(item.id)) {
 +          continue;
 +        }
-+        // One with a change that was not sent stays, and means no event now.
-+        if (!(await this.#hasUnsentChange(item))) {
-+          await this.backingCalendar.deleteItem(item);
-+        }
-+        const record = this.#records.cached(item);
-+        if (record?.live) {
-+          this.#records.absent(record);
-+        }
++        isComplete =
++          (await this.#storeUnlessWritten(item.id, null, () => this.#removeMissing(item.id))) &&
++          isComplete;
 +      }
 +    } finally {
 +      this.endBatch();
 +    }
-+    this.#setState(state);
++    // After an upgrade, the state is from before the list of changes, and so
++    // reports what was written since.
++    this.#setState(isComplete || upgradeState ? state : "");
 +    this.#offlineStorage?.setMetaData(VERSION_METADATA_KEY, CACHE_VERSION);
 +  }
 +
@@ -1554,14 +1689,77 @@ index 00000000..5b3c8224
 +  }
 +
 +  /**
++   * Store what a sync has read of an event, but not while the user changes the
++   * same event: either would overwrite the other. A sync does not wait for a
++   * request that writes the event, as what it has read is of no use then.
++   *
++   * @param {string} uid
++   * @param {?string} id - Null if the sync did not find the event.
++   * @param {Function} store
++   * @returns {Promise<boolean>} False if the event was written meanwhile, and
++   *   has to be read again.
++   */
++  async #storeUnlessWritten(uid, id, store) {
++    if (this.#isOutdated(uid, id)) {
++      return false;
++    }
++    const task = async () => {
++      if (this.#isOutdated(uid, id)) {
++        return false;
++      }
++      await store();
++      return true;
++    };
++    if (this.#writing.has(uid)) {
++      // A new event, while the old one is being removed. When that is done, it
++      // looks whether the cache still has the old one.
++      return task();
++    }
++    const cached = this.superCalendar.wrappedJSObject;
++    return cached?._withOfflineLock ? cached._withOfflineLock(uid, task) : task();
++  }
++
++  /**
++   * Whether what the running sync has read of an event can be out of date. One
++   * that has the UID of an event that was removed, but not its id, is a new one
++   * of another client.
++   */
++  #isOutdated(uid, id) {
++    return [this.#written, this.#writing].some(
++      writes => writes.has(uid) && (!id || !writes.get(uid) || writes.get(uid) == id)
++    );
++  }
++
++  /** Remove an event that a full sync did not find. */
++  async #removeMissing(uid) {
++    const item = await this.backingCalendar.getItem(uid);
++    if (!item) {
++      return;
++    }
++    // One with a change that was not sent stays, and means no event now.
++    if (!(await this.#hasUnsentChange(item))) {
++      await this.backingCalendar.deleteItem(item);
++    }
++    const record = this.#records.cached(item);
++    if (record?.live) {
++      this.#records.absent(record);
++    }
++  }
++
++  /**
 +   * Store an event from the server. One which can't be read is skipped, so
 +   * that it does not stop the sync of the whole calendar.
 +   *
 +   * @param {object} js
 +   * @param {?boolean} isChanged - Whether the server's event changed since
 +   *   the last sync. Null if nobody can tell.
++   * @returns {Promise<boolean>} See #storeUnlessWritten().
 +   */
 +  async #storeEvent(js, isChanged) {
++    return this.#storeUnlessWritten(js.uid, js.id, () => this.#storeRead(js, isChanged));
++  }
++
++  async #storeRead(js, isChanged) {
 +    let item;
 +    try {
 +      item = fromJSCalendar(js, this.superCalendar);
@@ -1572,10 +1770,6 @@ index 00000000..5b3c8224
 +    const old = await this.backingCalendar.getItem(item.id);
 +
 +    const previous = old && this.#records.cached(old);
-+    if (["create", "update", "attach"].includes(this.#writing.get(js.uid))) {
-+      // A push raced our write. The writer will invalidate the sync state.
-+      return;
-+    }
 +    let record = this.#records.byId(js.id);
 +    if (record?.uid != js.uid) {
 +      record = null;
@@ -1606,9 +1800,17 @@ index 00000000..5b3c8224
 +    this.#records.live(record, js);
 +  }
 +
++  /** @returns {Promise<boolean>} See #storeUnlessWritten(). */
 +  async #removeByJmapId(id) {
 +    const record = this.#records.byId(id);
-+    if (!record || (record.live && record.live != id)) {
++    if (!record) {
++      return true;
++    }
++    return this.#storeUnlessWritten(record.uid, id, () => this.#removeRead(record, id));
++  }
++
++  async #removeRead(record, id) {
++    if (record.live && record.live != id) {
 +      return;
 +    }
 +    const item = await this.backingCalendar.getItem(record.uid);
@@ -1818,7 +2020,9 @@ index 00000000..5b3c8224
 +        (await this.#offlineStorage.getItemOfflineFlag(stored)) ==
 +        Ci.calIChangeLog.OFFLINE_FLAG_CREATED_RECORD
 +      ) {
-+        if (record.pending || record.live) {
++        // After an unsent move, the event is still in the calendar it was
++        // moved from, whose row is gone. So the deletion is kept here.
++        if (record.pending || record.live || record.moving) {
 +          record.cancel = true;
 +        }
 +        if (record.added) {
@@ -2039,22 +2243,26 @@ index 00000000..5b3c8224
 +  // the request without first looking at the server.
 +  async #write(events, record, kind, args, base = null) {
 +    this.#records.begin(record, kind, args);
-+    this.#writing.set(record.uid, kind);
++    const removed = kind == "destroy" || kind == "detach" ? record.live : null;
++    this.#writing.set(record.uid, removed);
 +    const before = this.#syncsDone;
 +    try {
 +      let result;
 +      try {
 +        result = await events.set(args);
 +      } catch (error) {
-+        if (!lazy.isOutcomeUnknown(error)) {
++        if (lazy.isOutcomeUnknown(error)) {
++          this.#written.set(record.uid, removed);
++        } else {
 +          this.#records.finish(record);
 +        }
 +        throw error;
 +      }
++      this.#written.set(record.uid, removed);
 +      if (kind == "create") {
 +        base = { ...args.create.c1, id: result.created.c1.id };
 +      }
-+      this.#records.finish(record, base, kind == "destroy" || kind == "detach");
++      this.#records.finish(record, base, !!removed);
 +    } finally {
 +      this.#writing.delete(record.uid);
 +      if (before != this.#syncsDone) {
@@ -2072,10 +2280,16 @@ index 00000000..5b3c8224
 +    if (this.#writing.has(record.uid)) {
 +      throw new Components.Exception("Calendar change in progress", Cr.NS_ERROR_NOT_AVAILABLE);
 +    }
-+    const { kind, args } = record.pending;
++    const { pending } = record;
++    const { kind, args } = pending;
 +    if (kind == "create" || kind == "copy") {
 +      const sent = args.create.c1;
 +      const js = await this.#findByUid(events, sent.uid);
++      if (record.pending != pending) {
++        // A sync and a change can both look for it.
++        await this.#resolve(events, record);
++        return;
++      }
 +      if (kind == "copy") {
 +        this.#records.finish(record);
 +        return;
@@ -2097,6 +2311,10 @@ index 00000000..5b3c8224
 +    }
 +    const id = args.destroy?.[0] ?? Object.keys(args.update)[0];
 +    const { list } = await events.get([id]);
++    if (record.pending != pending) {
++      await this.#resolve(events, record);
++      return;
++    }
 +    const js = list[0];
 +    const here = js && js.uid == record.uid && this.#isHere(js);
 +    if (kind == "update" && here) {
@@ -2153,10 +2371,11 @@ index 00000000..5b3c8224
 +            })
 +          );
 +          delete record.conflict;
-+        } else if (record.live) {
++        } else if (record.live || (await this.#finishMove(events, record))) {
 +          await this.#destroy(events, record);
 +        }
 +        delete record.cancel;
++        delete record.moving;
 +        this.#records.save(record);
 +      } else if (pending) {
 +        // No offline row: a restart interrupted an online write before
@@ -2816,6 +3035,32 @@ index 00000000..5b3c8224
 +  }
 +
 +  /**
++   * Whether an invitation that was answered before this calendar knew the
++   * event of the server is the one the server has. Nothing but the meeting
++   * itself can tell. An item that was ever on the server has its own identity,
++   * so it is not compared.
++   *
++   * @param {calIItemBase} answered
++   * @param {calIItemBase} serverItem
++   * @returns {boolean}
++   */
++  isSameInvitation(answered, serverItem) {
++    if (this.#records.get(answered.wrappedJSObject.mJmapKey)?.ids.length) {
++      return false;
++    }
++    const organizer = item => item.organizer?.id?.toLowerCase();
++    const isSameTime = name =>
++      !!answered[name] && !!serverItem[name] && answered[name].compare(serverItem[name]) == 0;
++    return (
++      !!organizer(answered) &&
++      organizer(answered) == organizer(serverItem) &&
++      isSameTime("startDate") &&
++      isSameTime("endDate") &&
++      !!answered.recurrenceInfo == !!serverItem.recurrenceInfo
++    );
++  }
++
++  /**
 +   * A deletion that was kept for later, and that the server refuses for good,
 +   * would be tried forever while the event stays hidden here. Show the event
 +   * again instead.
@@ -2956,6 +3201,21 @@ index 00000000..5b3c8224
 +  /** @returns {string} The id of this calendar as part of a patch path. */
 +  get #calendarKey() {
 +    return this.calendarId.replace(/~/g, "~0").replace(/\//g, "~1");
++  }
++
++  /** Move an event that is to be deleted. False if it isn't there any more. */
++  async #finishMove(events, record) {
++    if (!record.moving) {
++      return false;
++    }
++    try {
++      return await this.#attach(events, record);
++    } catch (error) {
++      if (error instanceof UidConflictError) {
++        return false;
++      }
++      throw error;
++    }
 +  }
 +
 +  async #attach(events, record) {
@@ -3419,10 +3679,10 @@ index 00000000..7bbe873f
 +};
 diff --git a/calendar/providers/jmap/JmapEventRecords.sys.mjs b/calendar/providers/jmap/JmapEventRecords.sys.mjs
 new file mode 100644
-index 00000000..c1cd8b0d
+index 00000000..5eee2722
 --- /dev/null
 +++ b/calendar/providers/jmap/JmapEventRecords.sys.mjs
-@@ -0,0 +1,337 @@
+@@ -0,0 +1,395 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -3465,8 +3725,27 @@ index 00000000..c1cd8b0d
 +  );
 +}
 +
++/**
++ * @param {?string} text
++ * @returns {any} Null if it can't be read: one damaged entry must not keep a
++ *   whole calendar from opening.
++ */
++function parse(text) {
++  try {
++    return JSON.parse(text || "null");
++  } catch (e) {
++    console.error("Damaged entry of a JMAP calendar", e);
++    return null;
++  }
++}
++
++function parseRecord(text) {
++  const record = parse(text);
++  return record?.key && record.uid && Array.isArray(record.ids) ? record : null;
++}
++
 +export function hasUnsettledEvents(storage) {
-+  if (Object.keys(JSON.parse(storage.getMetaData("jmap-unsure") || "{}")).length) {
++  if (Object.keys(parse(storage.getMetaData("jmap-unsure")) ?? {}).length) {
 +    return true;
 +  }
 +  return storage.getAllMetaDataIds().some(key => {
@@ -3476,8 +3755,8 @@ index 00000000..c1cd8b0d
 +    if (!key.startsWith(PREFIX)) {
 +      return false;
 +    }
-+    const record = JSON.parse(storage.getMetaData(key));
-+    return record.pending || record.cancel || record.copy;
++    const record = parseRecord(storage.getMetaData(key));
++    return !record || record.pending || record.cancel || record.copy;
 +  });
 +}
 +
@@ -3488,17 +3767,30 @@ index 00000000..c1cd8b0d
 +  #order = 0;
 +  #old;
 +
-+  constructor(storage) {
++  /** Whether a record was lost. Then everything is to be read again. */
++  isDamaged = false;
++
++  /**
++   * @param {?calISyncWriteCalendar} storage
++   * @param {boolean} [isOlder] - Whether a version without records had the
++   *   cache last. What it noted is then newer than the records.
++   */
++  constructor(storage, isOlder = false) {
 +    this.#storage = storage;
 +    const keys = storage?.getAllMetaDataIds() ?? [];
 +    for (const key of keys) {
 +      if (key.startsWith(PREFIX)) {
-+        const record = JSON.parse(storage.getMetaData(key));
-+        this.#index(record);
++        const record = parseRecord(storage.getMetaData(key));
++        if (record) {
++          this.#index(record);
++        } else {
++          storage.deleteMetaData(key);
++          this.isDamaged = true;
++        }
 +      }
 +    }
 +    this.#old = new Set(this.#records.keys());
-+    this.#upgrade(keys);
++    this.#upgrade(keys, isOlder);
 +  }
 +
 +  #index(record) {
@@ -3568,6 +3860,8 @@ index 00000000..c1cd8b0d
 +    record.live = js.id;
 +    record.base = js;
 +    delete record.missed;
++    // It is in this calendar now.
++    delete record.moving;
 +    this.save(record);
 +  }
 +
@@ -3579,7 +3873,11 @@ index 00000000..c1cd8b0d
 +  }
 +
 +  begin(record, kind, args) {
-+    if (record.pending || (!record.live && ["update", "destroy", "detach"].includes(kind))) {
++    if (record.pending) {
++      // To be sent later, like any change that can't be sent now.
++      throw new Components.Exception("Unsettled calendar change", Cr.NS_ERROR_NOT_AVAILABLE);
++    }
++    if (!record.live && ["update", "destroy", "detach"].includes(kind)) {
 +      throw new Error("Unsettled calendar change");
 +    }
 +    record.pending = { kind, args };
@@ -3637,7 +3935,7 @@ index 00000000..c1cd8b0d
 +      // Used since startup. A new transaction can already hold the
 +      // item when the first sync prunes the previous session's records.
 +      this.#old.delete(raw.mJmapKey);
-+      return this.get(raw.mJmapKey);
++      return this.get(raw.mJmapKey) ?? this.#remake(item);
 +    }
 +    const id = item.getProperty("X-JMAP-ID");
 +    let r = this.byId(id);
@@ -3659,9 +3957,22 @@ index 00000000..c1cd8b0d
 +    return r;
 +  }
 +
++  // The record of an item was damaged. Its server id is checked before each
++  // write, so it can be used again. Whether guests know is lost with it.
++  #remake(item) {
++    const id = item.getProperty("X-JMAP-ID");
++    const record = this.make(item.id, "invited", item.wrappedJSObject.mJmapKey);
++    if (id && !this.byId(id)) {
++      record.ids.push(id);
++      record.live = id;
++    }
++    this.save(record);
++    return record;
++  }
++
 +  // Import notes before playback, which can precede the first sync. Do
 +  // not erase any until the entire conversion has reached the database.
-+  #upgrade(keys) {
++  #upgrade(keys, isOlder) {
 +    const legacy = keys.filter(key =>
 +      /^jmap-(?:(?:id|gone|base|missed|maybe|unnotified|added|copy):|(?:unsure|refused)$)/.test(key)
 +    );
@@ -3669,7 +3980,7 @@ index 00000000..c1cd8b0d
 +      return;
 +    }
 +    const read = key => this.#storage.getMetaData(key);
-+    const json = key => JSON.parse(read(key) || "null");
++    const json = key => parse(read(key));
 +    const unsure = json("jmap-unsure") ?? {};
 +    const refused = json("jmap-refused") ?? {};
 +    const uids = new Set([...Object.keys(unsure), ...Object.keys(refused)]);
@@ -3686,13 +3997,20 @@ index 00000000..c1cd8b0d
 +      const live = read("jmap-id:" + id);
 +      const base = json("jmap-base:" + id);
 +      const value = read("jmap-maybe:" + id);
-+      const maybe = value && value != "gone" ? JSON.parse(value) : null;
++      const maybe = value && value != "gone" ? parse(value) : null;
 +      const uid = live || read("jmap-gone:" + id) || base?.uid || maybe?.back;
-+      if (!uid || this.byId(id)) {
++      let r = this.byId(id);
++      if (!uid || (r && (!isOlder || r.uid != uid))) {
 +        continue;
 +      }
-+      const r = this.make(uid);
-+      r.ids.push(id);
++      if (r) {
++        r.pending = null;
++        delete r.cancel;
++        delete r.refused;
++      } else {
++        r = this.make(uid);
++        r.ids.push(id);
++      }
 +      r.live = live ? id : null;
 +      r.base = base;
 +      r.missed = !!read("jmap-missed:" + id);
@@ -5806,10 +6124,10 @@ index 00000000..494baa62
 +}
 diff --git a/calendar/providers/jmap/test/test_jmapCalendar.js b/calendar/providers/jmap/test/test_jmapCalendar.js
 new file mode 100644
-index 00000000..c9d023b6
+index 00000000..3bfc7b64
 --- /dev/null
 +++ b/calendar/providers/jmap/test/test_jmapCalendar.js
-@@ -0,0 +1,4125 @@
+@@ -0,0 +1,4512 @@
 +/* Any copyright is dedicated to the Public Domain.
 + * http://creativecommons.org/publicdomain/zero/1.0/ */
 +
@@ -6303,7 +6621,7 @@ index 00000000..c9d023b6
 +  storage.deleteMetaData("jmap-cache-version");
 +  await sync();
 +  Assert.ok(records(storage).find(r => r.live == otherId)?.base, "read again after the upgrade");
-+  Assert.equal(storage.getMetaData("jmap-cache-version"), "2");
++  Assert.equal(storage.getMetaData("jmap-cache-version"), "3");
 +});
 +
 +add_task(async function test_edits_of_different_occurrences_and_guests() {
@@ -6382,10 +6700,17 @@ index 00000000..c9d023b6
 +
 +  const { mCachedCalendar } = calendar.wrappedJSObject;
 +  const later = [];
++  const changed = new Set();
 +  server.beforeSet = async args => {
 +    const [change] = Object.values(args.update ?? args.create ?? {});
 +    const uid =
 +      change?.uid ?? server.events.get(Object.keys(args.update ?? {})[0])?.uid;
++    info(`Sending ${uid}: ${JSON.stringify(args)}`);
++    if (changed.has(uid)) {
++      // The later change itself, which is sent as soon as the first is done.
++      return;
++    }
++    changed.add(uid);
 +    if (change?.title == "A" && uid == "twice") {
 +      later.push(edit(uid, item => (item.title = "B")));
 +    } else if (uid) {
@@ -9933,6 +10258,386 @@ index 00000000..c9d023b6
 +    Assert.equal(server.events.get(id).participants.a.participationStatus, "needs-action");
 +  } finally {
 +    calendar.deleteProperty("organizerId");
++  }
++});
++
++/** Hold the first request that changes something, and let the others pass. */
++function holdFirstSet() {
++  let release;
++  const { promise: isStarted, resolve: started } = Promise.withResolvers();
++  server.beforeSet = () => {
++    server.beforeSet = null;
++    started();
++    return new Promise(resolve => (release = resolve));
++  };
++  return { isStarted, release: () => release() };
++}
++
++/**
++ * The user changes an event again before the server has answered to the change
++ * before it. The view still has the event as it was before both.
++ */
++add_task(async function test_second_change_before_the_answer_to_the_first() {
++  for (const failure of [null, "refused connection", "lost answer"]) {
++    for (const second of ["edit", "same field", "delete"]) {
++      const say = `${second}, ${failure ?? "no failure"}`;
++      const uid = `quick-${say.replace(/\W+/g, "-")}`;
++      await calendar.addItem(makeEvent(uid));
++      await sync();
++      const before = await calendar.getItem(uid);
++      const change = (name, value) => {
++        const item = before.clone();
++        item.setProperty(name, value);
++        return calendar.modifyItem(item, before);
++      };
++      const { isStarted, release } = holdFirstSet();
++      const first = change("SUMMARY", "First");
++      await isStarted;
++      const next = {
++        edit: () => change("LOCATION", "Second"),
++        "same field": () => change("SUMMARY", "Second"),
++        delete: () => calendar.deleteItem(before),
++      }[second]();
++      await new Promise(resolve => do_timeout(50, resolve));
++      if (failure) {
++        server.error = new JmapNetworkError("Connection reset");
++        server.loseAnswer = failure == "lost answer";
++      }
++      release();
++      await Promise.all([first, next]);
++      server.error = null;
++      server.loseAnswer = false;
++      for (const when of ["at once", "after a sync", "after two"]) {
++        const local = await shown(uid);
++        const remote = onServer(uid);
++        if (second == "delete") {
++          Assert.ok(!local, `deleted here ${when}: ${say}`);
++          Assert.ok(!remote || (failure && when == "at once"), `deleted there ${when}: ${say}`);
++        } else {
++          const title = second == "edit" ? "First" : "Second";
++          const where = second == "edit" ? "Second" : null;
++          Assert.equal(local.title, title, `shown ${when}: ${say}`);
++          Assert.equal(local.getProperty("LOCATION"), where, `shown ${when}: ${say}`);
++          if (!failure || when != "at once") {
++            Assert.equal(remote.title, title, `on the server ${when}: ${say}`);
++            Assert.equal(
++              Object.values(remote.locations ?? {})[0]?.name ?? null,
++              where,
++              `on the server ${when}: ${say}`
++            );
++            Assert.ok(!(await flagOf(uid)), `nothing is left to send ${when}: ${say}`);
++          }
++        }
++        await sync();
++      }
++    }
++  }
++});
++
++/** A sync has read the event already when the user changes it. */
++add_task(async function test_sync_has_read_what_is_changed_then() {
++  const { get } = server;
++  for (const isFull of [false, true]) {
++    for (const kind of ["edit", "delete", "add"]) {
++      const say = `${kind}, ${isFull ? "full" : "changes"}`;
++      const uid = `read-before-${say.replace(/\W+/g, "-")}`;
++      if (kind != "add") {
++        await calendar.addItem(makeEvent(uid));
++        await sync();
++        server.patch(onServer(uid).id, { description: "By a colleague" });
++      } else {
++        server.put({ uid: uid + "-other", title: "Other", start: "2026-11-20T10:00:00" });
++      }
++      if (isFull) {
++        provider().resetLog();
++      }
++      let wasRead = false;
++      server.get = async function (...args) {
++        const answer = await get.apply(this, args);
++        if (!wasRead && answer.list.length) {
++          wasRead = true;
++          if (kind == "edit") {
++            await edit(uid, item => (item.title = "Edited"));
++          } else if (kind == "delete") {
++            await calendar.deleteItem(await calendar.getItem(uid));
++          } else {
++            await calendar.addItem(makeEvent(uid));
++          }
++        }
++        return answer;
++      };
++      try {
++        await sync();
++      } finally {
++        server.get = get;
++      }
++      Assert.ok(wasRead, say);
++      for (const when of ["at once", "after a sync"]) {
++        const local = await shown(uid);
++        if (kind == "delete") {
++          Assert.ok(!local, `stays deleted ${when}: ${say}`);
++          Assert.ok(!onServer(uid), `deleted there ${when}: ${say}`);
++        } else {
++          const title = kind == "edit" ? "Edited" : uid;
++          Assert.equal(local?.title, title, `shown ${when}: ${say}`);
++          Assert.equal(onServer(uid).title, title, `on the server ${when}: ${say}`);
++        }
++        await sync();
++      }
++      if (kind == "edit") {
++        const local = await shown(uid);
++        Assert.equal(local.getProperty("DESCRIPTION"), "By a colleague", say);
++      }
++    }
++  }
++});
++
++/** An offline change comes between the check for one and the storing. */
++add_task(async function test_offline_change_while_a_sync_stores() {
++  const uid = "stored-meanwhile";
++  await calendar.addItem(makeEvent(uid));
++  await sync();
++  server.patch(onServer(uid).id, { description: "By a colleague" });
++  const { offlineStorage } = provider();
++  const storage = offlineStorage.wrappedJSObject ?? offlineStorage;
++  const { getItemOfflineFlag } = storage;
++  let change = null;
++  storage.getItemOfflineFlag = async function (item) {
++    const flag = await getItemOfflineFlag.call(this, item);
++    if (!change && item.id == uid) {
++      const old = await storage.getItem(uid);
++      const changed = old.clone();
++      changed.title = "Offline";
++      change = calendar.wrappedJSObject.modifyOfflineItem(changed, old);
++      await new Promise(resolve => do_timeout(100, resolve));
++    }
++    return flag;
++  };
++  try {
++    await calendar.wrappedJSObject.synchronize();
++  } finally {
++    storage.getItemOfflineFlag = getItemOfflineFlag;
++  }
++  Assert.ok(change, "changed meanwhile");
++  await change;
++  Assert.equal((await shown(uid)).title, "Offline");
++  await sync();
++  await sync();
++  Assert.equal((await shown(uid)).title, "Offline");
++  Assert.equal(onServer(uid).title, "Offline");
++  Assert.equal(onServer(uid).description, "By a colleague");
++});
++
++/** The same with many changes, and a connection that fails now and then. */
++add_task(async function test_many_changes_that_do_not_wait() {
++  let seed = 7;
++  const random = max => (seed = (seed * 48271) % 2147483647) % max;
++  const names = ["SUMMARY", "DESCRIPTION", "LOCATION"];
++  for (let round = 0; round < 60; round++) {
++    const uid = `hasty-${round}`;
++    await calendar.addItem(makeEvent(uid));
++    await sync();
++    server.beforeSet = async () => {
++      await new Promise(resolve => do_timeout(random(8), resolve));
++      const kind = random(6);
++      server.error = kind < 2 ? new JmapNetworkError("Connection reset") : null;
++      server.loseAnswer = kind == 1;
++    };
++    const wanted = {};
++    const running = [];
++    for (let i = 0; i < 2 + random(5); i++) {
++      const name = names[random(names.length)];
++      wanted[name] = `${name} ${i}`;
++      const before = await calendar.getItem(uid);
++      const item = before.clone();
++      item.setProperty(name, wanted[name]);
++      running.push(calendar.modifyItem(item, before));
++      if (random(3) == 0) {
++        running.push(sync());
++      }
++      await new Promise(resolve => do_timeout(random(12), resolve));
++    }
++    await Promise.all(running);
++    server.beforeSet = server.error = null;
++    server.loseAnswer = false;
++    await sync();
++    await sync();
++    const local = await shown(uid);
++    const js = onServer(uid);
++    const remote = {
++      SUMMARY: js.title,
++      DESCRIPTION: js.description,
++      LOCATION: Object.values(js.locations ?? {})[0]?.name,
++    };
++    for (const [name, value] of Object.entries(wanted)) {
++      Assert.equal(local.getProperty(name), value, `round ${round}: shown`);
++      Assert.equal(remote[name], value, `round ${round}: on the server`);
++    }
++    const all = [...server.events.values()].filter(e => e.uid == uid || e.title == js.title);
++    Assert.equal(all.length, 1, `round ${round}: no copy`);
++    await calendar.deleteItem(await calendar.getItem(uid));
++  }
++});
++
++/** The server has filed an invitation that was answered here while offline. */
++add_task(async function test_reply_to_an_invitation_the_server_has_already() {
++  const address = "mailto:guest@example.com";
++  calendar.setProperty("organizerId", address);
++  try {
++    for (const [uid, change, isSame] of [
++      ["answered", {}, true],
++      ["answered-other-title", { title: "Renamed" }, true],
++      ["answered-other-time", { start: "2026-11-09T15:00:00" }, false],
++      ["answered-other-organizer", { organizerCalendarAddress: "mailto:eve@example.com" }, false],
++      ["answered-now-a-series", { recurrenceRule: { frequency: "weekly", count: 4 } }, false],
++    ]) {
++      const invitation = makeEvent(uid, [
++        "ORGANIZER:mailto:organizer@example.com",
++        "ATTENDEE;PARTSTAT=ACCEPTED:" + address,
++      ]);
++      await whileOffline(() => calendar.addItem(invitation));
++      const id = server.put({
++        uid,
++        title: uid,
++        start: "2026-11-09T10:00:00",
++        timeZone: "Etc/UTC",
++        duration: "PT1H",
++        organizerCalendarAddress: "mailto:organizer@example.com",
++        participants: {
++          a: {
++            calendarAddress: address,
++            roles: { required: true },
++            participationStatus: "needs-action",
++          },
++        },
++        ...change,
++      });
++      const sent = server.sent.length;
++      await sync();
++      const reply = server.events.get(id).participants.a.participationStatus;
++      Assert.equal(reply, isSame ? "accepted" : "needs-action", uid);
++      Assert.equal(server.sent.length, sent + (isSame ? 1 : 0), uid);
++      if (isSame) {
++        Assert.ok(server.sent.at(-1).sendSchedulingMessages, "the organizer hears of it");
++      }
++      await calendar.deleteItem(await calendar.getItem(uid));
++    }
++  } finally {
++    calendar.deleteProperty("organizerId");
++  }
++});
++
++/** One damaged entry must neither close the calendar nor lose a change. */
++add_task(async function test_damaged_record() {
++  const damage = (...uids) => {
++    const storage = provider().offlineStorage;
++    const all = records(storage);
++    for (const uid of uids) {
++      const { key } = all.findLast(r => r.uid == uid);
++      storage.setMetaData("jmap-event:" + key, '{"key":');
++    }
++  };
++  await calendar.addItem(makeEvent("damaged"));
++  await calendar.addItem(makeEvent("damaged-unsent"));
++  await sync();
++  await whileOffline(() => edit("damaged-unsent", item => (item.title = "Written offline")));
++  damage("damaged", "damaged-unsent");
++  restart();
++  await sync();
++  await edit("damaged", item => (item.title = "Still editable"));
++  Assert.equal(onServer("damaged").title, "Still editable");
++  Assert.ok(
++    [...server.events.values()].some(js => js.title == "Written offline"),
++    "the offline change is not lost"
++  );
++  await sync();
++  Assert.equal((await shown("damaged")).title, "Still editable");
++});
++
++/** A version without records had the cache for a while. */
++add_task(async function test_back_from_an_older_version() {
++  await calendar.addItem(makeEvent("older-version"));
++  await sync();
++  const { id } = onServer("older-version");
++  const storage = provider().offlineStorage;
++  Assert.notEqual(storage.getMetaData("jmap-cache-version"), "2", "it reads everything again");
++  storage.setMetaData("jmap-cache-version", "2");
++  storage.setMetaData("jmap-id:" + id, "older-version");
++  const { "@type": type, ...base } = structuredClone(server.events.get(id));
++  storage.setMetaData("jmap-base:" + id, JSON.stringify({ ...base, title: "Seen there" }));
++  restart();
++  Assert.equal(records().find(r => r.live == id).base.title, "Seen there", "its notes are newer");
++  Assert.equal(records().filter(r => r.uid == "older-version").length, 1);
++  Assert.equal(provider().offlineStorage.getMetaData("jmap-cache-version"), "3");
++  await sync();
++  await edit("older-version", item => (item.title = "Edited here"));
++  Assert.equal(onServer("older-version").title, "Edited here");
++});
++
++/** Move an event within the account while offline, then delete it. */
++add_task(async function test_delete_after_an_offline_move_in_the_account() {
++  const register = key => {
++    const raw = cal.manager.createCalendar("jmap", Services.io.newURI(`jmap://server1/${key}`));
++    raw.name = key;
++    raw.setProperty("refreshInterval", "0");
++    cal.manager.registerCalendar(raw);
++    return cal.manager.getCalendarById(raw.id);
++  };
++  const from = register("cal2");
++  const to = register("cal3");
++  const syncAll = async order => {
++    for (const target of order) {
++      await target.wrappedJSObject.playbackOfflineItems();
++      await target.wrappedJSObject.synchronize();
++    }
++  };
++  await syncAll([from, to]);
++  const all = uid => [...server.events.values()].filter(js => js.uid == uid);
++  try {
++    for (const [index, order] of [[from, to], [to, from]].entries()) {
++      for (const mode of ["delete", "undo", "moved elsewhere"]) {
++        const uid = `moved-offline-${index}-${mode.replace(" ", "-")}`;
++        await from.addItem(makeEvent(uid));
++        await syncAll(order);
++        const manager = new CalTransactionManager();
++        await whileOffline(async () => {
++          const original = await from.getItem(uid);
++          const moved = original.clone();
++          moved.calendar = to;
++          await manager.commit(new CalModifyTransaction(moved, to, original, NO_MESSAGES));
++          Assert.ok(await shown(uid, to), "moved here");
++          Assert.ok(!(await shown(uid, from)));
++          const item = await to.getItem(uid);
++          await manager.commit(new CalDeleteTransaction(item, to, null, NO_MESSAGES));
++          Assert.ok(!(await shown(uid, to)), "deleted here");
++          if (mode == "undo") {
++            await manager.undo();
++            Assert.ok(await shown(uid, to), "back again");
++          }
++        });
++        if (mode == "moved elsewhere") {
++          server.patch(all(uid)[0].id, { calendarIds: { cal1: true } });
++        }
++        await syncAll(order);
++        await syncAll(order);
++        const say = `${mode}, calendar ${index} first`;
++        Assert.ok(!(await shown(uid, from)), `not where it was: ${say}`);
++        Assert.equal(!!(await shown(uid, to)), mode == "undo", say);
++        if (mode == "delete") {
++          Assert.deepEqual(all(uid), [], `deleted on the server: ${say}`);
++        } else {
++          Assert.equal(all(uid).length, 1, say);
++          Assert.deepEqual(
++            all(uid)[0].calendarIds,
++            { [mode == "undo" ? "cal3" : "cal1"]: true },
++            say
++          );
++        }
++      }
++    }
++  } finally {
++    cal.manager.unregisterCalendar(from);
++    cal.manager.unregisterCalendar(to);
 +  }
 +});
 diff --git a/calendar/providers/jmap/test/test_jmapCalendarRandom.js b/calendar/providers/jmap/test/test_jmapCalendarRandom.js
@@ -15014,16 +15719,16 @@ index 403737cb..71b4d7c7 100644
                data-l10n-id="menu-move-again"
                class="menuitem-iconic"/>
 diff --git a/mail/base/content/mailContext.js b/mail/base/content/mailContext.js
-index a6b9a2cb..ee57305e 100644
+index a6b9a2cb..6cf48639 100644
 --- a/mail/base/content/mailContext.js
 +++ b/mail/base/content/mailContext.js
-@@ -431,6 +431,27 @@ var mailContextMenu = {
+@@ -431,6 +431,30 @@ var mailContextMenu = {
      checkItem("mailContext-markFlagged", message?.isFlagged);
  
      // Disable move if we can't delete message(s) from this folder.
 +    const fromJmap =
 +      !onSpecialItem && message?.folder?.server?.type == "jmap" && !!message.author;
-+    setSingleSelection("mailContext-jmapAlwaysMove", fromJmap);
++    setSingleSelection("mailContext-jmapAlwaysMove", false);
 +    setSingleSelection("mailContext-jmapBlockedSender", false);
 +    setSingleSelection("mailContext-jmapSafeSender", false);
 +    const selection = (this.jmapSelection = {});
@@ -15032,11 +15737,14 @@ index a6b9a2cb..ee57305e 100644
 +        "resource:///modules/jmap/JmapAccountRegistry.sys.mjs"
 +      );
 +      JmapAccountRegistry.cachedClient(message.folder.server.key)?.then(client => {
++        if (selection != this.jmapSelection) {
++          return;
++        }
++        if (client.supports("urn:ietf:params:jmap:sieve")) {
++          setSingleSelection("mailContext-jmapAlwaysMove");
++        }
 +        const id = client.getAccountId("urn:ietf:params:jmap:mail");
-+        if (
-+          selection == this.jmapSelection &&
-+          id && client.supportsAccount("urn:stalwart:jmap", id)
-+        ) {
++        if (id && client.supportsAccount("urn:stalwart:jmap", id)) {
 +          setSingleSelection("mailContext-jmapBlockedSender");
 +          setSingleSelection("mailContext-jmapSafeSender");
 +        }
@@ -15045,7 +15753,7 @@ index a6b9a2cb..ee57305e 100644
      showItem("mailContext-moveMenu", canMove && !onSpecialItem);
      showItem("mailContext-copyMenu", canCopy && !onSpecialItem);
  
-@@ -702,6 +723,22 @@ var mailContextMenu = {
+@@ -702,6 +726,22 @@ var mailContextMenu = {
            false
          );
          break;
@@ -32200,10 +32908,10 @@ index 00000000..1330d739
 +}
 diff --git a/mail/components/jmapserver/modules/JmapPersonal.sys.mjs b/mail/components/jmapserver/modules/JmapPersonal.sys.mjs
 new file mode 100644
-index 00000000..f5ec46b3
+index 00000000..ededf6d5
 --- /dev/null
 +++ b/mail/components/jmapserver/modules/JmapPersonal.sys.mjs
-@@ -0,0 +1,226 @@
+@@ -0,0 +1,231 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -32318,7 +33026,8 @@ index 00000000..f5ec46b3
 +    let result;
 +    try {
 +      result = await this.#call(type, "set", args);
-+    } catch {
++    } catch (e) {
++      if (e.message == "permission") throw e;
 +      // Lost or malformed answer. The caller reads the list from scratch.
 +      throw new Error("unknown");
 +    }
@@ -32407,10 +33116,14 @@ index 00000000..f5ec46b3
 +
 +  saveAddress({ id, description, website, prefix, domain, until }) {
 +    if (!description.trim()) throw new Error("invalid");
-+    const data = { description: description.trim(), forDomain: null, url: null };
++    const data = { description: description.trim() };
++    // Undefined means unchanged: password managers store other forms here.
++    if (!id || website !== undefined) {
++      data.forDomain = data.url = null;
++    }
 +    if (website) {
-+      const url = new URL(/^https?:\/\//i.test(website) ? website : "https://" + website);
-+      if (!["http:", "https:"].includes(url.protocol) || url.username || url.password)
++      const url = URL.parse(/^https?:\/\//i.test(website) ? website : "https://" + website);
++      if (!url || !["http:", "https:"].includes(url.protocol) || url.username || url.password)
 +        throw new Error("invalid");
 +      data.forDomain = url.hostname;
 +      data.url = url.href;
@@ -39927,10 +40640,10 @@ index 00000000..8016d9e6
 +}
 diff --git a/mail/components/jmapserver/test/unit/test_jmapPersonal.js b/mail/components/jmapserver/test/unit/test_jmapPersonal.js
 new file mode 100644
-index 00000000..f3b19e3a
+index 00000000..bab40443
 --- /dev/null
 +++ b/mail/components/jmapserver/test/unit/test_jmapPersonal.js
-@@ -0,0 +1,373 @@
+@@ -0,0 +1,383 @@
 +/* Any copyright is dedicated to the Public Domain.
 + * http://creativecommons.org/publicdomain/zero/1.0/ */
 +
@@ -40034,6 +40747,16 @@ index 00000000..f3b19e3a
 +  );
 +  Assert.equal((await api.addresses())[0].description, "Orders");
 +  Assert.equal(writes, 1);
++  await api.change("MaskedEmail", "update", "m", { url: "acmepass://item/1", forDomain: "https://a.invalid" });
++  await api.saveAddress({ id: "m", description: "Letters", website: undefined });
++  const [untouched] = await api.addresses();
++  Assert.equal(untouched.description, "Letters");
++  Assert.equal(untouched.url, "acmepass://item/1", "not edited, so not changed");
++  Assert.equal(untouched.forDomain, "https://a.invalid");
++  Assert.throws(
++    () => api.saveAddress({ id: "m", description: "Letters", website: "https://" }),
++    /invalid/
++  );
 +  await api.saveAddress({ id: "m", description: "Parcels", website: "" });
 +  Assert.equal((await api.addresses())[0].url, null);
 +  await api.change("MaskedEmail", "update", "m", { enable: false });
@@ -40045,7 +40768,7 @@ index 00000000..f3b19e3a
 +  active.client = session();
 +  await Assert.rejects(api.addresses(), /session/);
 +  await Assert.rejects(api.saveAddress({ description: "No" }), /unknown/);
-+  Assert.equal(writes, 5, "no write to a different sign-in");
++  Assert.equal(writes, 7, "no write to a different sign-in");
 +});
 +
 +add_task(async function test_permission_and_account_boundaries() {
@@ -46431,10 +47154,10 @@ index c67413e1..9816a7e6 100644
 +    .label = Add to safe senders…
 diff --git a/mail/locales/en-US/messenger/preferences/am-jmap.ftl b/mail/locales/en-US/messenger/preferences/am-jmap.ftl
 new file mode 100644
-index 00000000..c9591186
+index 00000000..5759c79f
 --- /dev/null
 +++ b/mail/locales/en-US/messenger/preferences/am-jmap.ftl
-@@ -0,0 +1,263 @@
+@@ -0,0 +1,264 @@
 +# This Source Code Form is subject to the terms of the Mozilla Public
 +# License, v. 2.0. If a copy of the MPL was not distributed with this
 +# file, You can obtain one at http://mozilla.org/MPL/2.0/.
@@ -46600,7 +47323,8 @@ index 00000000..c9591186
 +jmap-rule-applied = Updated { $count } messages.
 +jmap-rule-not-applied = Couldn’t finish. Only address and subject tests with filing, read or star actions can run here. Check the Inbox before trying again.
 +jmap-rule-stale = The script changed elsewhere. The list was refreshed. Open it again before editing.
-+jmap-rule-managed = To keep your filters and out-of-office reply active together, include the managed script first.
++jmap-rule-managed = Stalwart would switch this filter script off as soon as you change your out-of-office reply or sender lists. To keep both working, edit this script as text: add "include" to its require line and, below that, the line include :personal :optional "managed";
++jmap-rule-fixed = This script has hand-written commands between its rules, so these rules can’t be moved, switched on or off, or deleted here. To do that, use “Edit as text”.
 +jmap-rule-check-save = No confirmation arrived. Check the refreshed list before saving again.
 +jmap-rule-quick = Mail from { $sender }
 +jmap-rule-quick-locked = The active script needs to be edited as text. It was left unchanged.
@@ -46664,7 +47388,7 @@ index 00000000..c9591186
 +jmap-page-senders = Blocked & safe senders
 +jmap-personal-blocked = Blocked senders
 +jmap-personal-safe = Safe senders
-+jmap-personal-sender = Sender’s email address
++jmap-personal-sender = Sender’s email address, or @example.org for a whole domain
 +jmap-personal-block = Block sender
 +jmap-personal-allow = Add to safe senders
 +jmap-personal-remove = Remove
@@ -46697,7 +47421,7 @@ index 00000000..c9591186
 +jmap-personal-region-invalid = Use a valid language tag and time zone.
 +jmap-signin-settings-scope = Request access to personal settings on sign-in. Select only if your administrator has allowed the Settings scope for this app.
 +jmap-session-failed = Couldn’t complete sign-in. Check the server address and the permissions registered for this app.
-+jmap-vacation-unconfirmed = No confirmation arrived. Check the server’s current reply before saving again.
++jmap-vacation-unconfirmed = No confirmation arrived, so the reply may not be saved. Your text is still here. Check the connection and save again.
 diff --git a/mail/modules/AttachmentInfo.sys.mjs b/mail/modules/AttachmentInfo.sys.mjs
 index a9003439..38b3f18e 100644
 --- a/mail/modules/AttachmentInfo.sys.mjs
@@ -46726,10 +47450,10 @@ index 8a6e5738..61eb9fa2 100644
  ["browser_offlineSettings.js"]
 diff --git a/mail/test/browser/account/browser_jmapSettings.js b/mail/test/browser/account/browser_jmapSettings.js
 new file mode 100644
-index 00000000..e26b0184
+index 00000000..3c50e247
 --- /dev/null
 +++ b/mail/test/browser/account/browser_jmapSettings.js
-@@ -0,0 +1,763 @@
+@@ -0,0 +1,971 @@
 +/* Any copyright is dedicated to the Public Domain.
 + * http://creativecommons.org/publicdomain/zero/1.0/ */
 +
@@ -46747,6 +47471,12 @@ index 00000000..e26b0184
 +var { JmapAccountRegistry } = ChromeUtils.importESModule(
 +  "resource:///modules/jmap/JmapAccountRegistry.sys.mjs"
 +);
++
++var { JmapMethodError, JmapNetworkError } = ChromeUtils.importESModule(
++  "resource:///modules/jmap/JmapErrors.sys.mjs"
++);
++
++var { JmapFilters } = ChromeUtils.importESModule("resource:///modules/jmap/JmapFilters.sys.mjs");
 +
 +const PANE = "am-jmap.xhtml";
 +const accounts = [];
@@ -47389,6 +48119,8 @@ index 00000000..e26b0184
 +    const result = await call.call(this, method, args);
 +    if (method == "SieveScript/get") {
 +      result.args.state = state;
++      // Another client activated a script meanwhile.
++      result.args.list[0].isActive = state == "two";
 +    } else if (method == "Mailbox/get") {
 +      result.args.list = [{ id: "box", name: "Orders" }];
 +    }
@@ -47471,13 +48203,38 @@ index 00000000..e26b0184
 +    const win = doc.defaultView;
 +    await ready(doc);
 +    const subject = doc.getElementById("jmapVacationSubject");
++    const away = doc.getElementById("jmapVacationStatus").dataset;
++    const { call } = alice;
++    let failure = new JmapNetworkError("connection reset");
++    let onServer = "Away Alice";
++    alice.call = async function (method, args) {
++      const result = await call.call(this, method, args);
++      if (method == "VacationResponse/set") {
++        throw failure;
++      }
++      if (method == "VacationResponse/get") {
++        result.args.list[0].subject = onServer;
++      }
++      return result;
++    };
 +    subject.value = "Travel";
-+    alice.fails.add("VacationResponse/set");
 +    await win.saveVacation();
 +    Assert.equal(alice.sets("VacationResponse/set").length, 1);
-+    Assert.equal(subject.value, "Away Alice", "read back after a missing answer");
-+    Assert.equal(doc.getElementById("jmapVacationStatus").dataset.l10nId,
-+      "jmap-vacation-unconfirmed");
++    Assert.equal(subject.value, "Travel", "what was typed is kept");
++    Assert.equal(away.l10nId, "jmap-vacation-unconfirmed");
++    await checkTexts(doc);
++
++    onServer = "Travel";
++    await win.saveVacation();
++    Assert.equal(away.l10nId, "jmap-saved", "only the answer was lost");
++
++    failure = new JmapMethodError("Too long", { type: "invalidArguments" });
++    subject.value = "Holiday";
++    await win.saveVacation();
++    Assert.equal(subject.value, "Holiday", "what was typed is kept");
++    Assert.equal(away.l10nId, "jmap-error");
++    Assert.ok(away.l10nArgs.includes("Too long"), "the reason is shown");
++    Assert.ok(!doc.getElementById("jmapVacation").disabled, "and can be corrected");
 +
 +    await win.runSignInOperation("jmap-signin-progress", "jmap-signin-done", async () => {
 +      throw new Error("untrusted response");
@@ -47491,6 +48248,181 @@ index 00000000..e26b0184
 +    await win.loadMissing();
 +    await ready(doc);
 +    Assert.equal(subject.value, "Away Bob");
++  });
++});
++
++/** Every text on the page exists. A missing one is only a warning in the log. */
++async function checkTexts(doc) {
++  const keys = [...doc.querySelectorAll("[data-l10n-id]")].map(e => doc.l10n.getAttributes(e));
++  // A label made only when its page is opened.
++  keys.push({ id: "jmap-personal-sender" });
++  const messages = await doc.l10n.formatMessages(keys);
++  Assert.deepEqual(
++    keys.filter((key, i) => !messages[i]).map(key => key.id),
++    [],
++    "no text is missing"
++  );
++}
++
++/** An out-of-office reply does not need a server that has Sieve. */
++add_task(async function test_vacation_without_sieve() {
++  const [alice] = reset();
++  const sieve = "urn:ietf:params:jmap:sieve";
++  alice.supports = capability => capability != sieve;
++  alice.getAccountId = capability => {
++    if (capability == sieve) {
++      throw new Error("No JMAP account supports the capability");
++    }
++    return "a1";
++  };
++  await open_advanced_settings(async tab => {
++    const doc = await show(tab, 0);
++    await wait(() => !doc.getElementById("jmapVacation").disabled, "reply is loaded");
++    doc.getElementById("jmapVacationSubject").value = "Travel";
++    await doc.defaultView.saveVacation();
++    Assert.equal(doc.getElementById("jmapVacationStatus").dataset.l10nId, "jmap-saved");
++    Assert.equal(
++      alice.sets("VacationResponse/set")[0].update.singleton.subject,
++      "Travel"
++    );
++  });
++});
++
++add_task(async function test_script_save_refused_or_changed_elsewhere() {
++  const [alice] = reset();
++  const { call } = alice;
++  let state = 1;
++  let answer = () => ({ notUpdated: { s1: { type: "overQuota", description: "Too large" } } });
++  let blobId = "b1";
++  alice.call = async function (method, args) {
++    const result = await call.call(this, method, args);
++    if (method == "SieveScript/get") {
++      result.args.state = String(state);
++      result.args.list[0].blobId = blobId;
++    } else if (method == "SieveScript/set") {
++      result.args = answer();
++    }
++    return result;
++  };
++  await open_advanced_settings(async tab => {
++    const doc = await show(tab, 0);
++    await ready(doc);
++    const status = doc.getElementById("jmapSieveStatus").dataset;
++    const editor = doc.getElementById("jmapSieveEditor");
++    const save = doc.getElementById("jmapSieveSave");
++    const open = async () => {
++      editButton(doc, 0).click();
++      await wait(() => !editor.disabled && editor.value, "script is shown");
++      editor.value = "# mine";
++    };
++    await open();
++    await doc.defaultView.saveScript();
++    Assert.equal(status.l10nId, "jmap-error");
++    Assert.ok(status.l10nArgs.includes("Too large"), "the reason is shown");
++    Assert.equal(editor.value, "# mine");
++    Assert.ok(!save.disabled, "it can be corrected and saved again");
++
++    // Stalwart changes the state for its own script, with every sender list.
++    state++;
++    answer = () => ({});
++    await doc.defaultView.saveScript();
++    Assert.equal(status.l10nId, "jmap-saved");
++    Assert.equal(alice.sets("SieveScript/set").at(-1).ifInState, "2");
++
++    await open();
++    answer = () => {
++      throw new JmapNetworkError("connection reset");
++    };
++    await doc.defaultView.saveScript();
++    Assert.equal(status.l10nId, "jmap-rule-check-save", "the outcome is unknown");
++    Assert.ok(save.disabled);
++
++    await open();
++    const sent = alice.sets("SieveScript/set").length;
++    blobId = "changed";
++    await doc.defaultView.saveScript();
++    Assert.equal(status.l10nId, "jmap-rule-stale", "another client changed the script");
++    Assert.equal(alice.sets("SieveScript/set").length, sent, "and it is not overwritten");
++  });
++});
++
++/** The menu entries of a message, while the page is already open. */
++add_task(async function test_message_menu_with_open_page() {
++  const [alice] = reset();
++  await open_advanced_settings(async tab => {
++    const doc = await show(tab, 0);
++    await ready(doc);
++    const server = accounts[0].incomingServer;
++    const cards = doc.getElementById("jmapCards");
++    const sender = () => cards.querySelector("textarea")?.value;
++    const click = email =>
++      window.MsgAccountManager(PANE, server, { key: server.key, sender: email, list: null });
++    const { call } = alice;
++    alice.call = async function (method, args) {
++      const result = await call.call(this, method, args);
++      if (method == "Mailbox/get") {
++        result.args.list = [{ id: "box", name: "Orders" }];
++      }
++      return result;
++    };
++    await click("one@example.org");
++    await wait(() => sender() == "one@example.org", "first sender");
++    cards.querySelector('option[value="box"]').selected = true;
++    cards.querySelector('[data-l10n-id="jmap-rule-apply"]').click();
++    Assert.equal(cards.querySelectorAll("li").length, 1);
++    await click("two@example.org");
++    await wait(() => sender() == "two@example.org", "second sender");
++    cards.querySelector('[data-l10n-id="jmap-rule-cancel"]').click();
++    Assert.equal(cards.querySelectorAll("li").length, 1, "the unsaved rule is kept");
++    Assert.equal(tab.browser.contentDocument.documentElement.jmapAction, null);
++
++    // The list could not be loaded when the page was opened.
++    doc.defaultView.closeEditor();
++    doc.defaultView.gView.scripts = null;
++    await click("three@example.org");
++    await wait(() => sender() == "three@example.org", "loaded again for the action");
++    Assert.equal(tab.browser.contentDocument.documentElement.jmapAction, null);
++  });
++});
++
++/** Rules with hand-written code between them can not end up unsaveable. */
++add_task(async function test_rules_that_have_to_stay() {
++  reset();
++  await open_advanced_settings(async tab => {
++    const doc = await show(tab, 0);
++    await ready(doc);
++    const win = doc.defaultView;
++    await win.prepareMoveRule("one@example.org");
++    const cards = doc.getElementById("jmapCards");
++    const button = name => cards.querySelector(`[data-l10n-id="jmap-rule-${name}"]`);
++    button("cancel").click();
++    const { model } = win.gEditor;
++    for (const name of ["One", "Two", "Three"]) {
++      const rule = JmapFilters.moveFrom("one@example.org", name);
++      rule.actions[0].value = name;
++      model.meta.rules.push(rule);
++    }
++    model.fixed = model.meta.rules.slice(0, 2).map(rule => rule.id);
++    win.ruleUI.render(win.gEditor);
++    const names = () => model.meta.rules.filter(r => r.enabled).map(r => r.name).join();
++    const status = doc.getElementById("jmapSieveStatus").dataset;
++    const refused = async what => {
++      Assert.equal(names(), "One,Two,Three", what);
++      Assert.equal(status.l10nId, "jmap-rule-fixed", what);
++      Assert.ok(win.ruleUI.text(win.gEditor), "can be saved");
++      win.setStatus("jmapSieveStatus", null);
++    };
++    button("delete").click();
++    await refused("delete");
++    const box = cards.querySelector("li input[type=checkbox]");
++    box.click();
++    await refused("switch off");
++    Assert.ok(box.checked);
++    cards.querySelector("li").focus();
++    EventUtils.synthesizeKey("KEY_ArrowDown", { altKey: true }, win);
++    await refused("move");
++    [...cards.querySelectorAll("[data-l10n-id=jmap-rule-delete]")].at(-1).click();
++    Assert.equal(names(), "One,Two", "a rule after the code is free");
 +  });
 +});
 diff --git a/mail/test/browser/composition/browser4.toml b/mail/test/browser/composition/browser4.toml
@@ -51757,7 +52689,7 @@ index ad8a63c3..be2b76ad 100644
          treeitem.id = accountKey;
          // Load the 'open' state of the account from XULStore.json.
 diff --git a/mailnews/base/prefs/content/accountUtils.js b/mailnews/base/prefs/content/accountUtils.js
-index 4033c95f..8bba2b99 100644
+index 4033c95f..2eeb207d 100644
 --- a/mailnews/base/prefs/content/accountUtils.js
 +++ b/mailnews/base/prefs/content/accountUtils.js
 @@ -121,7 +121,7 @@ function showCalendarWizard() {
@@ -51777,15 +52709,20 @@ index 4033c95f..8bba2b99 100644
            browser.contentDocument.documentElement.server = server;
            browser.contentDocument.documentElement.selectPage = selectPage;
            browser.contentDocument.getElementById("accounttree").focus();
-@@ -155,6 +156,7 @@ async function MsgAccountManager(selectPage, server) {
+@@ -155,6 +156,12 @@ async function MsgAccountManager(selectPage, server) {
    for (const tabInfo of tabmail.tabInfo) {
      const tab = tabmail.getTabForBrowser(tabInfo.browser);
      if (tab?.urlbar?.value == "about:accountsettings") {
++      const page = tab.browser.contentDocument.getElementById("contentFrame");
++      if (jmapAction && page?.contentWindow.onJmapAction?.(jmapAction)) {
++        tabmail.switchToTab(tabInfo);
++        return;
++      }
 +      tab.browser.contentDocument.documentElement.jmapAction = jmapAction;
        tab.browser.contentDocument.documentElement.server = server;
        tab.browser.contentDocument.documentElement.selectPage = selectPage;
        tab.browser.contentWindow.onLoad();
-@@ -167,6 +169,7 @@ async function MsgAccountManager(selectPage, server) {
+@@ -167,6 +174,7 @@ async function MsgAccountManager(selectPage, server) {
    tabmail.openTab("contentTab", {
      url: "about:accountsettings",
      onLoad(event, browser) {
@@ -51795,10 +52732,10 @@ index 4033c95f..8bba2b99 100644
        browser.contentDocument.getElementById("accounttree").focus();
 diff --git a/mailnews/base/prefs/content/am-jmap-pages.js b/mailnews/base/prefs/content/am-jmap-pages.js
 new file mode 100644
-index 00000000..99ea6742
+index 00000000..3dd42e95
 --- /dev/null
 +++ b/mailnews/base/prefs/content/am-jmap-pages.js
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,108 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -51894,20 +52831,25 @@ index 00000000..99ea6742
 +    view.personalClient = client;
 +  }
 +  JmapPages.showStalwart(supported);
-+  const root = parent.document.documentElement;
-+  if (supported && root.jmapAction?.list && root.jmapAction.key == view.server.key) {
-+    view.senderAction = root.jmapAction;
-+    root.jmapAction = null;
-+    JmapPages.select(document.getElementById("jmapTabSenders"));
++  if (supported) {
++    await takeJmapAction(view);
++  } else {
++    dropJmapAction(view, true);
++    // A saved admin key can be removed also when the server can't be reached.
++    const keep = !client || (await getServerAdmin().keyStatus(view.server)) != "none";
++    if (view != gView) {
++      return;
++    }
++    document.getElementById("jmapTabServer").hidden = !keep;
 +  }
 +  await updatePageTitle(view, supported);
 +}
 diff --git a/mailnews/base/prefs/content/am-jmap-personal.js b/mailnews/base/prefs/content/am-jmap-personal.js
 new file mode 100644
-index 00000000..82600731
+index 00000000..90756208
 --- /dev/null
 +++ b/mailnews/base/prefs/content/am-jmap-personal.js
-@@ -0,0 +1,424 @@
+@@ -0,0 +1,429 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -52108,7 +53050,9 @@ index 00000000..82600731
 +      const rows = await this.api.list(type, "mail");
 +      if (!this.current) return;
 +      this.body.append(this.node("h2", blocked ? "blocked" : "safe"));
-+      const address = this.input("sender", "email");
++      // Stalwart also takes a whole domain, as @example.org.
++      const address = this.input("sender");
++      address.pattern = "\\S*@\\S+";
 +      address.required = true;
 +      if (action?.list == type) {
 +        address.value = action.sender;
@@ -52244,11 +53188,13 @@ index 00000000..82600731
 +    }
 +    const until = this.input("until", "date");
 +    let editing = null;
++    // The website as it was put in the field.
++    let shown = "";
 +    const save = this.button("create", () => {
 +      const data = {
 +        id: editing?.id,
 +        description: description.value,
-+        website: website.value.trim(),
++        website: editing && website.value == shown ? undefined : website.value.trim(),
 +        domain: domain.value,
 +        prefix: prefix.value.trim(),
 +        until: until.value,
@@ -52261,6 +53207,7 @@ index 00000000..82600731
 +      cancel.hidden = !row;
 +      description.value = row?.description ?? "";
 +      website.value = row?.url || row?.forDomain || "";
++      shown = website.value;
 +      document.l10n.setAttributes(save, row ? "jmap-personal-update" : "jmap-personal-create");
 +      description.focus();
 +    };
@@ -52334,10 +53281,10 @@ index 00000000..82600731
 +};
 diff --git a/mailnews/base/prefs/content/am-jmap-rules.js b/mailnews/base/prefs/content/am-jmap-rules.js
 new file mode 100644
-index 00000000..03d4d725
+index 00000000..0dd403bd
 --- /dev/null
 +++ b/mailnews/base/prefs/content/am-jmap-rules.js
-@@ -0,0 +1,434 @@
+@@ -0,0 +1,455 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -52347,7 +53294,7 @@ index 00000000..03d4d725
 +
 +const { JmapFilters } = ChromeUtils.importESModule("resource:///modules/jmap/JmapFilters.sys.mjs");
 +
-+const ruleUI = {
++var ruleUI = {
 +  node(tag, label, attrs) {
 +    const element = document.createElement(tag);
 +    if (label)
@@ -52458,10 +53405,21 @@ index 00000000..03d4d725
 +    const cards = this.node("ol");
 +    const rules = editor.model.meta.rules;
 +    let dragged;
++    // Refuse at once what could not be saved later.
++    const change = (apply, undo) => {
++      apply();
++      if (JmapFilters.keepsOrder(editor.model)) {
++        return true;
++      }
++      undo();
++      setStatus("jmapSieveStatus", "jmap-rule-fixed", null, true);
++      return false;
++    };
 +    const move = (from, to) => {
 +      if (from == to || to < 0 || to >= rules.length) return;
-+      const [rule] = rules.splice(from, 1);
-+      rules.splice(to, 0, rule);
++      const rule = rules[from];
++      const put = (a, b) => rules.splice(b, 0, ...rules.splice(a, 1));
++      if (!change(() => put(from, to), () => put(to, from))) return;
 +      this.render(editor, to);
 +      setStatus("jmapSieveStatus", "jmap-rule-moved", { name: rule.name, position: to + 1 });
 +    };
@@ -52496,7 +53454,12 @@ index 00000000..03d4d725
 +      li.append(name, summary);
 +      const enabled = this.input(li, "enabled", rule.enabled, "checkbox");
 +      enabled.addEventListener("change", () => {
-+        rule.enabled = enabled.checked;
++        const { checked } = enabled;
++        const isDone = change(
++          () => (rule.enabled = checked),
++          () => (rule.enabled = !checked)
++        );
++        if (!isDone) enabled.checked = !checked;
 +      });
 +      li.append(
 +        this.button("edit", () => this.edit(editor, rule, i)),
@@ -52508,7 +53471,7 @@ index 00000000..03d4d725
 +          )
 +        ),
 +        this.button("delete", () => {
-+          rules.splice(i, 1);
++          if (!change(() => rules.splice(i, 1), () => rules.splice(i, 0, rule))) return;
 +          this.render(editor, Math.min(i, rules.length - 1));
 +        }),
 +        this.button("run", () => this.run(editor, rule))
@@ -52528,12 +53491,17 @@ index 00000000..03d4d725
 +          document.getElementById("jmapRaw").hidden = false;
 +          editor.model = null;
 +          input.focus();
-+        } catch {
-+          setStatus("jmapSieveStatus", "jmap-rule-invalid", null, true);
++        } catch (e) {
++          setStatus("jmapSieveStatus", this.problem(e), null, true);
 +        }
 +      })
 +    );
 +    cards.children[focus]?.focus();
++  },
++
++  /** The message for an error of `text`. */
++  problem(error) {
++    return error?.fixedOrder ? "jmap-rule-fixed" : "jmap-rule-invalid";
 +  },
 +
 +  text(editor) {
@@ -52974,10 +53942,10 @@ index 00000000..8492eeef
 +};
 diff --git a/mailnews/base/prefs/content/am-jmap-sieve.js b/mailnews/base/prefs/content/am-jmap-sieve.js
 new file mode 100644
-index 00000000..6b298e1d
+index 00000000..5710c2b3
 --- /dev/null
 +++ b/mailnews/base/prefs/content/am-jmap-sieve.js
-@@ -0,0 +1,479 @@
+@@ -0,0 +1,495 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -53011,6 +53979,7 @@ index 00000000..6b298e1d
 +      if (view == gView) {
 +        box.disabled = true;
 +        setStatus("jmapSieveStatus", "jmap-sieve-unsupported");
++        dropJmapAction(view, false);
 +      }
 +      return;
 +    }
@@ -53033,18 +54002,10 @@ index 00000000..6b298e1d
 +    document.getElementById("jmapSieveNew").disabled = false;
 +    renderScripts(list ?? []);
 +    setStatus("jmapSieveStatus", null);
-+    const root = parent.document.documentElement;
-+    if (
-+      root.jmapAction?.sender &&
-+      !root.jmapAction.list &&
-+      root.jmapAction.key == view.server.key
-+    ) {
-+      const { sender } = root.jmapAction;
-+      root.jmapAction = null;
-+      await prepareMoveRule(sender);
-+    }
++    await takeJmapAction(view);
 +  } catch (e) {
 +    if (view == gView) {
++      dropJmapAction(view, false);
 +      setErrorStatus("jmapSieveStatus", e);
 +    }
 +  }
@@ -53076,6 +54037,10 @@ index 00000000..6b298e1d
 +      const note = document.createElement("small");
 +      document.l10n.setAttributes(note, "jmap-rule-managed-description");
 +      row.append(name, note);
++      if (!scripts.some(s => s.isActive)) {
++        // Nothing else could switch it on again.
++        row.append(toggle);
++      }
 +    } else {
 +      row.append(
 +        name,
@@ -53104,10 +54069,15 @@ index 00000000..6b298e1d
 +// the active script runs it. Never rewrite a hand-edited script to do it.
 +async function checkManaged(view, id = null) {
 +  const client = await connect(view.server);
-+  const accountId = checkAccount(client, CAP.Sieve, view.sieveAccount);
-+  if (!client.supportsAccount?.("urn:stalwart:jmap", accountId)) {
++  let accountId = null;
++  try {
++    // An out-of-office reply doesn't need a server with Sieve.
++    accountId = client.supports(CAP.Sieve) ? client.getAccountId(CAP.Sieve) : null;
++  } catch {}
++  if (!accountId || !client.supportsAccount?.("urn:stalwart:jmap", accountId)) {
 +    return null;
 +  }
++  checkAccount(client, CAP.Sieve, view.sieveAccount);
 +  const { list, state } = await jmapCall(
 +    view.server,
 +    "SieveScript/get",
@@ -53122,12 +54092,16 @@ index 00000000..6b298e1d
 +  if (script && script.name != MANAGED_SCRIPT) {
 +    const { blob } = await client.download(script.blobId, { accountId, type: "application/sieve" });
 +    if (!JmapFilters.includesManaged(await blob.text())) {
-+      throw Object.assign(new Error(await document.l10n.formatValue("jmap-rule-managed")), {
-+        managed: true,
-+      });
++      throw await managedError();
 +    }
 +  }
 +  return state;
++}
++
++async function managedError() {
++  return Object.assign(new Error(await document.l10n.formatValue("jmap-rule-managed")), {
++    managed: true,
++  });
 +}
 +
 +async function setActive(id) {
@@ -53198,7 +54172,8 @@ index 00000000..6b298e1d
 +    let restored = false;
 +    try {
 +      const { list = [], state } = await read();
-+      restored = !list.some(s => s.id == id) || list.some(s => s.isActive);
++      restored =
++        !list.some(s => s.id == id) || list.some(s => s.isActive && s.name != MANAGED_SCRIPT);
 +      if (!restored) {
 +        await sieveSet(view, {
 +          ...(state ? { ifInState: state } : {}),
@@ -53258,6 +54233,11 @@ index 00000000..6b298e1d
 +  }
 +}
 +
++/** The active script, other than the one of the server. */
++function activeScript(scripts) {
++  return scripts?.find(s => s.isActive && s.name != MANAGED_SCRIPT);
++}
++
 +async function editScript(script) {
 +  const { server, sieveAccount } = gView;
 +  if (!sieveAccount) {
@@ -53266,7 +54246,7 @@ index 00000000..6b298e1d
 +    return;
 +  }
 +  closeEditor();
-+  const editor = { script, account: sieveAccount, state: gView.sieveState };
++  const editor = { script, account: sieveAccount, active: activeScript(gView.scripts)?.id };
 +  gEditor = editor;
 +  document.getElementById("jmapSieveName").value = script?.name ?? "";
 +  const input = document.getElementById("jmapSieveEditor");
@@ -53288,7 +54268,7 @@ index 00000000..6b298e1d
 +      return;
 +    }
 +    // The list can be older than the last save.
-+    const { list, state } = await jmapCall(
++    const { list } = await jmapCall(
 +      server,
 +      "SieveScript/get",
 +      { ids: [script.id] },
@@ -53298,7 +54278,6 @@ index 00000000..6b298e1d
 +    const current = list?.find(s => s.id == script.id);
 +    if (!current) throw new Error(await document.l10n.formatValue("jmap-rule-stale"));
 +    editor.script = current;
-+    editor.state = state;
 +    const { blob } = await client.download(current.blobId, {
 +      accountId,
 +      type: "application/sieve",
@@ -53353,20 +54332,24 @@ index 00000000..6b298e1d
 +    CAP.Sieve,
 +    editor.account
 +  );
++  // The state alone tells nothing: Stalwart changes it with every
++  // out-of-office reply and sender list, for its own script.
++  const active = activeScript(list);
++  const current = editor.script && list.find(s => s.id == editor.script.id);
 +  if (
-+    (editor.state && state != editor.state) ||
-+    (editor.script && !list.some(s => s.id == editor.script.id && s.blobId == editor.script.blobId))
++    editor.script
++      ? current?.blobId != editor.script.blobId || current.name != editor.script.name
++      : active?.id != editor.active
 +  ) {
 +    throw Object.assign(new Error("stateMismatch"), { type: "stateMismatch" });
 +  }
-+  const active = list.find(s => s.isActive);
-+  const activate = editor.model && !editor.script && (!active || active.name == MANAGED_SCRIPT);
++  const activate = editor.model && !editor.script && !active;
 +  if (
 +    client.supportsAccount?.("urn:stalwart:jmap", accountId) &&
-+    (activate || editor.script?.isActive || !active) &&
++    (activate || current?.isActive) &&
 +    !JmapFilters.includesManaged(text)
 +  ) {
-+    return document.l10n.formatValue("jmap-rule-managed");
++    throw await managedError();
 +  }
 +  const args = editor.script
 +    ? { update: { [editor.script.id]: { name, blobId } } }
@@ -53385,8 +54368,8 @@ index 00000000..6b298e1d
 +  let text;
 +  try {
 +    text = ruleUI.text(editor);
-+  } catch {
-+    setStatus("jmapSieveStatus", "jmap-rule-invalid", null, true);
++  } catch (e) {
++    setStatus("jmapSieveStatus", ruleUI.problem(e), null, true);
 +    return;
 +  }
 +  const name = document.getElementById("jmapSieveName").value.trim() || null;
@@ -53414,7 +54397,10 @@ index 00000000..6b298e1d
 +      setStatus("jmapSieveStatus", "jmap-saved");
 +    }
 +  } catch (e) {
-+    if (editor == gEditor && (editor.sending || e.type == "stateMismatch")) {
++    // After a refusal nothing was saved: say why, and let the user correct it.
++    const unconfirmed = editor.sending && isOutcomeUnknown(e);
++    editor.sending = false;
++    if (editor == gEditor && (unconfirmed || e.type == "stateMismatch")) {
 +      await loadSieve();
 +      if (editor == gEditor) {
 +        setStatus(
@@ -53423,7 +54409,6 @@ index 00000000..6b298e1d
 +          null,
 +          true
 +        );
-+        editor.sending = false;
 +        editor.stale = true;
 +      }
 +    } else {
@@ -53441,8 +54426,7 @@ index 00000000..6b298e1d
 +  const view = gView;
 +  JmapPages.select(document.getElementById("jmapTabFilters"));
 +  if (!gEditor) {
-+    const active = view.scripts.find(s => s.isActive && s.name != MANAGED_SCRIPT);
-+    await editScript(active ?? null);
++    await editScript(activeScript(view.scripts) ?? null);
 +  }
 +  const editor = gEditor;
 +  if (view != gView || !editor?.model || editor.account != view.sieveAccount) {
@@ -53810,10 +54794,10 @@ index 00000000..720b8de5
 +}
 diff --git a/mailnews/base/prefs/content/am-jmap-vacation.js b/mailnews/base/prefs/content/am-jmap-vacation.js
 new file mode 100644
-index 00000000..01446e25
+index 00000000..0adf5352
 --- /dev/null
 +++ b/mailnews/base/prefs/content/am-jmap-vacation.js
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,153 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -53884,16 +54868,42 @@ index 00000000..01446e25
 +  }
 +}
 +
++/**
++ * Whether the server has this reply now, for when the answer to a change was
++ * lost. The form is left alone: it holds what the user typed.
++ */
++async function hasVacation(view, patch) {
++  try {
++    const { list } = await jmapCall(
++      view.server,
++      "VacationResponse/get",
++      { ids: ["singleton"] },
++      CAP.Vacation,
++      view.vacationAccount
++    );
++    const same = (name, value, stored = list[0][name] || null) =>
++      value === stored ||
++      (name.endsWith("Date") && !!value && !!stored && Date.parse(value) == Date.parse(stored));
++    return (
++      !!list[0].isEnabled == patch.isEnabled &&
++      Object.entries(patch).every(([name, value]) => name == "isEnabled" || same(name, value))
++    );
++  } catch {
++    return false;
++  }
++}
++
 +async function saveVacation() {
 +  const view = gView;
 +  let sent = false;
++  let patch;
 +  const save = document.getElementById("jmapVacationSave");
 +  if (save.disabled) return;
 +  save.disabled = true;
 +  setStatus("jmapVacationStatus", "jmap-saving");
 +  try {
 +    const html = document.getElementById("jmapVacationHtml").value;
-+    const patch = {
++    patch = {
 +      isEnabled: document.getElementById("jmapVacationEnabled").checked,
 +      subject: document.getElementById("jmapVacationSubject").value || null,
 +      textBody: document.getElementById("jmapVacationText").value || null,
@@ -53918,17 +54928,21 @@ index 00000000..01446e25
 +    );
 +    const err = result?.notUpdated?.singleton;
 +    if (err) {
-+      sent = false;
 +      throw new Error(err.description || err.type);
 +    }
 +    if (view == gView) {
 +      setStatus("jmapVacationStatus", "jmap-saved");
 +    }
 +  } catch (e) {
-+    if (sent && view == gView) {
-+      await loadVacation();
++    if (sent && isOutcomeUnknown(e) && view == gView) {
++      const saved = await hasVacation(view, patch);
 +      if (view == gView) {
-+        setStatus("jmapVacationStatus", "jmap-vacation-unconfirmed", null, true);
++        setStatus(
++          "jmapVacationStatus",
++          saved ? "jmap-saved" : "jmap-vacation-unconfirmed",
++          null,
++          !saved
++        );
 +      }
 +    } else {
 +      reportFailedSave(view, "jmapVacationStatus", e);
@@ -53939,10 +54953,10 @@ index 00000000..01446e25
 +}
 diff --git a/mailnews/base/prefs/content/am-jmap.js b/mailnews/base/prefs/content/am-jmap.js
 new file mode 100644
-index 00000000..c7f449b6
+index 00000000..50ef624d
 --- /dev/null
 +++ b/mailnews/base/prefs/content/am-jmap.js
-@@ -0,0 +1,518 @@
+@@ -0,0 +1,585 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -54169,6 +55183,73 @@ index 00000000..c7f449b6
 +    return client.supports(capability);
 +  } catch (e) {
 +    return true;
++  }
++}
++
++/**
++ * Whether a change may have been made although it failed.
++ *
++ * @param {Error} error
++ * @returns {boolean}
++ */
++function isOutcomeUnknown(error) {
++  return ChromeUtils.importESModule(
++    "resource:///modules/jmap/JmapErrors.sys.mjs"
++  ).isOutcomeUnknown(error);
++}
++
++/**
++ * Called when a menu entry of a message leads here and the page is already
++ * open. It is not loaded again: that would discard rules not saved yet.
++ *
++ * @param {{key: string, sender: string, list: ?string}} action
++ * @returns {boolean} False if another account is shown.
++ */
++function onJmapAction(action) {
++  if (gView?.server?.key != action.key) {
++    return false;
++  }
++  parent.document.documentElement.jmapAction = action;
++  let done;
++  if (action.list ? gView.personal : gView.scripts) {
++    done = takeJmapAction(gView);
++  } else {
++    // Loading failed before, or did not end yet. Either way this ends with the
++    // action done or forgotten.
++    done = action.list ? loadPages(gView) : loadSieve();
++  }
++  done.catch(console.error);
++  return true;
++}
++
++/** Do what a menu entry of a message asked for, once its page is loaded. */
++async function takeJmapAction(view) {
++  const root = parent.document.documentElement;
++  const action = root.jmapAction;
++  if (
++    view != gView ||
++    action?.key != view.server.key ||
++    !(action.list ? view.personal : view.scripts)
++  ) {
++    return;
++  }
++  root.jmapAction = null;
++  if (action.list) {
++    view.senderAction = action;
++    JmapPages.select(document.getElementById("jmapTabSenders"));
++  } else {
++    await prepareMoveRule(action.sender);
++  }
++}
++
++/** Forget a menu entry whose page can't be shown, or it would run later. */
++function dropJmapAction(view, isList) {
++  const root = parent.document.documentElement;
++  if (root.jmapAction?.key == view.server.key && !!root.jmapAction.list == isList) {
++    root.jmapAction = null;
++    if (!isList) {
++      JmapPages.select(document.getElementById("jmapTabFilters"));
++    }
 +  }
 +}
 +
@@ -59382,10 +60463,10 @@ index 00000000..124637b0
 +}
 diff --git a/mailnews/protocols/jmap/modules/JmapFilters.sys.mjs b/mailnews/protocols/jmap/modules/JmapFilters.sys.mjs
 new file mode 100644
-index 00000000..eb661255
+index 00000000..aa7bd70a
 --- /dev/null
 +++ b/mailnews/protocols/jmap/modules/JmapFilters.sys.mjs
-@@ -0,0 +1,464 @@
+@@ -0,0 +1,492 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -59611,15 +60692,16 @@ index 00000000..eb661255
 +
 +// Find complete top-level statements. Strings, comments and multi-line
 +// literals may themselves contain braces or convincing-looking markers.
++const TOKENS =
++  /"(?:\\[^\r\n]|[^"\\])*"|\/\*[\s\S]*?\*\/|#[^\r\n]*|text:[ \t]*(?:#[^\r\n]*)?\r?\n[\s\S]*?^\.\r?$|[{};]|[a-z_][\w-]*|\S/gim;
++
 +function scan(text) {
-+  const pattern =
-+    /"(?:\\[^\r\n]|[^"\\])*"|\/\*[\s\S]*?\*\/|#[^\r\n]*|text:[ \t]*(?:#[^\r\n]*)?\r?\n[\s\S]*?^\.\r?$|[{};]|[a-z_][\w-]*|\S/gim;
 +  let depth = 0,
 +    start = -1,
 +    marker = -1,
 +    server = false;
 +  const result = [];
-+  for (const m of text.matchAll(pattern)) {
++  for (const m of text.matchAll(TOKENS)) {
 +    const token = m[0];
 +    if (token.startsWith("#")) {
 +      if (!depth && start < 0) {
@@ -59644,13 +60726,24 @@ index 00000000..eb661255
 +  return result;
 +}
 +
++// Stalwart leaves the active script alone if it has a personal include of the
++// managed one, wherever that is (managed_script_included_by in its source).
 +function includesManaged(text) {
-+  try {
-+    const first = scan(text).find(s => !/^require\b/i.test(s.source));
-+    return /^include\s+(?::(?:optional|personal|once)\s+)*"managed"\s*;$/i.test(first?.source);
-+  } catch {
-+    return false;
++  let include = null;
++  for (const [token] of text.matchAll(TOKENS)) {
++    if (token.startsWith("#") || token.startsWith("/*")) continue;
++    if (/^include$/i.test(token)) {
++      include = { global: false };
++    } else if (include && token.startsWith('"')) {
++      if (token == '"managed"' && !include.global) return true;
++      include = null;
++    } else if (include && /^global$/i.test(token)) {
++      include.global = true;
++    } else if (include && !/^(?::|personal|optional|once)$/i.test(token)) {
++      include = null;
++    }
 +  }
++  return false;
 +}
 +
 +function validDomain(value) {
@@ -59714,20 +60807,37 @@ index 00000000..eb661255
 +      const actual = normalize(body.slice(statement.marker, statement.end));
 +      if (!formats.some(ext => block(rules[i], ext) == actual)) return null;
 +    }
++    // An "else" belongs to the rule before it. Another rule put between them
++    // would take it over.
++    if (statements.some((s, i) => /^els(?:e|if)\b/i.test(s.source) && statements[i - 1]?.marker >= 0))
++      return null;
 +    const at = marked[0]?.marker ?? body.length;
 +    // A hand-written stop between two rules must still run before the
 +    // second one. Preserve each intervening block in its original slot.
 +    const gaps = marked.slice(1).map((row, i) => body.slice(marked[i].end, row.marker));
 +    const after = body.slice(marked.at(-1)?.end ?? body.length);
-+    return { meta, before: body.slice(0, at), gaps, after };
++    // Code between two rules is written for exactly these. While there is
++    // some, they stay where they are.
++    const fixed = gaps.some(gap => scan(gap).length) ? rules.map(r => r.id) : [];
++    return { meta, before: body.slice(0, at), gaps, after, fixed };
 +  } catch {
 +    return null;
 +  }
 +}
 +
-+function generate({ meta, before, after, gaps = [] }, extensions, stalwart) {
++// Whether the rules around hand-written code are still where it expects them.
++function keepsOrder({ meta, fixed = [] }) {
++  const enabled = meta.rules.filter(r => r.enabled);
++  return fixed.every((id, i) => enabled[i]?.id == id);
++}
++
++function generate({ meta, before, after, gaps = [], fixed = [] }, extensions, stalwart) {
++  const enabled = meta.rules.filter(r => r.enabled);
++  if (!keepsOrder({ meta, fixed })) {
++    throw Object.assign(new Error("fixed order"), { fixedOrder: true });
++  }
 +  const needs = new Set();
-+  const rules = meta.rules.filter(r => r.enabled).map(r => block(r, extensions, needs));
++  const rules = enabled.map(r => block(r, extensions, needs));
 +  if (
 +    meta.rules.some(
 +      r =>
@@ -59746,10 +60856,9 @@ index 00000000..eb661255
 +    pos = row.end;
 +    for (const match of row.source.matchAll(/"([^"]+)"/g)) needs.delete(match[1]);
 +  }
-+  const include = stalwart && !includesManaged(before);
++  const include = stalwart && !includesManaged([before, ...gaps, after].join("\n"));
 +  if (include) {
-+    if (!extensions.includes("include") || /include\b[^;]*"managed"/i.test(before + after))
-+      throw new Error("unsafe include");
++    if (!extensions.includes("include")) throw new Error("unsafe include");
 +    if (!statements.some(r => /^require\b[^;]*"include"/.test(r.source))) needs.add("include");
 +  }
 +  const extra = needs.size ? "\nrequire [" + [...needs].sort().map(quote).join(", ") + "];" : "";
@@ -59849,7 +60958,7 @@ index 00000000..eb661255
 +  return result;
 +}
 +
-+export const JmapFilters = { fields, actions, open, generate, includesManaged, moveFrom, plan };
++export const JmapFilters = { fields, actions, open, generate, keepsOrder, includesManaged, moveFrom, plan };
 diff --git a/mailnews/protocols/jmap/modules/JmapFolderStore.sys.mjs b/mailnews/protocols/jmap/modules/JmapFolderStore.sys.mjs
 new file mode 100644
 index 00000000..73edfad3
@@ -89377,10 +90486,10 @@ index 00000000..41d6b9a2
 +});
 diff --git a/mailnews/protocols/jmap/test/unit/test_jmap_sieve_rules.js b/mailnews/protocols/jmap/test/unit/test_jmap_sieve_rules.js
 new file mode 100644
-index 00000000..42110a24
+index 00000000..be710ced
 --- /dev/null
 +++ b/mailnews/protocols/jmap/test/unit/test_jmap_sieve_rules.js
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,171 @@
 +/* Any copyright is dedicated to the Public Domain.
 + * http://creativecommons.org/publicdomain/zero/1.0/ */
 +
@@ -89420,7 +90529,12 @@ index 00000000..42110a24
 +  Assert.ok(saved.includes("spamtest :percent"));
 +  Assert.ok(JmapFilters.includesManaged(saved));
 +  Assert.ok(!JmapFilters.includesManaged('# include :personal "managed";'));
-+  Assert.ok(!JmapFilters.includesManaged('if false { include "managed"; }'));
++  // As Stalwart 1.3.2 sees it: a personal include anywhere in the script.
++  Assert.ok(JmapFilters.includesManaged('if false { include "managed"; }'));
++  Assert.ok(JmapFilters.includesManaged('keep;\ninclude :personal :optional "managed";'));
++  Assert.ok(!JmapFilters.includesManaged('include :global "managed";'));
++  Assert.ok(!JmapFilters.includesManaged('include "other"; fileinto "managed";'));
++  Assert.ok(!JmapFilters.includesManaged('require ["include"]; fileinto "managed";'));
 +  Assert.ok(saved.includes('"mine":{"keep":"*\\/","b":1,"a":0},"rules"'));
 +  const again = JmapFilters.open(saved);
 +  Assert.equal(JmapFilters.generate(again, extensions, true), saved);
@@ -89445,6 +90559,68 @@ index 00000000..42110a24
 +  Assert.deepEqual(plan, { e1: { "mailboxIds/inbox": null, "mailboxIds/a~1b": true } });
 +  rule.actions[0].type = "forward";
 +  Assert.throws(() => JmapFilters.plan(rule, [email], "inbox"), /unsupported/);
++});
++
++add_task(function test_layouts_of_bulwark() {
++  const model = JmapFilters.open("");
++  const rule = JmapFilters.moveFrom("orders@example.org", "Orders");
++  rule.actions[0].value = "Orders";
++  model.meta.rules.push(rule);
++  const ext = ["include"];
++  const plain = JmapFilters.generate(model, ext, true);
++  const include = 'include :personal :optional "managed";';
++  Assert.ok(plain.includes(include));
++  for (const layout of [
++    // Only answer some senders, and the host's own rules in front.
++    `if envelope :domain :is "from" "example.org" { ${include} }`,
++    "# --- Server rules (managed outside Bulwark) ---\nif false { stop; }\n" +
++      `# --- End of server rules ---\n${include}`,
++  ]) {
++    const opened = JmapFilters.open(plain.replace(include, layout));
++    Assert.ok(opened, "opens as cards");
++    opened.meta.rules[0].name = "Invoices";
++    const saved = JmapFilters.generate(opened, ext, true);
++    Assert.ok(saved.includes(layout), "the layout is kept");
++    Assert.equal(saved.split(include).length, 2, "not included twice");
++    Assert.ok(saved.includes("# Rule: Invoices"));
++  }
++});
++
++add_task(function test_rules_around_hand_written_code() {
++  const model = JmapFilters.open("");
++  for (const name of ["One", "Two"]) {
++    const rule = JmapFilters.moveFrom("orders@example.org", name);
++    rule.actions[0].value = name;
++    model.meta.rules.push(rule);
++  }
++  const script = JmapFilters.generate(model, [], false);
++  const open = code => JmapFilters.open(script.replace("# Rule: Two", code + "\n# Rule: Two"));
++  const save = opened => JmapFilters.generate(opened, [], false);
++  const isFixed = e => e.fixedOrder;
++
++  for (const change of [
++    rules => rules.reverse(),
++    rules => rules.shift(),
++    rules => (rules[1].enabled = false),
++    rules => rules.unshift({ ...rules[0], id: "new" }),
++  ]) {
++    const opened = open("stop;");
++    change(opened.meta.rules);
++    Assert.throws(() => save(opened), isFixed, "the code would run for other rules");
++    const free = open("# only a comment");
++    change(free.meta.rules);
++    Assert.ok(save(free));
++  }
++  const opened = open("stop;");
++  opened.meta.rules[0].name = "First";
++  opened.meta.rules.push({ ...opened.meta.rules[1], id: "new", name: "Three" });
++  const saved = save(opened);
++  Assert.ok(saved.indexOf("# Rule: First") < saved.indexOf("\nstop;"));
++  Assert.ok(saved.indexOf("\nstop;") < saved.indexOf("# Rule: Two"));
++  Assert.ok(saved.includes("# Rule: Three"));
++
++  Assert.strictEqual(open("elsif true { discard; }"), null);
++  Assert.strictEqual(JmapFilters.open(script + "else { discard; }\n"), null);
 +});
 +
 +add_task(function test_external_code_keeps_its_place() {
