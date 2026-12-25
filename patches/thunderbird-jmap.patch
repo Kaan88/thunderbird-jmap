@@ -927,10 +927,10 @@ index 8dd64538..a3a63375 100644
 +jmap-calendar-sync-before-move = Sync “{ $title }” before moving it to another calendar.
 diff --git a/calendar/providers/jmap/CalJmapCalendar.sys.mjs b/calendar/providers/jmap/CalJmapCalendar.sys.mjs
 new file mode 100644
-index 00000000..7770bf84
+index 00000000..71c43dca
 --- /dev/null
 +++ b/calendar/providers/jmap/CalJmapCalendar.sys.mjs
-@@ -0,0 +1,2138 @@
+@@ -0,0 +1,2151 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -1811,14 +1811,6 @@ index 00000000..7770bf84
 +      ) {
 +        record.cancel = true;
 +      }
-+      // Deleting the row does not discard edits still waiting to be
-+      // sent. If Undo rejoins a shared event, replay only those edits.
-+      // The transaction may predate other clients' changes to the row.
-+      if (!record.added && record.base && (await this.#hasUnsentChange(stored))) {
-+        const before = fromJSCalendar(record.base, this.superCalendar);
-+        const snapshot = toJSCalendar(parent);
-+        record.added = applyPatch(snapshot, toJSCalendarPatch(before, stored, snapshot));
-+      }
 +      this.#records.save(record);
 +    } catch (error) {
 +      this.#tellIfNotThisEvent(error);
@@ -1921,6 +1913,12 @@ index 00000000..7770bf84
 +    item = this.prepareAddition(item);
 +    const record = this.#records.get(item.wrappedJSObject.mJmapKey);
 +    const existing = await this.backingCalendar.getItem(item.id);
++    if (record.undoPatch && (!record.live || record.pending?.kind == "detach")) {
++      // A detached event may still have edits that never reached the
++      // other calendar. Undo restores just these fields, even if its
++      // snapshot predates other clients' changes to the cached item.
++      record.added ??= applyPatch(toJSCalendar(item), record.undoPatch);
++    }
 +    if (existing) {
 +      const flag = await this.#offlineStorage?.getItemOfflineFlag(existing);
 +      if (
@@ -2098,6 +2096,9 @@ index 00000000..7770bf84
 +      const patch = { ...args.update[id] };
 +      delete patch.sequence;
 +      if (sameJson(applyPatch(js, patch), js)) {
++        if (record.added) {
++          record.added = applyPatch(record.added, patch);
++        }
 +        this.#records.finish(record, record.base ? applyPatch(record.base, patch) : js);
 +        return;
 +      }
@@ -2462,6 +2463,7 @@ index 00000000..7770bf84
 +      }
 +    }
 +    delete record.added;
++    delete record.undoPatch;
 +    delete record.moving;
 +    delete record.cancel;
 +    this.#records.save(record);
@@ -2852,9 +2854,20 @@ index 00000000..7770bf84
 +    }
 +    const events = await this.#typeClient();
 +
-+    const { record } = await this.#checked(parent);
++    const { record, stored } = await this.#checked(parent);
 +    await this.#resolve(events, record);
 +    if (record.live) {
++      // Compute the inverse of unsent edits only after resolving any
++      // earlier write. If deletion is undone before playback, the live
++      // record itself remains the base and no reattachment is needed.
++      delete record.undoPatch;
++      if (record.base && (await this.#hasUnsentChange(stored))) {
++        const before = fromJSCalendar(record.base, this.superCalendar);
++        const inverse = toJSCalendarPatch(before, stored);
++        if (Object.keys(inverse).length) {
++          record.undoPatch = inverse;
++        }
++      }
 +      await this.#destroy(events, record, parent.title);
 +    } else {
 +      this.resetLog();
@@ -3729,10 +3742,10 @@ index 00000000..0fd0a9d0
 +}
 diff --git a/calendar/providers/jmap/JmapJSCalendar.sys.mjs b/calendar/providers/jmap/JmapJSCalendar.sys.mjs
 new file mode 100644
-index 00000000..8dee6ac6
+index 00000000..228bbe69
 --- /dev/null
 +++ b/calendar/providers/jmap/JmapJSCalendar.sys.mjs
-@@ -0,0 +1,1962 @@
+@@ -0,0 +1,1963 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -4338,6 +4351,8 @@ index 00000000..8dee6ac6
 + *   the time zone database does not have.
 + */
 +export async function matchingTimezone(item) {
++  // Expanding the custom zone is part of the first time slice too.
++  let sliceEnd = Date.now() + ZONE_SEARCH_SLICE_MS;
 +  const fits = clockOfSeries(item.parentItem ?? item);
 +  if (!fits) {
 +    return null;
@@ -4348,7 +4363,6 @@ index 00000000..8dee6ac6
 +    ...allIds.filter(id => id.startsWith("Etc/")),
 +    ...allIds,
 +  ]);
-+  let sliceEnd = Date.now() + ZONE_SEARCH_SLICE_MS;
 +  for (const id of ids) {
 +    if (Date.now() > sliceEnd) {
 +      // Nothing else would happen in the window meanwhile.
@@ -9922,10 +9936,10 @@ index 00000000..c9d023b6
 +});
 diff --git a/calendar/providers/jmap/test/test_jmapCalendarRandom.js b/calendar/providers/jmap/test/test_jmapCalendarRandom.js
 new file mode 100644
-index 00000000..45e70f2e
+index 00000000..af8d1d97
 --- /dev/null
 +++ b/calendar/providers/jmap/test/test_jmapCalendarRandom.js
-@@ -0,0 +1,2587 @@
+@@ -0,0 +1,2879 @@
 +/* Any copyright is dedicated to the Public Domain.
 + * http://creativecommons.org/publicdomain/zero/1.0/ */
 +
@@ -11579,6 +11593,298 @@ index 00000000..45e70f2e
 + * are written here, with the same checks as the random ones.
 + */
 +const ONCE_FAILED = {
++  // Seed 203996
++  redo_a_silent_add_after_a_lost_title_edit: [
++    { t: "add", n: 1, uid: "u1", series: false, guests: true, silent: true, day: 13 },
++    { t: "copy", uid: "u1", how: "paste", shift: 4, newUid: "u2", silent: false },
++    { t: "undo" },
++    { t: "lose" },
++    { t: "edit", uid: "u1", what: "title", value: 3 },
++    { t: "undo" },
++    { t: "undo" },
++    { t: "redo" },
++  ],
++  // Seed 204946
++  restore_a_server_series_after_undoing_a_lost_date_edit: [
++    { t: "lose" },
++    { t: "o-create", n: 1, uid: "u1", series: true, guests: true, day: 13 },
++    { t: "sync" },
++    { t: "edit-occ", uid: "u1", day: 12, value: 3 },
++    { t: "undo" },
++    { t: "delete", uid: "u1" },
++    { t: "undo" },
++  ],
++  // Seed 210372
++  redo_add_after_undoing_a_lost_first_date_edit: [
++    { t: "add", n: 6, uid: "u6", series: true, guests: false, silent: false, day: 10 },
++    { t: "lose" },
++    { t: "edit-occ", uid: "u6", day: 9, value: 7 },
++    { t: "undo" },
++    { t: "undo" },
++    { t: "redo" },
++  ],
++  // Seed 212359
++  restore_a_silent_series_after_undoing_a_lost_first_date_edit: [
++    { t: "add", n: 5, uid: "u5", series: true, guests: true, silent: true, day: 15 },
++    { t: "lose" },
++    { t: "edit-occ", uid: "u5", day: 9, value: 6 },
++    { t: "undo" },
++    { t: "delete", uid: "u5" },
++    { t: "undo" },
++  ],
++  // Seed 218215
++  restore_after_losing_a_deletion_and_an_exclusion: [
++    { t: "lose" },
++    { t: "lose" },
++    { t: "o-create", n: 2, uid: "u2", series: true, guests: true, day: 15 },
++    { t: "o-create", n: 6, uid: "u6", series: true, guests: true, day: 10 },
++    { t: "sync" },
++    { t: "delete", uid: "u6" },
++    { t: "take-out", uid: "u2", day: 11 },
++    { t: "undo" },
++    { t: "delete", uid: "u2" },
++    { t: "undo" },
++  ],
++  // Seed 231334
++  restore_after_a_failed_deletion_and_lost_exclusion: [
++    { t: "add", n: 7, uid: "u7", series: true, guests: true, silent: false, day: 15 },
++    { t: "add", n: 9, uid: "u9", series: true, guests: false, silent: false, day: 11 },
++    { t: "fail" },
++    { t: "lose" },
++    { t: "delete", uid: "u7" },
++    { t: "take-out", uid: "u9", day: 9 },
++    { t: "undo" },
++    { t: "delete", uid: "u9" },
++    { t: "undo" },
++  ],
++  // Seed 234151
++  restore_a_series_after_undoing_a_lost_title_edit: [
++    { t: "add", n: 2, uid: "u2", series: true, guests: false, silent: false, day: 13 },
++    { t: "lose" },
++    { t: "edit", uid: "u2", what: "title", value: 3 },
++    { t: "undo" },
++    { t: "delete", uid: "u2" },
++    { t: "undo" },
++  ],
++  // Seed 237422
++  restore_the_second_series_after_undoing_a_lost_last_date_edit: [
++    { t: "add", n: 2, uid: "u2", series: true, guests: false, silent: false, day: 13 },
++    { t: "lose" },
++    { t: "edit-occ", uid: "u2", day: 13, value: 5 },
++    { t: "undo" },
++    { t: "delete", uid: "u2" },
++    { t: "undo" },
++  ],
++  // Seed 246754
++  restore_the_original_hour_after_a_lost_time_edit: [
++    { t: "add", n: 1, uid: "u1", series: false, guests: false, silent: false, day: 11 },
++    { t: "lose" },
++    { t: "edit", uid: "u1", what: "hour", value: 4 },
++    { t: "undo" },
++    { t: "delete", uid: "u1" },
++    { t: "undo" },
++  ],
++  // Seed 252084
++  undo_a_lost_occurrence_edit_after_recreation: [
++    { t: "add", n: 1, uid: "u1", series: true, guests: false, silent: false, day: 9 },
++    { t: "delete", uid: "u1" },
++    { t: "undo" },
++    { t: "lose" },
++    { t: "edit-occ", uid: "u1", day: 10, value: 4 },
++    { t: "undo" },
++    { t: "delete", uid: "u1" },
++    { t: "undo" },
++  ],
++  // Seed 252312
++  restore_the_original_room_after_a_lost_change: [
++    { t: "add", n: 1, uid: "u1", series: false, guests: false, silent: false, day: 13 },
++    { t: "lose" },
++    { t: "edit", uid: "u1", what: "loc", value: 3 },
++    { t: "undo" },
++    { t: "delete", uid: "u1" },
++    { t: "undo" },
++  ],
++  // Seed 252612
++  restore_a_meeting_after_undoing_a_lost_room_change: [
++    { t: "add", n: 1, uid: "u1", series: true, guests: true, silent: false, day: 16 },
++    { t: "lose" },
++    { t: "edit", uid: "u1", what: "loc", value: 6 },
++    { t: "undo" },
++    { t: "delete", uid: "u1" },
++    { t: "undo" },
++  ],
++  // Seed 252762
++  undo_a_title_change_offline_after_lost_creation_and_playback: [
++    { t: "lose" },
++    { t: "add", n: 1, uid: "u1", series: false, guests: true, silent: false, day: 12 },
++    { t: "edit", uid: "u1", what: "title", value: 2 },
++    { t: "lose" },
++    { t: "sync" },
++    { t: "delete", uid: "u1" },
++    { t: "offline" },
++    { t: "undo" },
++    { t: "undo" },
++  ],
++  // Seed 254346
++  restore_the_first_series_after_undoing_a_lost_last_date_edit: [
++    { t: "add", n: 1, uid: "u1", series: true, guests: false, silent: false, day: 11 },
++    { t: "lose" },
++    { t: "edit-occ", uid: "u1", day: 13, value: 3 },
++    { t: "undo" },
++    { t: "delete", uid: "u1" },
++    { t: "undo" },
++  ],
++  // Seed 254574
++  redo_add_after_undoing_a_lost_hour_change: [
++    { t: "add", n: 1, uid: "u1", series: false, guests: true, silent: false, day: 12 },
++    { t: "lose" },
++    { t: "edit", uid: "u1", what: "hour", value: 3 },
++    { t: "undo" },
++    { t: "undo" },
++    { t: "redo" },
++  ],
++  // Seed 257384
++  undo_a_lost_series_title_before_delete_and_restore: [
++    { t: "add", n: 3, uid: "u3", series: true, guests: false, silent: false, day: 12 },
++    { t: "lose" },
++    { t: "edit", uid: "u3", what: "title", value: 5 },
++    { t: "undo" },
++    { t: "delete", uid: "u3" },
++    { t: "undo" },
++  ],
++  // Seed 261690
++  redo_the_copy_after_undoing_a_lost_title_edit: [
++    { t: "add", n: 8, uid: "u8", series: true, guests: false, silent: false, day: 14 },
++    { t: "copy", uid: "u8", how: "paste", shift: 3, newUid: "u9", silent: true },
++    { t: "lose" },
++    { t: "edit", uid: "u9", what: "title", value: 10 },
++    { t: "copy", uid: "u9", how: "occ", day: 9, shift: 1, newUid: "u11", silent: false },
++    { t: "undo" },
++    { t: "undo" },
++    { t: "undo" },
++    { t: "redo" },
++  ],
++  // Seed 271443
++  undo_a_date_edit_after_losing_creation_and_playback: [
++    { t: "lose" },
++    { t: "lose" },
++    { t: "add", n: 1, uid: "u1", series: true, guests: true, silent: true, day: 15 },
++    { t: "edit-occ", uid: "u1", day: 11, value: 3 },
++    { t: "sync" },
++    { t: "undo" },
++    { t: "delete", uid: "u1" },
++    { t: "undo" },
++  ],
++  // Seed 272795
++  restore_the_room_after_a_lost_edit_to_a_recreated_event: [
++    { t: "add", n: 4, uid: "u4", series: false, guests: false, silent: false, day: 13 },
++    { t: "delete", uid: "u4" },
++    { t: "undo" },
++    { t: "lose" },
++    { t: "edit", uid: "u4", what: "loc", value: 8 },
++    { t: "undo" },
++    { t: "delete", uid: "u4" },
++    { t: "undo" },
++  ],
++  // Seed 275632
++  restore_a_server_series_after_undoing_a_lost_exclusion: [
++    { t: "o-create", n: 1, uid: "u1", series: true, guests: true, day: 11 },
++    { t: "sync" },
++    { t: "lose" },
++    { t: "take-out", uid: "u1", day: 10 },
++    { t: "undo" },
++    { t: "delete", uid: "u1" },
++    { t: "undo" },
++  ],
++  // Seed 276089
++  undo_a_lost_date_change_before_restoring_a_silent_series: [
++    { t: "add", n: 1, uid: "u1", series: true, guests: true, silent: true, day: 12 },
++    { t: "lose" },
++    { t: "edit-occ", uid: "u1", day: 12, value: 5 },
++    { t: "undo" },
++    { t: "delete", uid: "u1" },
++    { t: "undo" },
++  ],
++  // Seed 277933
++  delete_and_restore_the_original_series_title_after_a_lost_edit: [
++    { t: "add", n: 1, uid: "u1", series: true, guests: false, silent: false, day: 9 },
++    { t: "lose" },
++    { t: "edit", uid: "u1", what: "title", value: 2 },
++    { t: "undo" },
++    { t: "delete", uid: "u1" },
++    { t: "undo" },
++  ],
++  // Seed 279401
++  restore_a_room_after_lost_deletion_and_recreation: [
++    { t: "add", n: 3, uid: "u3", series: false, guests: false, silent: false, day: 9 },
++    { t: "lose" },
++    { t: "lose" },
++    { t: "delete", uid: "u3" },
++    { t: "undo" },
++    { t: "redo" },
++    { t: "lose" },
++    { t: "undo" },
++    { t: "edit", uid: "u3", what: "loc", value: 4 },
++    { t: "undo" },
++    { t: "delete", uid: "u3" },
++    { t: "undo" },
++  ],
++  // Seed 282762
++  undo_a_lost_title_change_on_a_server_event_before_restore: [
++    { t: "lose" },
++    { t: "o-create", n: 4, uid: "u4", series: true, guests: false, day: 15 },
++    { t: "sync" },
++    { t: "edit", uid: "u4", what: "title", value: 5 },
++    { t: "undo" },
++    { t: "delete", uid: "u4" },
++    { t: "undo" },
++  ],
++  // Seed 283176
++  restore_a_date_excluded_during_lost_edit_playback: [
++    { t: "add", n: 1, uid: "u1", series: true, guests: true, silent: true, day: 11 },
++    { t: "lose" },
++    { t: "edit-occ", uid: "u1", day: 11, value: 3 },
++    { t: "lose" },
++    { t: "take-out", uid: "u1", day: 10 },
++    { t: "sync" },
++    { t: "undo" },
++    { t: "delete", uid: "u1" },
++    { t: "undo" },
++  ],
++  // Seed 285001
++  restore_after_losing_a_title_change_and_queued_exclusion: [
++    { t: "o-create", n: 1, uid: "u1", series: true, guests: false, day: 16 },
++    { t: "lose" },
++    { t: "sync" },
++    { t: "edit", uid: "u1", what: "title", value: 2 },
++    { t: "lose" },
++    { t: "take-out", uid: "u1", day: 9 },
++    { t: "sync" },
++    { t: "undo" },
++    { t: "delete", uid: "u1" },
++    { t: "undo" },
++  ],
++  // Seed 295126
++  undo_an_acknowledged_edit_offline_after_detach: [
++    { t: "add", n: 1, uid: "u1", series: true, guests: false, silent: false, day: 10 },
++    { t: "o-share", uid: "u1" },
++    { t: "lose" },
++    { t: "edit", uid: "u1", what: "title", value: 4 },
++    { t: "delete", uid: "u1" },
++    { t: "sync" },
++    { t: "offline" },
++    { t: "undo" },
++    { t: "undo" },
++  ],
++  // Seed 296648
++  restore_the_first_date_after_undoing_a_lost_exclusion: [
++    { t: "add", n: 8, uid: "u8", series: true, guests: true, silent: true, day: 9 },
++    { t: "lose" },
++    { t: "take-out", uid: "u8", day: 9 },
++    { t: "undo" },
++    { t: "delete", uid: "u8" },
++    { t: "undo" },
++  ],
 +  // Seed 108919
 +  restore_the_queued_occurrence_after_a_lost_series_edit: [
 +    { t: "add", n: 1, uid: "u1", series: true, guests: true, silent: false, day: 14 },
