@@ -10,8 +10,10 @@ live tests, which run the real client.
 """
 
 import base64
+import html
 import json
 import pathlib
+import re
 import sys
 import traceback
 import urllib.parse
@@ -39,9 +41,10 @@ class Client:
         self.session = json.loads(self.http(config["sessionUrl"]).read())
         self.account = self.session["primaryAccounts"][MAIL]
 
-    def http(self, url, data=None, kind="application/json"):
+    def http(self, url, data=None, kind="application/json", method=None):
         request = urllib.request.Request(
-            url, data=data, headers={"Authorization": self.auth, "Content-Type": kind}
+            url, data=data, method=method,
+            headers={"Authorization": self.auth, "Content-Type": kind},
         )
         return urllib.request.urlopen(request, timeout=30)
 
@@ -167,6 +170,189 @@ def check_calendar(c):
         )
 
 
+GUEST_ROLES = {
+    "required": "REQ-PARTICIPANT", "optional": "OPT-PARTICIPANT",
+    "informational": "NON-PARTICIPANT", "chair": "CHAIR",
+}
+
+
+def check_roles(c):
+    """The roles of guests reach other calendar programs, and come from them"""
+    calendar = c.call("Calendar/get", {"ids": None}, CALENDARS)["list"][0]["id"]
+    home = f"{c.origin}/dav/cal/{urllib.parse.quote(c.email, safe='')}/default/"
+    ours, theirs = str(uuid.uuid4()), str(uuid.uuid4())
+    owners = {
+        str(uuid.uuid4()): form for form in (
+            {"isOwner": True, "roles": {"owner": True}},
+            {"roles": {"owner": True}, "isOwner": True},
+            {"roles": {"owner": True}},
+        )
+    }
+
+    def by_name(event):
+        return {
+            p["calendarAddress"].removeprefix("mailto:").split("@")[0]: p
+            for p in event["participants"].values()
+        }
+
+    def get(uid):
+        ids = c.call("CalendarEvent/query", {"filter": {"uid": uid}}, CALENDARS)["ids"]
+        return c.call("CalendarEvent/get", {"ids": ids}, CALENDARS)["list"][0]
+
+    # Stalwart before 1.4.0 passes on only `roles`, and since 1.4.0 only `role`.
+    # The client asks which one it is, see ROLE_QUESTION in CalJmapCalendar.sys.mjs.
+    question = (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//check//EN\r\nBEGIN:VEVENT\r\nUID:roles\r\n"
+        "DTSTAMP:20260101T000000Z\r\nDTSTART:20260101T000000Z\r\nDTEND:20260101T010000Z\r\n"
+        "ORGANIZER:mailto:organizer@example.com\r\n"
+        "ATTENDEE;ROLE=OPT-PARTICIPANT:mailto:guest@example.com\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+    blob = c.upload(question.encode(), "text/calendar")
+    parsed = c.call(
+        "CalendarEvent/parse", {"blobIds": [blob]}, CALENDARS, CALENDARS + ":parse"
+    )["parsed"][blob]
+    parsed = parsed[0] if isinstance(parsed, list) else parsed
+    guest = by_name(parsed)["guest"]
+    uses_role = guest.get("role") == "optional"
+    assert uses_role != ("optional" in (guest.get("roles") or {})), f"unclear format: {guest}"
+
+    participants = {"p1": {
+        "@type": "Participant", "calendarAddress": f"mailto:{c.email}",
+        **({"isOwner": True} if uses_role else {"roles": {"owner": True}}),
+    }}
+    for role in GUEST_ROLES:
+        participants[role] = {
+            "@type": "Participant", "calendarAddress": f"mailto:{role}@guest.test",
+            **({"role": role} if uses_role else {"roles": {role: True}}),
+            "participationStatus": "needs-action",
+        }
+    try:
+        c.call(
+            "CalendarEvent/set",
+            {
+                "create": {"e": {
+                    "@type": "Event", "uid": ours, "title": "roles", "duration": "PT1H",
+                    "calendarIds": {calendar: True}, "start": "2027-01-04T10:00:00",
+                    "timeZone": "Europe/Istanbul", "participants": participants,
+                    "organizerCalendarAddress": f"mailto:{c.email}",
+                }},
+                "sendSchedulingMessages": False,
+            },
+            CALENDARS,
+        )
+        query = (
+            '<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">'
+            "<d:prop><c:calendar-data/></d:prop><c:filter>"
+            '<c:comp-filter name="VCALENDAR"/></c:filter></c:calendar-query>'
+        )
+        def report():
+            reply = c.http(home, query.encode(), "application/xml", "REPORT").read().decode()
+            return re.sub(r"\r?\n[ \t]", "", reply.replace("&#13;", ""))
+
+        text = report()
+        event = next(e for e in text.split("BEGIN:VEVENT")[1:] if ours in e)
+        for role, ical in GUEST_ROLES.items():
+            line = re.search(rf"ATTENDEE[^\n]*mailto:{role}@guest\.test", event)
+            assert line, f"CalDAV does not list the {role} guest"
+            # Without a role, a guest is a required one.
+            bare = role == "required" and "ROLE=" not in line[0]
+            assert f"ROLE={ical}" in line[0] or bare, f"CalDAV has {line[0]}"
+        # After a lost reply, the client compares these with what it sent.
+        kept = get(ours)["participants"]
+        assert kept == participants, f"participants were changed: {kept}"
+
+        guests = "".join(
+            f"ATTENDEE;ROLE={ical};PARTSTAT=ACCEPTED:mailto:{role}@guest.test\r\n"
+            for role, ical in GUEST_ROLES.items()
+        )
+        ics = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//check//EN\r\nBEGIN:VEVENT\r\n"
+            f"UID:{theirs}\r\nDTSTAMP:20270101T000000Z\r\nDTSTART:20270106T100000Z\r\n"
+            "DTEND:20270106T110000Z\r\nSUMMARY:roles\r\nORGANIZER:mailto:boss@guest.test\r\n"
+            f"{guests}END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        c.http(f"{home}{theirs}.ics", ics.encode(), "text/calendar", "PUT").read()
+        event = get(theirs)
+        people = by_name(event)
+        for role in GUEST_ROLES:
+            p = people[role]
+            assert p.get("role") == role or p.get("roles") == {role: True}, (
+                f"unknown format of a role: {p}"
+            )
+        # The client must not take an organizer who does not attend for a guest.
+        boss = people.get("boss")
+        if boss:
+            others = [r for r in boss.get("roles") or {} if r != "owner"]
+            assert boss.get("isOwner") or (boss.get("roles") or {}).get("owner"), boss
+            assert not boss.get("role") and not others, f"the organizer has a role: {boss}"
+            assert not boss.get("participationStatus"), f"the organizer attends: {boss}"
+
+        # The client tells by the order of the organizer's fields which format the
+        # server goes by, see goesByRoles in JmapJSCalendar.sys.mjs.
+        def check_order(event):
+            owner = by_name(event)[c.email.split("@")[0]]
+            names = list(owner)
+            by_roles = "roles" in names and (
+                "isOwner" not in names or names.index("roles") < names.index("isOwner")
+            )
+            assert by_roles != uses_role, f"the order does not tell the format: {owner}"
+
+        for uid, form in owners.items():
+            c.call(
+                "CalendarEvent/set",
+                {
+                    "create": {"e": {
+                        "@type": "Event", "uid": uid, "title": "owner", "duration": "PT1H",
+                        "calendarIds": {calendar: True}, "start": "2026-01-05T10:00:00",
+                        "timeZone": "Europe/Istanbul",
+                        "organizerCalendarAddress": f"mailto:{c.email}",
+                        "participants": {
+                            "p1": {
+                                "@type": "Participant", "calendarAddress": f"mailto:{c.email}",
+                                **form,
+                            },
+                            "p2": {
+                                **participants["optional"],
+                                "role": "optional", "roles": {"optional": True},
+                            },
+                        },
+                    }},
+                    "sendSchedulingMessages": False,
+                },
+                CALENDARS,
+            )
+            check_order(get(uid))
+
+            # Another program changes the guest. The server updates only the field it
+            # goes by, and the order still has to tell which one that is.
+            row = next(r for r in re.split(r"<(?:\w+:)?response>", report()) if uid in r)
+            href = re.search(r"<(?:\w+:)?href>([^<]+)<", row)[1]
+            ics = html.unescape(re.search(r"BEGIN:VCALENDAR.*END:VCALENDAR", row, re.S)[0])
+            ics, changed = re.subn(
+                r"ATTENDEE([^\n]*?);ROLE=OPT-PARTICIPANT", r"ATTENDEE\1;ROLE=REQ-PARTICIPANT", ics
+            )
+            assert changed == 1, f"CalDAV does not have the optional guest: {ics}"
+            ics = re.sub(r"\r?\n", "\r\n", ics) + "\r\n"
+            c.http(c.origin + href, ics.encode(), "text/calendar", "PUT").read()
+            event = get(uid)
+            guest = by_name(event)["optional"]
+            now = guest.get("role") if uses_role else guest.get("roles")
+            assert now == ("required" if uses_role else {"required": True}), (
+                f"the change of another program is not there: {guest}"
+            )
+            check_order(event)
+    finally:
+        for uid in (ours, theirs, *owners):
+            found = c.call("CalendarEvent/query", {"filter": {"uid": uid}}, CALENDARS)["ids"]
+            if not found:
+                continue
+            c.call(
+                "CalendarEvent/set",
+                {"destroy": found, "sendSchedulingMessages": False},
+                CALENDARS,
+            )
+
+
 def check_contacts(c):
     """Editing keeps a contact's details, and books are independent"""
     using = (CONTACTS, CONTACTS + ":parse")
@@ -282,7 +468,7 @@ def main():
     client = Client(json.loads(pathlib.Path(sys.argv[1]).read_text()))
     failed = 0
     for check in (
-        check_session, check_mail, check_calendar, check_contacts,
+        check_session, check_mail, check_calendar, check_roles, check_contacts,
         check_files, check_settings, check_push, check_oauth,
     ):
         try:

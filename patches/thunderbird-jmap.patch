@@ -1045,10 +1045,10 @@ index 8dd64538..a3a63375 100644
 +jmap-calendar-sync-before-move = Sync “{ $title }” before moving it to another calendar.
 diff --git a/calendar/providers/jmap/CalJmapCalendar.sys.mjs b/calendar/providers/jmap/CalJmapCalendar.sys.mjs
 new file mode 100644
-index 00000000..6331723c
+index 00000000..0ad5d6e3
 --- /dev/null
 +++ b/calendar/providers/jmap/CalJmapCalendar.sys.mjs
-@@ -0,0 +1,2307 @@
+@@ -0,0 +1,2376 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -1075,6 +1075,7 @@ index 00000000..6331723c
 +  fromJSCalendar,
 +  hasParticipants,
 +  hasUnwritableTimezone,
++  inRoleFormat,
 +  itemToICalendar,
 +  keepReminderState,
 +  keepReplyState,
@@ -1084,6 +1085,7 @@ index 00000000..6331723c
 +  patchLosesTimezone,
 +  toJSCalendar,
 +  toJSCalendarPatch,
++  writesParticipants,
 +} from "resource:///modules/JmapJSCalendar.sys.mjs";
 +
 +const lazy = {};
@@ -1115,9 +1117,29 @@ index 00000000..6331723c
 +const VERSION_METADATA_KEY = "jmap-cache-version";
 +// The versions before 3 kept what is in the records now under other names. They
 +// find another version than theirs, and then read everything again.
-+const CACHE_VERSION = "3";
++// Version 3 did not know how Stalwart since 1.4.0 has the roles of guests.
++const CACHE_VERSION = "4";
 +const VERSION_WITHOUT_RECORDS = "2";
++/** The records are of the current version, but not all events were read again. */
++const VERSION_TO_READ_AGAIN = "4-unread";
 +const UNNOTIFIED_PROPERTY = "X-MOZ-JMAP-UNNOTIFIED";
++
++/** An event with an optional guest. Only read by the server, never stored. */
++const ROLE_QUESTION = [
++  "BEGIN:VCALENDAR",
++  "VERSION:2.0",
++  "PRODID:-//Thunderbird//JMAP//EN",
++  "BEGIN:VEVENT",
++  "UID:roles",
++  "DTSTAMP:20260101T000000Z",
++  "DTSTART:20260101T000000Z",
++  "DTEND:20260101T010000Z",
++  "ORGANIZER:mailto:organizer@example.com",
++  "ATTENDEE;ROLE=OPT-PARTICIPANT:mailto:guest@example.com",
++  "END:VEVENT",
++  "END:VCALENDAR",
++  "",
++].join("\r\n");
 +
 +/** How often to send a change again when the server's data changed meanwhile. */
 +const MAX_SET_ATTEMPTS = 5;
@@ -1466,11 +1488,12 @@ index 00000000..6331723c
 +
 +  set offlineStorage(storage) {
 +    this.#offlineStorage = storage;
-+    const isOlder = storage?.getMetaData(VERSION_METADATA_KEY) == VERSION_WITHOUT_RECORDS;
-+    this.#records = new JmapEventRecords(storage, isOlder);
-+    if (isOlder) {
-+      // Its events are up to date. Only its notes had to be converted.
-+      storage.setMetaData(VERSION_METADATA_KEY, CACHE_VERSION);
++    const version = storage?.getMetaData(VERSION_METADATA_KEY);
++    this.#records = new JmapEventRecords(storage, version == VERSION_WITHOUT_RECORDS);
++    if (storage && version != CACHE_VERSION && version != VERSION_TO_READ_AGAIN) {
++      // Only once: what is stored from now on is read by this version.
++      this.#records.markOldRoles();
++      storage.setMetaData(VERSION_METADATA_KEY, VERSION_TO_READ_AGAIN);
 +    }
 +    this.#state = storage?.getMetaData(STATE_METADATA_KEY) || "";
 +    if (this.#records.isDamaged) {
@@ -1797,6 +1820,7 @@ index 00000000..6331723c
 +    } else {
 +      await this.backingCalendar.adoptItem(item);
 +    }
++    delete record.oldRoles;
 +    this.#records.live(record, js);
 +  }
 +
@@ -1856,6 +1880,15 @@ index 00000000..6331723c
 +      lazy.l10n.formatValueSync("jmap-calendar-change-replaced", { title: old.title ?? "" })
 +    );
 +    return true;
++  }
++
++  /**
++   * Read what the server has or had, to compare it with the stored item: the
++   * way that item was read. Otherwise a guest whose role an older version did
++   * not understand looks changed by the user, and all guests would be told.
++   */
++  #read(record, js) {
++    return fromJSCalendar(js, this.superCalendar, !!record.oldRoles);
 +  }
 +
 +  // Resolve user actions by local key, even when Undo still has an older
@@ -1960,11 +1993,12 @@ index 00000000..6331723c
 +        now = hasUnsentChange
 +          ? applyPatch(
 +              base,
-+              toJSCalendarPatch(stored, fromJSCalendar(base, this.superCalendar), base)
++              toJSCalendarPatch(stored, this.#read(record, base), base)
 +            )
 +          : base;
 +      }
 +      const shown = this.#asShown(
++        record,
 +        applyPatch(now, toJSCalendarPatch(parent, oldParent, now)),
 +        stored
 +      );
@@ -1987,8 +2021,8 @@ index 00000000..6331723c
 +    return isPlainAgain ? parent : null;
 +  }
 +
-+  #asShown(js, stored) {
-+    const item = fromJSCalendar(js, this.superCalendar);
++  #asShown(record, js, stored) {
++    const item = this.#read(record, js);
 +    item.wrappedJSObject.mJmapKey = stored.wrappedJSObject.mJmapKey;
 +    keepReminderState(item, stored);
 +    keepReplyState(item, stored);
@@ -1999,7 +2033,7 @@ index 00000000..6331723c
 +  // Retain their inverse, not a whole snapshot. The transaction that
 +  // restores the item can predate unrelated changes from another client.
 +  #rememberEdits(record, stored, base) {
-+    const before = fromJSCalendar(base, this.superCalendar);
++    const before = this.#read(record, base);
 +    // An empty patch means no local edits. If the earlier attachment
 +    // arrived, its server version may already include another user's note.
 +    record.undoPatch = toJSCalendarPatch(before, stored);
@@ -2154,7 +2188,7 @@ index 00000000..6331723c
 +            !record.base ||
 +            !!record.pending ||
 +            !!Object.keys(
-+              toJSCalendarPatch(existing, fromJSCalendar(record.base, this.superCalendar))
++              toJSCalendarPatch(existing, this.#read(record, record.base))
 +            ).length,
 +        };
 +      }
@@ -2401,7 +2435,7 @@ index 00000000..6331723c
 +      delete patch.sequence;
 +      const wanted = applyPatch(record.base, patch);
 +      if (!sameJson(wanted, record.base)) {
-+        const parent = this.#bind(record, fromJSCalendar(wanted, this.superCalendar));
++        const parent = this.#bind(record, this.#read(record, wanted));
 +        await this.#update(events, record, parent, null, !args.sendSchedulingMessages);
 +      }
 +    }
@@ -2514,35 +2548,59 @@ index 00000000..6331723c
 +    }
 +  }
 +
++  /**
++   * Let the server read iCalendar text.
++   *
++   * @returns {Promise<?object>} Null if it can't.
++   */
++  async #parse(text, events) {
++    try {
++      const client = await lazy.JmapAccountRegistry.getClient(this.serverKey);
++      if (
++        !client.supports(lazy.JmapCapability.CalendarsParse) ||
++        !Services.prefs.getBoolPref("calendar.jmap.useServerParse", true)
++      ) {
++        return null;
++      }
++      const { blobId } = await client.upload(text, "text/calendar", {
++        accountId: events.accountId,
++      });
++      const result = await client.call(
++        "CalendarEvent/parse",
++        { accountId: events.accountId, blobIds: [blobId] },
++        {}
++      );
++      const parsed = result.args.parsed?.[blobId];
++      return (Array.isArray(parsed) ? parsed[0] : parsed) ?? null;
++    } catch (e) {
++      lazy.log.warn("CalendarEvent/parse failed, using local mapping", e);
++      return null;
++    }
++  }
++
++  /**
++   * Which format of guest roles the server uses, see inRoleFormat. Asked for
++   * each change of guests, as a server can be updated at any time.
++   *
++   * @returns {Promise<?boolean>} Null if it does not tell. Then both are sent.
++   */
++  async #usesRole(events) {
++    const js = await this.#parse(ROLE_QUESTION, events);
++    const guests = Object.values(js?.participants ?? {});
++    const hasRole = guests.some(p => p?.role == "optional");
++    const hasRoles = guests.some(p => p?.roles?.optional);
++    return hasRole == hasRoles ? null : hasRole;
++  }
++
 +  async #toJmapObject(item, events) {
-+    const client = await lazy.JmapAccountRegistry.getClient(this.serverKey);
-+    let js = null;
-+    if (
-+      client.supports(lazy.JmapCapability.CalendarsParse) &&
-+      Services.prefs.getBoolPref("calendar.jmap.useServerParse", true)
-+    ) {
-+      try {
-+        const { blobId } = await client.upload(itemToICalendar(item), "text/calendar", {
-+          accountId: events.accountId,
-+        });
-+        const result = await client.call(
-+          "CalendarEvent/parse",
-+          { accountId: events.accountId, blobIds: [blobId] },
-+          {}
-+        );
-+        const parsed = result.args.parsed?.[blobId];
-+        js = Array.isArray(parsed) ? parsed[0] : parsed;
-+        if (js) {
-+          // Stalwart returns server-set properties as null, and rejects them
-+          // in /set.
-+          for (const [key, value] of Object.entries(js)) {
-+            if (value === null) {
-+              delete js[key];
-+            }
-+          }
++    let js = await this.#parse(itemToICalendar(item), events);
++    if (js) {
++      // Stalwart returns server-set properties as null, and rejects them
++      // in /set.
++      for (const [key, value] of Object.entries(js)) {
++        if (value === null) {
++          delete js[key];
 +        }
-+      } catch (e) {
-+        lazy.log.warn("CalendarEvent/parse failed, using local mapping", e);
 +      }
 +    }
 +    if (js && parseLostTimezone(item, js)) {
@@ -2559,6 +2617,10 @@ index 00000000..6331723c
 +        throw unknownTimezoneError(item);
 +      }
 +      js = toJSCalendar(item, zone);
++      const usesRole = writesParticipants(js) ? await this.#usesRole(events) : null;
++      if (usesRole != null) {
++        js = inRoleFormat(js, null, usesRole);
++      }
 +    }
 +    delete js.id;
 +    js.calendarIds = { [this.calendarId]: true };
@@ -2646,7 +2708,7 @@ index 00000000..6331723c
 +        const before = record.added && fromJSCalendar(record.added, this.superCalendar);
 +        await this.#update(events, record, item, before, record.notice != "invited");
 +        if (before) {
-+          item = this.#asShown(record.base, item);
++          item = this.#asShown(record, record.base, item);
 +        }
 +      } catch (error) {
 +        if (error.type != "notFound") {
@@ -2673,7 +2735,7 @@ index 00000000..6331723c
 +          throw new UidConflictError(item.id, true);
 +        }
 +      }
-+      item = this.#asShown(record.base, item);
++      item = this.#asShown(record, record.base, item);
 +    }
 +    if (!record.live) {
 +      if ((isPlayback || record.ids.length) && (await this.#findByUid(events, item.id))) {
@@ -2840,7 +2902,7 @@ index 00000000..6331723c
 +        // An offline change made with a version that did not store what the
 +        // event was like before. There is no telling what the user changed,
 +        // so keep both.
-+        const seen = fromJSCalendar(latest.js, this.superCalendar);
++        const seen = this.#read(record, latest.js);
 +        if (Object.keys(toJSCalendarPatch(parent, seen, latest.js)).length) {
 +          await this.#saveAsCopy(events, parent);
 +        }
@@ -2849,7 +2911,7 @@ index 00000000..6331723c
 +      }
 +      // Compare with what the user saw. Comparing with what the server has now
 +      // would undo the changes others made since.
-+      oldParent = fromJSCalendar(base ?? latest.js, this.superCalendar);
++      oldParent = this.#read(record, base ?? latest.js);
 +    }
 +
 +    // Nobody was written to about this event. Taking dates out of it is no
@@ -2860,6 +2922,7 @@ index 00000000..6331723c
 +    isUnnotified ||=
 +      record.notice == "unknown" ||
 +      (record.notice == "silent" && onlyChangesExcludedDates(parent, oldParent));
++    let usesRole;
 +    for (let attempt = 1; ; attempt++) {
 +      const patch = toJSCalendarPatch(parent, oldParent, latest.js);
 +      if (patchLosesTimezone(patch, parent, oldParent, latest.js)) {
@@ -2880,8 +2943,14 @@ index 00000000..6331723c
 +      const isPersonal = names.every(name =>
 +        ["alerts", "useDefaultAlerts", "sequence"].includes(name)
 +      );
++      if (usesRole === undefined && writesParticipants(patch)) {
++        // Once: asking takes time, in which the event can change again.
++        usesRole = await this.#usesRole(events);
++      }
 +      const args = {
-+        update: { [jmapId]: patch },
++        update: {
++          [jmapId]: usesRole == null ? patch : inRoleFormat(patch, latest.js, usesRole),
++        },
 +        // Also when the last guest was removed: that one gets a cancellation.
 +        sendSchedulingMessages:
 +          !isUnnotified && !isPersonal && (hasParticipants(parent) || hasParticipants(oldParent)),
@@ -3013,7 +3082,7 @@ index 00000000..6331723c
 +    const changed = oldParent && Object.keys(toJSCalendarPatch(oldParent, stored)).length;
 +    return {
 +      item: parent,
-+      shown: changed && record.base ? this.#asShown(record.base, stored) : null,
++      shown: changed && record.base ? this.#asShown(record, record.base, stored) : null,
 +    };
 +  }
 +
@@ -3679,10 +3748,10 @@ index 00000000..7bbe873f
 +};
 diff --git a/calendar/providers/jmap/JmapEventRecords.sys.mjs b/calendar/providers/jmap/JmapEventRecords.sys.mjs
 new file mode 100644
-index 00000000..5eee2722
+index 00000000..669716ee
 --- /dev/null
 +++ b/calendar/providers/jmap/JmapEventRecords.sys.mjs
-@@ -0,0 +1,395 @@
+@@ -0,0 +1,410 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -3869,7 +3938,22 @@ index 00000000..5eee2722
 +    record.live = null;
 +    record.base = null;
 +    delete record.missed;
++    delete record.oldRoles;
 +    this.save(record);
++  }
++
++  /**
++   * An older version stored the items of all these events. It did not know
++   * `role` and `isOwner`, so their guests can differ from what the server has
++   * without any change by the user. See CalJmapCalendar.#read().
++   */
++  markOldRoles() {
++    for (const record of this.all()) {
++      if (record.live) {
++        record.oldRoles = true;
++        this.save(record);
++      }
++    }
 +  }
 +
 +  begin(record, kind, args) {
@@ -4080,10 +4164,10 @@ index 00000000..5eee2722
 +}
 diff --git a/calendar/providers/jmap/JmapJSCalendar.sys.mjs b/calendar/providers/jmap/JmapJSCalendar.sys.mjs
 new file mode 100644
-index 00000000..1b22ba64
+index 00000000..b04b57d4
 --- /dev/null
 +++ b/calendar/providers/jmap/JmapJSCalendar.sys.mjs
-@@ -0,0 +1,1944 @@
+@@ -0,0 +1,2059 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -4202,6 +4286,12 @@ index 00000000..1b22ba64
 +  declined: "DECLINED",
 +  tentative: "TENTATIVE",
 +  delegated: "DELEGATED",
++};
++const ROLE_TO_ICAL = {
++  required: "REQ-PARTICIPANT",
++  optional: "OPT-PARTICIPANT",
++  informational: "NON-PARTICIPANT",
++  chair: "CHAIR",
 +};
 +const KIND_TO_ICAL = {
 +  individual: "INDIVIDUAL",
@@ -4992,12 +5082,56 @@ index 00000000..1b22ba64
 +}
 +
 +/**
++ * Newer drafts of JSCalendar, and Stalwart since 1.4.0, have `isOwner` and one
++ * `role`. Before, both were in the `roles` map.
++ */
++function isOwner(p) {
++  return !!(p.isOwner || p.roles?.owner);
++}
++
++/**
++ * Whether an event is from a server that goes by the `roles` map, as Stalwart
++ * before 1.4.0. It keeps `role` and `isOwner` as a client sent them, also when
++ * another program changes the role later. The organizer tells which it is: the
++ * server puts what it goes by before what it only keeps.
++ */
++function goesByRoles(js) {
++  const participants = Object.values(js.participants ?? {});
++  const address = (js.organizerCalendarAddress ?? js.replyTo?.imip)?.toLowerCase();
++  const organizer =
++    participants.find(p => address && participantAddress(p)?.toLowerCase() == address) ??
++    participants.find(p => p.roles?.owner);
++  if (!organizer?.roles?.owner) {
++    return false;
++  }
++  const names = Object.keys(organizer);
++  return !names.includes("isOwner") || names.indexOf("roles") < names.indexOf("isOwner");
++}
++
++/**
 + * Whether a participant is only the organizer, not also an attendee. Servers
-+ * list the organizer as a participant with just the "owner" role.
++ * list the organizer as a participant that is just the owner.
 + */
 +function isOrganizerOnly(p) {
-+  const roles = Object.keys(p.roles ?? {}).filter(role => p.roles[role]);
-+  return roles.length == 1 && roles[0] == "owner" && !p.participationStatus;
++  const others = Object.keys(p.roles ?? {}).filter(role => role != "owner" && p.roles[role]);
++  return isOwner(p) && !p.role && !others.length && !p.participationStatus;
++}
++
++function icalRole(p) {
++  if (p.role) {
++    return Object.hasOwn(ROLE_TO_ICAL, p.role) ? ROLE_TO_ICAL[p.role] : ROLE_TO_ICAL.required;
++  }
++  const roles = p.roles ?? {};
++  if (roles.chair) {
++    return ROLE_TO_ICAL.chair;
++  }
++  if (roles.optional) {
++    return ROLE_TO_ICAL.optional;
++  }
++  if (roles.informational && !roles.attendee && !roles.required) {
++    return ROLE_TO_ICAL.informational;
++  }
++  return ROLE_TO_ICAL.required;
 +}
 +
 +function participantToAttendee(p, isOrganizer) {
@@ -5014,16 +5148,7 @@ index 00000000..1b22ba64
 +  if (isOrganizer) {
 +    return attendee;
 +  }
-+  const roles = p.roles ?? {};
-+  if (roles.chair) {
-+    attendee.role = "CHAIR";
-+  } else if (roles.optional) {
-+    attendee.role = "OPT-PARTICIPANT";
-+  } else if (roles.informational && !roles.attendee && !roles.required) {
-+    attendee.role = "NON-PARTICIPANT";
-+  } else {
-+    attendee.role = "REQ-PARTICIPANT";
-+  }
++  attendee.role = icalRole(p);
 +  attendee.participationStatus = PARTSTAT_TO_ICAL[p.participationStatus ?? "needs-action"] ?? "NEEDS-ACTION";
 +  attendee.rsvp = p.expectReply ? "TRUE" : "FALSE";
 +  if (p.kind && KIND_TO_ICAL[p.kind]) {
@@ -5192,7 +5317,7 @@ index 00000000..1b22ba64
 + * Fill the common and type-specific properties of a single (non-recurring)
 + * calendar item from a JSCalendar object.
 + */
-+function fillItem(item, js) {
++function fillItem(item, js, onlyRolesMap = false) {
 +  const isTodo = js["@type"] == "Task";
 +  const allDay = !!js.showWithoutTime;
 +  const tzid = js.timeZone ?? null;
@@ -5267,14 +5392,17 @@ index 00000000..1b22ba64
 +
 +  // Participants. The organizer is the one with the organizer's address, or
 +  // else the owner.
-+  const participants = Object.values(js.participants ?? {});
++  let participants = Object.values(js.participants ?? {});
++  if (onlyRolesMap) {
++    participants = participants.map(p => ({ ...p, role: undefined, isOwner: undefined }));
++  }
 +  const organizerAddress = js.organizerCalendarAddress ?? js.replyTo?.imip;
 +  const organizerParticipant =
 +    participants.find(
 +      p =>
 +        organizerAddress &&
 +        participantAddress(p)?.toLowerCase() == organizerAddress.toLowerCase()
-+    ) ?? participants.find(p => p.roles?.owner);
++    ) ?? participants.find(isOwner);
 +  if (organizerParticipant || organizerAddress) {
 +    const organizer = participantToAttendee(
 +      { calendarAddress: organizerAddress, ...organizerParticipant },
@@ -5334,16 +5462,20 @@ index 00000000..1b22ba64
 + *
 + * @param {object} js - JSCalendar object (may carry the JMAP `id`).
 + * @param {calICalendar} [calendar] - Calendar to assign to the item.
++ * @param {boolean} [onlyRolesMap] - Read guests as versions did that did not
++ *   know `role` and `isOwner`. Only to compare with an item one of them stored.
++ *   Events of a server that goes by `roles` are always read that way.
 + * @returns {calIEvent|calITodo}
 + */
-+export function fromJSCalendar(js, calendar = null) {
++export function fromJSCalendar(js, calendar = null, onlyRolesMap = false) {
++  onlyRolesMap ||= goesByRoles(js);
 +  const isTodo = js["@type"] == "Task";
 +  const item = isTodo ? new lazy.CalTodo() : new lazy.CalEvent();
 +  item.id = js.uid ?? cal.getUUID();
 +  if (calendar) {
 +    item.calendar = calendar;
 +  }
-+  fillItem(item, js);
++  fillItem(item, js, onlyRolesMap);
 +  if (js.id) {
 +    item.setProperty(JMAP_ID_PROPERTY, js.id);
 +  }
@@ -5407,7 +5539,7 @@ index 00000000..1b22ba64
 +      if (calendar) {
 +        exception.calendar = calendar;
 +      }
-+      fillItem(exception, merged);
++      fillItem(exception, merged, onlyRolesMap);
 +      exception.recurrenceId = rid;
 +      exception.parentItem = item;
 +      info.modifyException(exception, true);
@@ -5420,7 +5552,12 @@ index 00000000..1b22ba64
 +// ---------------------------------------------------------------------------
 +// calIItemBase -> JSCalendar
 +
-+function attendeeToParticipant(attendee, extraRoles = {}) {
++/**
++ * The role is written both ways, see isOwner. Stalwart before 1.4.0 passes only
++ * `roles` on to CalDAV, and since 1.4.0 only `role`. What is sent has only one,
++ * if the server tells which: see inRoleFormat.
++ */
++function attendeeToParticipant(attendee, owner = false) {
 +  const p = { "@type": "Participant" };
 +  if (attendee.commonName) {
 +    p.name = attendee.commonName;
@@ -5428,21 +5565,15 @@ index 00000000..1b22ba64
 +  if (attendee.id) {
 +    p.calendarAddress = attendee.id.replace(/^mailto:/i, "mailto:");
 +  }
-+  const roles = { ...extraRoles };
++  const roles = {};
++  if (owner) {
++    // Before `roles`, see goesByRoles.
++    p.isOwner = true;
++    roles.owner = true;
++  }
 +  if (!attendee.isOrganizer) {
-+    switch (attendee.role) {
-+      case "CHAIR":
-+        roles.chair = true;
-+        break;
-+      case "OPT-PARTICIPANT":
-+        roles.optional = true;
-+        break;
-+      case "NON-PARTICIPANT":
-+        roles.informational = true;
-+        break;
-+      default:
-+        roles.required = true;
-+    }
++    p.role = invert(ROLE_TO_ICAL)[attendee.role] ?? "required";
++    roles[p.role] = true;
 +    const status = invert(PARTSTAT_TO_ICAL)[attendee.participationStatus];
 +    if (status) {
 +      p.participationStatus = status;
@@ -5572,7 +5703,7 @@ index 00000000..1b22ba64
 +  const organizer = item.organizer;
 +  const organizerAddress = organizer?.id?.toLowerCase();
 +  if (organizer) {
-+    const participant = attendeeToParticipant(organizer, { owner: true });
++    const participant = attendeeToParticipant(organizer, true);
 +    participants[`p${++n}`] = participant;
 +    if (participant.calendarAddress) {
 +      js.organizerCalendarAddress = participant.calendarAddress;
@@ -5581,7 +5712,7 @@ index 00000000..1b22ba64
 +  for (const attendee of item.getAttendees()) {
 +    if (organizerAddress && attendee.id?.toLowerCase() == organizerAddress) {
 +      // Organizer also listed as attendee: merge the roles.
-+      const merged = attendeeToParticipant(attendee, { owner: true });
++      const merged = attendeeToParticipant(attendee, true);
 +      participants.p1 = merged;
 +      continue;
 +    }
@@ -5947,6 +6078,74 @@ index 00000000..1b22ba64
 +}
 +
 +/**
++ * Leave out the format of guest roles that a server does not use. It keeps the
++ * other one as it is, also when another program changes the role later. Then
++ * the two differ, and nothing tells which one is right.
++ *
++ * @param {object} js - An event, or a patch of one. Not changed.
++ * @param {?object} server - The event as the server has it. Its participants
++ *   stay as they are.
++ * @param {boolean} usesRole - Whether the server has `role` and `isOwner`, and
++ *   not the `roles` map.
++ * @returns {object}
++ */
++export function inRoleFormat(js, server, usesRole) {
++  const convert = (participants, known) =>
++    Object.fromEntries(
++      Object.entries(participants).map(([key, p]) => {
++        if (!p || JSON.stringify(p) === JSON.stringify(known?.[key])) {
++          return [key, p];
++        }
++        const { role, isOwner: owner, roles, ...rest } = p;
++        if (!usesRole) {
++          return [key, roles ? { ...rest, roles } : p];
++        }
++        const others = Object.entries(roles ?? {}).filter(
++          ([name]) => name != "owner" && !Object.hasOwn(ROLE_TO_ICAL, name)
++        );
++        if (role) {
++          rest.role = role;
++        }
++        if (owner || roles?.owner) {
++          rest.isOwner = true;
++        }
++        if (others.length) {
++          rest.roles = Object.fromEntries(others);
++        }
++        return [key, role || owner ? rest : p];
++      })
++    );
++  const result = { ...js };
++  if (js.participants) {
++    result.participants = convert(js.participants, server?.participants);
++  }
++  if (js.recurrenceOverrides) {
++    result.recurrenceOverrides = Object.fromEntries(
++      Object.entries(js.recurrenceOverrides).map(([rid, override]) => [
++        rid,
++        override?.participants
++          ? {
++              ...override,
++              participants: convert(
++                override.participants,
++                server?.recurrenceOverrides?.[rid]?.participants
++              ),
++            }
++          : override,
++      ])
++    );
++  }
++  return result;
++}
++
++/** Whether an event or a patch has participants, also of one occurrence. */
++export function writesParticipants(js) {
++  return !!(
++    js.participants || Object.values(js.recurrenceOverrides ?? {}).some(o => o?.participants)
++  );
++}
++
++/**
 + * Whether a change does nothing but take occurrences out of a series or put
 + * such ones back: deleting a date, and Undo and Redo of that. A date that was
 + * not taken out before and is not after, but is another one now, is a change
@@ -6124,10 +6323,10 @@ index 00000000..494baa62
 +}
 diff --git a/calendar/providers/jmap/test/test_jmapCalendar.js b/calendar/providers/jmap/test/test_jmapCalendar.js
 new file mode 100644
-index 00000000..3bfc7b64
+index 00000000..b0ded6a8
 --- /dev/null
 +++ b/calendar/providers/jmap/test/test_jmapCalendar.js
-@@ -0,0 +1,4512 @@
+@@ -0,0 +1,4698 @@
 +/* Any copyright is dedicated to the Public Domain.
 + * http://creativecommons.org/publicdomain/zero/1.0/ */
 +
@@ -6136,7 +6335,10 @@ index 00000000..3bfc7b64
 + * calCachedCalendar, on a fake server.
 + */
 +
-+const { applyPatch } = ChromeUtils.importESModule("resource:///modules/JmapJSCalendar.sys.mjs");
++const { applyPatch, fromJSCalendar: readJSCalendar } = ChromeUtils.importESModule(
++  "resource:///modules/JmapJSCalendar.sys.mjs"
++);
++const { CalAttendee } = ChromeUtils.importESModule("resource:///modules/CalAttendee.sys.mjs");
 +const { CalEvent } = ChromeUtils.importESModule("resource:///modules/CalEvent.sys.mjs");
 +const { JmapAccountRegistry } = ChromeUtils.importESModule(
 +  "resource:///modules/jmap/JmapAccountRegistry.sys.mjs"
@@ -6621,7 +6823,7 @@ index 00000000..3bfc7b64
 +  storage.deleteMetaData("jmap-cache-version");
 +  await sync();
 +  Assert.ok(records(storage).find(r => r.live == otherId)?.base, "read again after the upgrade");
-+  Assert.equal(storage.getMetaData("jmap-cache-version"), "3");
++  Assert.equal(storage.getMetaData("jmap-cache-version"), "4");
 +});
 +
 +add_task(async function test_edits_of_different_occurrences_and_guests() {
@@ -10568,10 +10770,193 @@ index 00000000..3bfc7b64
 +  restart();
 +  Assert.equal(records().find(r => r.live == id).base.title, "Seen there", "its notes are newer");
 +  Assert.equal(records().filter(r => r.uid == "older-version").length, 1);
-+  Assert.equal(provider().offlineStorage.getMetaData("jmap-cache-version"), "3");
 +  await sync();
++  Assert.equal(provider().offlineStorage.getMetaData("jmap-cache-version"), "4");
++  Assert.equal((await calendar.getItem("older-version")).title, "older-version", "read again");
 +  await edit("older-version", item => (item.title = "Edited here"));
 +  Assert.equal(onServer("older-version").title, "Edited here");
++});
++
++/**
++ * Version 3 read each guest of Stalwart 1.4.0 as a required one, and an
++ * organizer who does not attend as a guest, too.
++ */
++add_task(async function test_guest_roles_stored_by_an_older_version() {
++  const uids = ["roles-quiet", "roles-edited", "roles-waiting"];
++  const ids = {};
++  for (const uid of [...uids, "roles-control"]) {
++    ids[uid] = server.put({
++      uid,
++      title: "Meeting",
++      start: "2026-11-09T10:00:00",
++      timeZone: "Etc/UTC",
++      duration: "PT1H",
++      organizerCalendarAddress: "mailto:me@example.com",
++      recurrenceRule: { "@type": "RecurrenceRule", frequency: "weekly", count: 3 },
++      recurrenceOverrides: {
++        "2026-11-16T10:00:00": { "participants/b/role": "informational" },
++      },
++      participants: {
++        a: { "@type": "Participant", calendarAddress: "mailto:me@example.com", isOwner: true },
++        b: {
++          "@type": "Participant",
++          calendarAddress: "mailto:guest@example.com",
++          role: "optional",
++          participationStatus: "accepted",
++        },
++      },
++    });
++  }
++  await sync();
++  const guests = async uid =>
++    (await calendar.getItem(uid)).getAttendees().map(a => `${a.id} ${a.role}`);
++  const right = ["mailto:guest@example.com OPT-PARTICIPANT"];
++  const wrong = ["mailto:me@example.com REQ-PARTICIPANT", "mailto:guest@example.com REQ-PARTICIPANT"];
++
++  // The same edit of an event whose guests were always read right.
++  await edit("roles-control", item => (item.title = "Edited before the update"));
++
++  const { mCachedCalendar } = calendar.wrappedJSObject;
++  for (const uid of uids) {
++    Assert.deepEqual(await guests(uid), right, uid);
++    const stored = await mCachedCalendar.getItem(uid);
++    const asBefore = readJSCalendar(server.events.get(ids[uid]), stored.calendar, true);
++    asBefore.wrappedJSObject.mJmapKey = stored.wrappedJSObject.mJmapKey;
++    await mCachedCalendar.modifyItem(asBefore, stored);
++    Assert.deepEqual(await guests(uid), wrong, uid);
++  }
++  await whileOffline(async () => {
++    await edit("roles-edited", item => (item.title = "Edited before the update"));
++    await edit("roles-waiting", item => (item.title = "Edited before the update"));
++  });
++  provider().offlineStorage.setMetaData("jmap-cache-version", "3");
++  restart();
++
++  // One of the changes can only be sent after another restart.
++  const { set } = server;
++  server.set = async function (args) {
++    if (args.update?.[ids["roles-waiting"]]) {
++      throw new JmapNetworkError("Connection refused");
++    }
++    return set.call(this, args);
++  };
++  try {
++    await sync();
++  } finally {
++    server.set = set;
++  }
++  const updates = uid => server.sent.filter(args => args.update?.[ids[uid]]).map(a => a.update[ids[uid]]);
++  Assert.deepEqual(updates("roles-quiet"), []);
++  // The changed date keeps the title it had. Nothing is said about guests.
++  const RID = "2026-11-16T10:00:00";
++  Assert.deepEqual(updates("roles-edited"), [
++    {
++      title: "Edited before the update",
++      recurrenceOverrides: { [RID]: { "participants/b/role": "informational", title: "Meeting" } },
++    },
++  ]);
++  Assert.deepEqual(updates("roles-edited"), updates("roles-control"), "as without old roles");
++  Assert.deepEqual(updates("roles-waiting"), []);
++  Assert.deepEqual(await guests("roles-quiet"), right);
++  Assert.deepEqual(await guests("roles-edited"), right);
++  Assert.equal(provider().offlineStorage.getMetaData("jmap-cache-version"), "4");
++
++  restart();
++  await whileOffline(() => edit("roles-waiting", item => item.setProperty("LOCATION", "Room 1")));
++  await sync();
++  await sync();
++  const [update, ...others] = updates("roles-waiting");
++  Assert.deepEqual(others, []);
++  Assert.equal(update.title, "Edited before the update");
++  Assert.ok(update.locations);
++  Assert.ok(!("participants" in update), "guests are left alone");
++  const override = update.recurrenceOverrides[RID];
++  Assert.deepEqual(
++    Object.keys(override).filter(name => name.startsWith("participants")),
++    ["participants/b/role"],
++    "also those of the changed date"
++  );
++  Assert.equal(override["participants/b/role"], "informational");
++  Assert.deepEqual(await guests("roles-waiting"), right);
++  // Only an event with a change that is still unsent keeps its old item, such
++  // as the refused one of an earlier test.
++  const { offlineStorage } = provider();
++  for (const { uid } of records().filter(r => r.oldRoles)) {
++    Assert.ok(!(uid in ids), `${uid} was read again`);
++    Assert.ok(await offlineStorage.getItemOfflineFlag(await offlineStorage.getItem(uid)), uid);
++  }
++});
++
++/**
++ * A server keeps the format of roles it does not use as it is, also when
++ * another program changes the role. So it must not get that one.
++ */
++add_task(async function test_guest_roles_in_the_format_of_the_server() {
++  const { getClient } = JmapAccountRegistry;
++  const guestOf = uid =>
++    Object.values(onServer(uid).participants).find(
++      p => p.calendarAddress == "mailto:guest@example.com"
++    );
++  const roleShown = async uid =>
++    (await calendar.getItem(uid)).getAttendeeById("mailto:guest@example.com").role;
++  try {
++    for (const usesRole of [true, false]) {
++      const format = role => (usesRole ? { role } : { roles: { [role]: true } });
++      let text;
++      JmapAccountRegistry.getClient = async () => ({
++        supports: capability => capability == "urn:ietf:params:jmap:calendars:parse",
++        async upload(ics) {
++          text = ics;
++          return { blobId: "blob" };
++        },
++        async call() {
++          Assert.ok(text.includes("ROLE=OPT-PARTICIPANT"), "asks about an optional guest");
++          const participants = {
++            a: { calendarAddress: "mailto:guest@example.com", ...format("optional") },
++          };
++          return { args: { parsed: { blob: [{ participants }] } } };
++        },
++      });
++      const uid = `role-format-${usesRole}`;
++      const id = server.put({
++        uid,
++        title: uid,
++        start: "2026-11-09T10:00:00",
++        timeZone: "Etc/UTC",
++        duration: "PT1H",
++      });
++      await sync();
++
++      await edit(uid, item => {
++        item.organizer = new CalAttendee("ORGANIZER:mailto:me@example.com");
++        item.addAttendee(
++          new CalAttendee("ATTENDEE;ROLE=OPT-PARTICIPANT:mailto:guest@example.com")
++        );
++      });
++      const names = ["role", "roles", "isOwner"];
++      const only = p => Object.fromEntries(Object.entries(p).filter(([name]) => names.includes(name)));
++      Assert.deepEqual(only(guestOf(uid)), format("optional"));
++      Assert.deepEqual(
++        only(Object.values(onServer(uid).participants).find(p => /me@/.test(p.calendarAddress))),
++        usesRole ? { isOwner: true } : { roles: { owner: true } }
++      );
++      await sync();
++      Assert.equal(await roleShown(uid), "OPT-PARTICIPANT");
++
++      // Another program changes it.
++      const [key] = Object.entries(onServer(uid).participants).find(([, p]) => p == guestOf(uid));
++      const [[name, value]] = Object.entries(format("required"));
++      server.patch(id, { [`participants/${key}/${name}`]: value });
++      await sync();
++      Assert.equal(await roleShown(uid), "REQ-PARTICIPANT");
++      const before = structuredClone(guestOf(uid));
++      await edit(uid, item => (item.title = "Other"));
++      Assert.deepEqual(server.sent.at(-1).update[id], { title: "Other" });
++      Assert.deepEqual(guestOf(uid), before);
++    }
++  } finally {
++    JmapAccountRegistry.getClient = getClient;
++  }
 +});
 +
 +/** Move an event within the account while offline, then delete it. */
@@ -13874,10 +14259,10 @@ index 00000000..9eb9ca24
 +});
 diff --git a/calendar/providers/jmap/test/test_jmapJSCalendar.js b/calendar/providers/jmap/test/test_jmapJSCalendar.js
 new file mode 100644
-index 00000000..732e89b3
+index 00000000..c33377d9
 --- /dev/null
 +++ b/calendar/providers/jmap/test/test_jmapJSCalendar.js
-@@ -0,0 +1,1041 @@
+@@ -0,0 +1,1197 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -13896,6 +14281,7 @@ index 00000000..732e89b3
 +  recurrenceRuleToRRule,
 +  rruleToRecurrenceRule,
 +  toJSCalendar,
++  inRoleFormat,
 +  toJSCalendarPatch,
 +} = ChromeUtils.importESModule("resource:///modules/JmapJSCalendar.sys.mjs");
 +
@@ -14128,6 +14514,161 @@ index 00000000..732e89b3
 +  for (const name of ["recurrenceRules", "excludedRecurrenceRules", "replyTo"]) {
 +    Assert.strictEqual(patch[name], null, `${name} is removed from the server`);
 +  }
++});
++
++const GUEST_ROLES = {
++  required: "REQ-PARTICIPANT",
++  optional: "OPT-PARTICIPANT",
++  informational: "NON-PARTICIPANT",
++  chair: "CHAIR",
++};
++
++/** A meeting with a guest of each role, as Stalwart before or since 1.4.0 has it. */
++function meetingWithRoles(isNew) {
++  const participants = {
++    boss: {
++      "@type": "Participant",
++      calendarAddress: "mailto:boss@example.com",
++      ...(isNew ? { isOwner: true } : { roles: { owner: true } }),
++    },
++  };
++  for (const role of Object.keys(GUEST_ROLES)) {
++    participants[role] = {
++      "@type": "Participant",
++      calendarAddress: `mailto:${role}@example.com`,
++      participationStatus: "needs-action",
++      ...(isNew ? { role } : { roles: { [role]: true } }),
++    };
++  }
++  return { ...EVENT, participants };
++}
++
++add_task(function test_guest_roles_in_both_formats() {
++  const shown = item => Object.fromEntries(item.getAttendees().map(a => [a.id, a.role]));
++  const expected = Object.fromEntries(
++    Object.entries(GUEST_ROLES).map(([role, ical]) => [`mailto:${role}@example.com`, ical])
++  );
++  for (const isNew of [false, true]) {
++    const server = meetingWithRoles(isNew);
++    const item = fromJSCalendar(server);
++    Assert.deepEqual(shown(item), expected, `roles are read, and the organizer is no guest`);
++    Assert.equal(item.organizer.id, "mailto:boss@example.com");
++
++    // Both formats are written, as each server passes on only its own.
++    const written = Object.values(toJSCalendar(item).participants);
++    const owner = written.find(p => p.isOwner);
++    Assert.deepEqual(owner.roles, { owner: true });
++    Assert.ok(!("role" in owner), "an organizer who does not attend has no role");
++    for (const role of Object.keys(GUEST_ROLES)) {
++      const guest = written.find(p => p.calendarAddress == `mailto:${role}@example.com`);
++      Assert.equal(guest.role, role);
++      Assert.deepEqual(guest.roles, { [role]: true });
++    }
++    Assert.deepEqual(shown(fromJSCalendar(toJSCalendar(item))), expected, "reads its own events");
++
++    const renamed = item.clone();
++    renamed.title = "Other";
++    Assert.deepEqual(toJSCalendarPatch(renamed, item, server), { title: "Other" });
++
++    const changed = item.clone();
++    const guest = changed.getAttendeeById("mailto:required@example.com").clone();
++    changed.removeAttendee(changed.getAttendeeById(guest.id));
++    guest.role = "OPT-PARTICIPANT";
++    changed.addAttendee(guest);
++    const { participants } = toJSCalendarPatch(changed, item, server);
++    Assert.equal(participants.required.role, "optional");
++    Assert.deepEqual(participants.required.roles, { optional: true });
++    for (const key of ["boss", "optional", "informational", "chair"]) {
++      Assert.deepEqual(participants[key], server.participants[key], `${key} stays as it was`);
++    }
++  }
++});
++
++add_task(function test_only_one_role_format_is_sent() {
++  const both = {
++    a: { name: "A", isOwner: true, role: "chair", roles: { owner: true, chair: true } },
++    b: { name: "B", role: "optional", roles: { optional: true, attendee: true } },
++    c: { name: "C", role: "optional", roles: { required: true } },
++    // An owner in the old format only, whose role was changed.
++    d: { name: "D", role: "optional", roles: { owner: true, optional: true } },
++  };
++  const js = {
++    title: "T",
++    participants: both,
++    recurrenceOverrides: { x: { participants: both }, y: { excluded: true }, z: { title: "Z" } },
++  };
++  // One that the user did not change stays as the server has it.
++  const server = { participants: { c: both.c } };
++  const newer = {
++    a: { name: "A", isOwner: true, role: "chair" },
++    b: { name: "B", role: "optional", roles: { attendee: true } },
++    c: { name: "C", role: "optional" },
++    d: { name: "D", isOwner: true, role: "optional" },
++  };
++  const older = {
++    a: { name: "A", roles: { owner: true, chair: true } },
++    b: { name: "B", roles: { optional: true, attendee: true } },
++    c: { name: "C", roles: { required: true } },
++    d: { name: "D", roles: { owner: true, optional: true } },
++  };
++  for (const [usesRole, expected] of [
++    [true, newer],
++    [false, older],
++  ]) {
++    Assert.deepEqual(inRoleFormat(js, server, usesRole), {
++      title: "T",
++      participants: { ...expected, c: both.c },
++      recurrenceOverrides: { ...js.recurrenceOverrides, x: { participants: expected } },
++    });
++  }
++  Assert.deepEqual(inRoleFormat({ participants: null }, server, true), { participants: null });
++});
++
++add_task(function test_role_that_another_program_changed() {
++  // Written in both formats, and then changed over CalDAV. Each server changes
++  // only its own format, and puts it first.
++  const guest = { "@type": "Participant", calendarAddress: "mailto:guest@example.com" };
++  const boss = { "@type": "Participant", calendarAddress: "mailto:boss@example.com" };
++  const older = {
++    boss: { ...boss, roles: { owner: true }, isOwner: true },
++    guest: { ...guest, roles: { required: true, attendee: true }, role: "optional" },
++  };
++  const newer = {
++    boss: { ...boss, isOwner: true, roles: { owner: true } },
++    guest: { ...guest, role: "required", roles: { optional: true, attendee: true } },
++  };
++  for (const participants of [older, newer]) {
++    for (const organizerCalendarAddress of ["mailto:Boss@example.com", undefined]) {
++      const server = { ...EVENT, organizerCalendarAddress, participants };
++      const item = fromJSCalendar(server);
++      Assert.equal(item.organizer.id.toLowerCase(), "mailto:boss@example.com");
++      const shown = i => i.getAttendees().map(a => [a.id, a.role]);
++      const expected = [["mailto:guest@example.com", "REQ-PARTICIPANT"]];
++      Assert.deepEqual(shown(item), expected);
++      const { recurrenceInfo } = item;
++      const [date] = recurrenceInfo.getExceptionIds();
++      Assert.deepEqual(shown(recurrenceInfo.getExceptionFor(date)), expected, "on a date as well");
++
++      const renamed = item.clone();
++      renamed.title = "Other";
++      Assert.deepEqual(toJSCalendarPatch(renamed, item, server), { title: "Other" });
++      Assert.deepEqual(shown(fromJSCalendar(toJSCalendar(item))), expected);
++    }
++  }
++});
++
++add_task(function test_organizer_found_by_isOwner() {
++  const server = meetingWithRoles(true);
++  delete server.organizerCalendarAddress;
++  Assert.equal(fromJSCalendar(server).organizer.id, "mailto:boss@example.com");
++
++  server.participants.boss.role = "chair";
++  server.participants.boss.participationStatus = "accepted";
++  const item = fromJSCalendar(server);
++  Assert.equal(item.getAttendeeById("mailto:boss@example.com").role, "CHAIR");
++  const boss = Object.values(toJSCalendar(item).participants).find(p => p.isOwner);
++  Assert.equal(boss.role, "chair");
++  Assert.deepEqual(boss.roles, { owner: true, chair: true });
 +});
 +
 +add_task(function test_series_properties_not_in_overrides() {
@@ -69651,10 +70192,10 @@ index 00000000..9772675d
 +    content/messenger/jmapfiles/jmapFilesTab.js         (content/jmapFilesTab.js)
 diff --git a/mail/components/jmapfiles/modules/JmapCloudFile.sys.mjs b/mail/components/jmapfiles/modules/JmapCloudFile.sys.mjs
 new file mode 100644
-index 00000000..9764f7ed
+index 00000000..1affb7a6
 --- /dev/null
 +++ b/mail/components/jmapfiles/modules/JmapCloudFile.sys.mjs
-@@ -0,0 +1,430 @@
+@@ -0,0 +1,432 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -69933,6 +70474,8 @@ index 00000000..9764f7ed
 +  }
 +
 +  async uploadFile(window, file, name = file.leafName, related) {
++    // As the server has it, see JmapFiles.sys.mjs.
++    name = name.normalize("NFC");
 +    if (related && this.reuseUploads && !this.isReusedUpload(related)) {
 +      // Same content as a previous upload: rename if needed, reuse the link.
 +      const previous = this._uploads.get(related.id);
@@ -70087,10 +70630,10 @@ index 00000000..9764f7ed
 +}
 diff --git a/mail/components/jmapfiles/modules/JmapFiles.sys.mjs b/mail/components/jmapfiles/modules/JmapFiles.sys.mjs
 new file mode 100644
-index 00000000..a429ef0a
+index 00000000..647dc213
 --- /dev/null
 +++ b/mail/components/jmapfiles/modules/JmapFiles.sys.mjs
-@@ -0,0 +1,1107 @@
+@@ -0,0 +1,1114 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -70202,6 +70745,14 @@ index 00000000..a429ef0a
 +    myRights: raw.myRights ?? null,
 +    role: raw.role ?? null,
 +  };
++}
++
++/**
++ * A name as it is sent. Names from a Mac can have an umlaut as two characters.
++ * Stalwart refuses that since 1.4.0.
++ */
++function composed(name) {
++  return name?.normalize("NFC");
 +}
 +
 +/** Convert a JMAP failure into a JmapFilesError with a clear message. */
@@ -70597,11 +71148,8 @@ index 00000000..a429ef0a
 +
 +  /** Find a child by name (case insensitive). */
 +  findChild(parentId, name) {
-+    const lower = name.toLowerCase();
-+    return (
-+      this.childrenSync(parentId).find(n => n.name.toLowerCase() == lower) ??
-+      null
-+    );
++    const key = text => composed(text).toLowerCase();
++    return this.childrenSync(parentId).find(n => key(n.name) == key(name)) ?? null;
 +  }
 +
 +  // -- Validation -------------------------------------------------------
@@ -70670,6 +71218,7 @@ index 00000000..a429ef0a
 +   */
 +  async mkdir(parentId, name, { onExists = "error" } = {}) {
 +    await this.ensureLoaded();
++    name = composed(name);
 +    this.validateName(name);
 +    this.#checkParent(parentId);
 +    const create = {
@@ -70766,7 +71315,7 @@ index 00000000..a429ef0a
 +      name ??= data.leafName;
 +      data = await File.createFromNsIFile(data);
 +    }
-+    name ??= data?.name;
++    name = composed(name ?? data?.name);
 +    mediaType ||= data?.type || "application/octet-stream";
 +    this.validateName(name);
 +    this.#checkParent(parentId);
@@ -70858,6 +71407,7 @@ index 00000000..a429ef0a
 +  }
 +
 +  async rename(id, newName, { onExists = "error" } = {}) {
++    newName = composed(newName);
 +    this.validateName(newName);
 +    const result = await this.#setOne(
 +      {
@@ -70962,7 +71512,7 @@ index 00000000..a429ef0a
 +        fmt("jmap-files-error-not-found", { name: id })
 +      );
 +    }
-+    name ??= node.name;
++    name = composed(name ?? node.name);
 +    if (node.isDirectory) {
 +      const dir = await this.mkdir(newParentId, name, { onExists });
 +      for (const child of this.childrenSync(id)) {
@@ -73021,10 +73571,10 @@ index 00000000..33390438
 +}
 diff --git a/mail/components/jmapfiles/test/unit/test_jmapFiles.js b/mail/components/jmapfiles/test/unit/test_jmapFiles.js
 new file mode 100644
-index 00000000..3538d690
+index 00000000..c2b2666a
 --- /dev/null
 +++ b/mail/components/jmapfiles/test/unit/test_jmapFiles.js
-@@ -0,0 +1,604 @@
+@@ -0,0 +1,640 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -73242,6 +73792,27 @@ index 00000000..3538d690
 +    service.upload(one.id, bytes("abc"), { name: "q" }),
 +    e => e.code == "overQuota"
 +  );
++});
++
++add_task(async function test_names_are_sent_composed() {
++  const { client, service } = makeService();
++  const apart = "Gro\u0308\u00dfe";
++  const whole = "Gr\u00f6\u00dfe";
++  const dir = await service.mkdir(null, apart);
++  const file = await service.upload(dir.id, bytes("x"), { name: `${apart}.txt` });
++  Assert.equal(client.nodes.get(dir.id).name, whole);
++  Assert.equal(client.nodes.get(file.id).name, `${whole}.txt`);
++  await service.rename(file.id, `${apart} 2.txt`);
++  Assert.equal(client.nodes.get(file.id).name, `${whole} 2.txt`);
++  Assert.equal(service.getNode(file.id).name, `${whole} 2.txt`);
++
++  // Stored by an older server.
++  const old = client.add({ "@type": "File", name: `${apart}.old`, blobId: "x" });
++  await service.refresh();
++  Assert.equal(service.findChild(null, `${whole}.OLD`).id, old, "is the same name");
++  const copy = await service.copy(old, dir.id);
++  Assert.equal(client.nodes.get(copy.id).name, `${whole}.old`);
++  Assert.equal((await service.ensureDirectory([apart])).id, dir.id);
 +});
 +
 +add_task(async function test_top_level_forbidden() {
@@ -73600,6 +74171,21 @@ index 00000000..3538d690
 +  Assert.ok(names(clients[1]).includes("renamed.txt"));
 +  await cloud.deleteFile(window, upload.id);
 +  Assert.ok(!names(clients[1]).includes("renamed.txt"));
++
++  // A name from a Mac is the one the server has already.
++  const apart = "Gru\u0308n.txt";
++  const named = await cloud.uploadFile(window, file, apart);
++  Assert.equal(named.name, "Gr\u00fcn.txt");
++  clients[0].log = [];
++  await cloud.uploadFile(window, file, apart, named);
++  Assert.ok(
++    !clients[0].log.some(({ args }) => args.update?.[named.nodeId]),
++    "not renamed to its own name"
++  );
++  Assert.equal(clients[0].nodes.get(named.nodeId).name, "Gr\u00fcn.txt");
++  const renamed = await cloud.uploadFile(window, file, "other.txt", named);
++  Assert.equal(renamed.nodeId, named.nodeId, "the same file with another name");
++  Assert.equal(renamed.name, "other.txt");
 +
 +  // Another content with another name is not a renamed file.
 +  const first = await cloud.uploadFile(window, file);
@@ -92298,10 +92884,10 @@ index 0b59c6fb..cd1dd982 100644
  compose-empty-subject-title = Subject Reminder
 diff --git a/mail/locales/en-US/messenger/preferences/am-jmap.ftl b/mail/locales/en-US/messenger/preferences/am-jmap.ftl
 new file mode 100644
-index 00000000..8681bdfe
+index 00000000..06c4e965
 --- /dev/null
 +++ b/mail/locales/en-US/messenger/preferences/am-jmap.ftl
-@@ -0,0 +1,315 @@
+@@ -0,0 +1,316 @@
 +# This Source Code Form is subject to the terms of the Mozilla Public
 +# License, v. 2.0. If a copy of the MPL was not distributed with this
 +# file, You can obtain one at http://mozilla.org/MPL/2.0/.
@@ -92428,6 +93014,7 @@ index 00000000..8681bdfe
 +jmap-rule-header-name = Header name
 +jmap-rule-address-is = Address is
 +jmap-rule-domain-is = Domain is
++jmap-rule-address-contains = Address contains
 +jmap-rule-contains = Contains
 +jmap-rule-not-contains = Does not contain
 +jmap-rule-is = Equals
@@ -98722,10 +99309,10 @@ index 00000000..e0c128da
 +};
 diff --git a/mailnews/base/prefs/content/am-jmap-rules.js b/mailnews/base/prefs/content/am-jmap-rules.js
 new file mode 100644
-index 00000000..0dd403bd
+index 00000000..c9ed4e87
 --- /dev/null
 +++ b/mailnews/base/prefs/content/am-jmap-rules.js
-@@ -0,0 +1,455 @@
+@@ -0,0 +1,462 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -98811,6 +99398,7 @@ index 00000000..0dd403bd
 +      mailKey,
 +      inbox: list.find(m => m.role == "inbox")?.id,
 +      stalwart: !!client.supportsAccount?.("urn:stalwart:jmap", accountId),
++      hasManaged: !!gView.scripts?.some(s => s.name == MANAGED_SCRIPT),
 +    });
 +    this.render(editor);
 +  },
@@ -98947,7 +99535,7 @@ index 00000000..0dd403bd
 +
 +  text(editor) {
 +    return editor.model
-+      ? JmapFilters.generate(editor.model, editor.ext, editor.stalwart)
++      ? JmapFilters.generate(editor.model, editor.ext, editor.stalwart, editor.hasManaged)
 +      : document.getElementById("jmapSieveEditor").value;
 +  },
 +
@@ -99030,7 +99618,13 @@ index 00000000..0dd403bd
 +              input.append(option);
 +            }
 +          } else if (["forward", "reject", "add_label"].includes(type.value)) {
-+            input = this.input(detail, "value", original.value);
++            if (type.value == "reject") {
++              // The message to the sender can have several lines.
++              input = this.field(detail, "value", this.node("textarea"));
++              input.value = original.value ?? "";
++            } else {
++              input = this.input(detail, "value", original.value);
++            }
 +            if (type.value == "forward")
 +              keep = this.input(detail, "keep-copy", original.keepCopy, "checkbox");
 +          }
@@ -106091,10 +106685,10 @@ index 00000000..124637b0
 +}
 diff --git a/mailnews/protocols/jmap/modules/JmapFilters.sys.mjs b/mailnews/protocols/jmap/modules/JmapFilters.sys.mjs
 new file mode 100644
-index 00000000..aa7bd70a
+index 00000000..b6fa1293
 --- /dev/null
 +++ b/mailnews/protocols/jmap/modules/JmapFilters.sys.mjs
-@@ -0,0 +1,492 @@
+@@ -0,0 +1,555 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -106114,7 +106708,7 @@ index 00000000..aa7bd70a
 +  "matches",
 +  "regex",
 +];
-+const addressTests = [...textTests, "address_is", "domain_is"];
++const addressTests = [...textTests, "address_is", "domain_is", "address_contains"];
 +const fields = {
 +  from: addressTests,
 +  to: addressTests,
@@ -106140,21 +106734,37 @@ index 00000000..aa7bd70a
 +  "stop",
 +];
 +const flagActions = new Set(["mark_read", "star", "add_label"]);
-+const quote = value => {
-+  if (typeof value != "string" || /[\0\r\n]/.test(value)) {
++const quoteText = value => {
++  if (typeof value != "string" || value.includes("\0")) {
 +    throw new Error("invalid value");
 +  }
 +  return '"' + value.replace(/["\\]/g, "\\$&") + '"';
 +};
++const quote = value => {
++  if (/[\r\n]/.test(value)) {
++    throw new Error("invalid value");
++  }
++  return quoteText(value);
++};
++// Text that stands for itself in a :matches pattern.
++const literal = value => value.replace(/[*?\\]/g, "\\$&");
 +const list = value => (Array.isArray(value) ? value : [value]);
 +const values = a => (a.length == 1 ? quote(a[0]) : "[" + a.map(quote).join(", ") + "]");
 +const clean = name => name.replace(/\s+/g, " ").trim();
 +
-+function condition(c, needs) {
-+  const { field, comparator: op } = c;
++/**
++ * @param {object} c
++ * @param {Set<string>} needs - Gets the extensions it needs.
++ * @param {boolean} [old] - As it was written before Bulwark 1.26: wildcards in
++ *   the text of "starts with" and "ends with" were not escaped, and "address
++ *   contains" searched the whole header. Only to recognize such a rule.
++ */
++function condition(c, needs, old = false) {
++  const { field } = c;
++  const op = old && c.comparator == "address_contains" ? "contains" : c.comparator;
 +  if (
 +    !Object.hasOwn(fields, field) ||
-+    !fields[field].includes(op) ||
++    !fields[field].includes(c.comparator) ||
 +    !list(c.value).every(v => typeof v == "string")
 +  ) {
 +    throw new Error("invalid condition");
@@ -106177,14 +106787,14 @@ index 00000000..aa7bd70a
 +  if (op == "regex") needs.add("regex");
 +  if (field == "body") needs.add("body");
 +  if (field == "delivered_to") needs.add("envelope");
-+  const address = op == "address_is" || op == "domain_is";
++  const address = ["address_is", "domain_is", "address_contains"].includes(op);
 +  const match =
 +    op == "domain_is"
 +      ? ":domain :is"
-+      : address || op.endsWith("is")
-+        ? ":is"
-+        : op.includes("contains")
-+          ? ":contains"
++      : op.includes("contains")
++        ? ":contains"
++        : op.endsWith("is")
++          ? ":is"
 +          : op == "regex"
 +            ? ":regex"
 +            : ":matches";
@@ -106197,7 +106807,10 @@ index 00000000..aa7bd70a
 +          ? "address"
 +          : "header";
 +  const target = field == "body" ? "" : quote(field == "delivered_to" ? "to" : header) + " ";
-+  const args = items.map(v => (op == "starts_with" ? v + "*" : op == "ends_with" ? "*" + v : v));
++  const text = old ? v => v : literal;
++  const args = items.map(v =>
++    op == "starts_with" ? text(v) + "*" : op == "ends_with" ? "*" + text(v) : v
++  );
 +  return (op.startsWith("not_") ? "not " : "") + verb + " " + match + " " + target + values(args);
 +}
 +
@@ -106229,7 +106842,7 @@ index 00000000..aa7bd70a
 +      return "redirect " + (a.keepCopy ? ":copy " : "") + quote(a.value) + ";";
 +    case "reject":
 +      needs.add("reject");
-+      return "reject " + quote(a.value) + ";";
++      return "reject " + quoteText(a.value) + ";";
 +    case "keep":
 +      needs.add("fileinto");
 +      return 'fileinto "INBOX";';
@@ -106275,7 +106888,7 @@ index 00000000..aa7bd70a
 +  );
 +}
 +
-+function block(rule, extensions, needs = new Set()) {
++function block(rule, extensions, needs = new Set(), old = false) {
 +  if (
 +    !rule.id ||
 +    typeof rule.id != "string" ||
@@ -106288,7 +106901,7 @@ index 00000000..aa7bd70a
 +  ) {
 +    throw new Error("invalid rule");
 +  }
-+  const tests = rule.conditions.map(c => condition(c, needs));
++  const tests = rule.conditions.map(c => condition(c, needs, old));
 +  const guarded =
 +    rule.includeSpam !== true &&
 +    extensions.includes("spamtestplus") &&
@@ -106433,7 +107046,10 @@ index 00000000..aa7bd70a
 +    for (const rule of meta.rules) block(rule, []);
 +    for (const [i, statement] of marked.entries()) {
 +      const actual = normalize(body.slice(statement.marker, statement.end));
-+      if (!formats.some(ext => block(rules[i], ext) == actual)) return null;
++      const isKnown = [false, true].some(old =>
++        formats.some(ext => normalize(block(rules[i], ext, new Set(), old)) == actual)
++      );
++      if (!isKnown) return null;
 +    }
 +    // An "else" belongs to the rule before it. Another rule put between them
 +    // would take it over.
@@ -106459,7 +107075,20 @@ index 00000000..aa7bd70a
 +  return fixed.every((id, i) => enabled[i]?.id == id);
 +}
 +
-+function generate({ meta, before, after, gaps = [], fixed = [] }, extensions, stalwart) {
++/**
++ * @param {object} model - From `open`.
++ * @param {string[]} extensions - The sieveExtensions of the server.
++ * @param {boolean} stalwart
++ * @param {boolean} [hasManaged] - Whether the server has the "managed" script.
++ *   It took the place of "vacation" in Stalwart 1.2.
++ * @returns {string}
++ */
++function generate(
++  { meta, before, after, gaps = [], fixed = [] },
++  extensions,
++  stalwart,
++  hasManaged = false
++) {
 +  const enabled = meta.rules.filter(r => r.enabled);
 +  if (!keepsOrder({ meta, fixed })) {
 +    throw Object.assign(new Error("fixed order"), { fixedOrder: true });
@@ -106484,7 +107113,34 @@ index 00000000..aa7bd70a
 +    pos = row.end;
 +    for (const match of row.source.matchAll(/"([^"]+)"/g)) needs.delete(match[1]);
 +  }
-+  const include = stalwart && !includesManaged([before, ...gaps, after].join("\n"));
++  let include = stalwart && !includesManaged([before, ...gaps, after].join("\n"));
++  if (stalwart && hasManaged && meta.includeVacation === true) {
++    // Bulwark's own include from before, also if it is only for some senders.
++    const old = statements.find(
++      r =>
++        !r.server &&
++        /^(?:if (?:anyof\()?(?:not )?envelope :domain :is "from" [^{}]*\{\s*include :personal :optional "vacation";\s*\}|include :personal :optional "vacation";)$/.test(
++          r.source
++        )
++    );
++    // Earlier versions put this one beside it. The old one can be only for some
++    // senders, so that is the one to keep.
++    const added = statements.find(
++      r => !r.server && r.source == 'include :personal :optional "managed";'
++    );
++    if (old && (include || added)) {
++      const edits = [[old, old.source.replace('"vacation";', '"managed";')]];
++      if (added) edits.push([added, ""]);
++      // From the end, so that the positions stay right.
++      edits.sort(([a], [b]) => b.start - a.start);
++      for (const [row, text] of edits) {
++        let head = before.slice(0, row.start);
++        if (!text) head = head.replace(/(?:\r?\n)?# Vacation auto-reply\r?\n$/, "");
++        before = head + text + before.slice(row.end);
++      }
++      include = false;
++    }
++  }
 +  if (include) {
 +    if (!extensions.includes("include")) throw new Error("unsafe include");
 +    if (!statements.some(r => /^require\b[^;]*"include"/.test(r.source))) needs.add("include");
@@ -106548,7 +107204,7 @@ index 00000000..aa7bd70a
 +      c =>
 +        c.field == "all" ||
 +        (["from", "to", "cc"].includes(c.field) &&
-+          ["address_is", "domain_is"].includes(c.comparator)) ||
++          ["address_is", "domain_is", "address_contains"].includes(c.comparator)) ||
 +        (c.field == "subject" &&
 +          ["contains", "is", "not_is", "not_contains", "starts_with", "ends_with"].includes(
 +            c.comparator
@@ -106568,11 +107224,12 @@ index 00000000..aa7bd70a
 +      const ok = keys.some(k => (test ? s[test](k) : s == k));
 +      return c.comparator.startsWith("not_") ? !ok : ok;
 +    }
-+    return email[c.field]?.some(a =>
-+      keys.includes(
-+        (c.comparator == "domain_is" ? a.email.split("@").at(-1) : a.email).toLowerCase()
-+      )
-+    );
++    return email[c.field]?.some(a => {
++      const address = a.email.toLowerCase();
++      return c.comparator == "address_contains"
++        ? keys.some(k => address.includes(k))
++        : keys.includes(c.comparator == "domain_is" ? address.split("@").at(-1) : address);
++    });
 +  };
 +  const result = {};
 +  for (const email of emails) {
@@ -125730,10 +126387,10 @@ index 00000000..5ece8586
 +});
 diff --git a/mailnews/protocols/jmap/test/live/test_live_contacts_calendar.js b/mailnews/protocols/jmap/test/live/test_live_contacts_calendar.js
 new file mode 100644
-index 00000000..07ceafaa
+index 00000000..cf15b3a6
 --- /dev/null
 +++ b/mailnews/protocols/jmap/test/live/test_live_contacts_calendar.js
-@@ -0,0 +1,372 @@
+@@ -0,0 +1,375 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -126008,7 +126665,7 @@ index 00000000..07ceafaa
 +    "RRULE:FREQ=WEEKLY;COUNT=5",
 +    "ORGANIZER:mailto:alice@test.localhost",
 +    "ATTENDEE;ROLE=CHAIR;PARTSTAT=ACCEPTED:mailto:alice@test.localhost",
-+    "ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:bob@test.localhost",
++    "ATTENDEE;ROLE=OPT-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:bob@test.localhost",
 +    "END:VEVENT",
 +  ].join("\r\n");
 +  const added = await calendar.addItem(event);
@@ -126063,6 +126720,8 @@ index 00000000..07ceafaa
 +      .sort();
 +  const everyone = ["mailto:alice@test.localhost", "mailto:bob@test.localhost"];
 +  Assert.deepEqual(attendeeIds(stored), everyone, "attendees survive a sync");
++  const roles = item => everyone.map(id => item.getAttendeeById(id).role);
++  Assert.deepEqual(roles(stored), ["CHAIR", "OPT-PARTICIPANT"], "roles survive a sync");
 +  Assert.equal(stored.organizer.id, "mailto:alice@test.localhost");
 +
 +  const edited = stored.clone();
@@ -126087,6 +126746,7 @@ index 00000000..07ceafaa
 +  Assert.equal(await sync(), Cr.NS_OK, "sync after editing succeeds");
 +  stored = await calendar.getItem(added.id);
 +  Assert.deepEqual(attendeeIds(stored), everyone, "attendees survive an edit");
++  Assert.deepEqual(roles(stored), ["CHAIR", "OPT-PARTICIPANT"], "roles survive an edit");
 +  Assert.equal(stored.alarmLastAck.icalString, "20261109T095000Z");
 +  Assert.equal(
 +    stored.recurrenceInfo.getOccurrenceFor(occurrence.recurrenceId).title,
@@ -136888,10 +137548,10 @@ index 00000000..41d6b9a2
 +});
 diff --git a/mailnews/protocols/jmap/test/unit/test_jmap_sieve_rules.js b/mailnews/protocols/jmap/test/unit/test_jmap_sieve_rules.js
 new file mode 100644
-index 00000000..be710ced
+index 00000000..3ef068c5
 --- /dev/null
 +++ b/mailnews/protocols/jmap/test/unit/test_jmap_sieve_rules.js
-@@ -0,0 +1,171 @@
+@@ -0,0 +1,314 @@
 +/* Any copyright is dedicated to the Public Domain.
 + * http://creativecommons.org/publicdomain/zero/1.0/ */
 +
@@ -137062,6 +137722,149 @@ index 00000000..be710ced
 +    );
 +    Assert.strictEqual(JmapFilters.open(invalid), null);
 +  }
++});
++
++/** A script with one rule, as Bulwark 1.26 writes it. */
++function scriptOf(test, action, condition, does = { type: "mark_read" }) {
++  const rule = {
++    id: "r",
++    name: "Rule",
++    enabled: true,
++    matchType: "all",
++    conditions: [condition],
++    actions: [does],
++    stopProcessing: false,
++  };
++  return (
++    "/* @metadata:begin\n" +
++    JSON.stringify({ version: 1, rules: [rule] }) +
++    '\n@metadata:end */\n\nrequire ["imap4flags", "reject"];\n\n' +
++    `# Rule: Rule\nif ${test} {\n    ${action}\n}\n`
++  );
++}
++
++add_task(function test_conditions_of_bulwark_1_26() {
++  const read = 'addflag "\\\\Seen";';
++  const value = "50* off? a\\b";
++  const cases = [
++    // [condition, as it is written, as it was written before]
++    [
++      { field: "from", comparator: "address_contains", value: ["one", "two*"] },
++      'address :contains "From" ["one", "two*"]',
++      'header :contains "From" ["one", "two*"]',
++    ],
++    [
++      { field: "subject", comparator: "starts_with", value },
++      'header :matches "Subject" "50\\\\* off\\\\? a\\\\\\\\b*"',
++      'header :matches "Subject" "50* off? a\\\\b*"',
++    ],
++    [
++      { field: "body", comparator: "ends_with", value },
++      'body :matches "*50\\\\* off\\\\? a\\\\\\\\b"',
++      'body :matches "*50* off? a\\\\b"',
++    ],
++    [
++      { field: "subject", comparator: "matches", value: "a*b?" },
++      'header :matches "Subject" "a*b?"',
++      'header :matches "Subject" "a*b?"',
++    ],
++  ];
++  for (const [condition, now, before] of cases) {
++    for (const test of [now, before]) {
++      const opened = JmapFilters.open(scriptOf(test, read, condition));
++      Assert.ok(opened, `${test} opens as a card`);
++      Assert.deepEqual(opened.meta.rules[0].conditions, [condition]);
++      const saved = JmapFilters.generate(opened, [], false);
++      Assert.ok(saved.includes(`if ${now} {`), `${test} is saved as ${now}`);
++      Assert.ok(JmapFilters.open(saved));
++    }
++  }
++  const [condition] = cases[0];
++  Assert.strictEqual(
++    JmapFilters.open(scriptOf('address :contains "From" "other"', read, condition)),
++    null,
++    "a changed rule is left alone"
++  );
++});
++
++add_task(function test_reject_with_several_lines() {
++  const condition = { field: "subject", comparator: "is", value: "x" };
++  for (const newline of ["\n", "\r\n"]) {
++    const value = `No, "thanks".${newline}# Rule: not one }${newline}Bye`;
++    const text = value.replaceAll('"', '\\"');
++    const script = scriptOf('header :is "Subject" "x"', `reject "${text}";`, condition, {
++      type: "reject",
++      value,
++    });
++    const opened = JmapFilters.open(script);
++    Assert.equal(opened.meta.rules[0].actions[0].value, value);
++    const saved = JmapFilters.generate(opened, ["reject"], false);
++    Assert.ok(saved.includes(`reject "${text}";`));
++    Assert.ok(JmapFilters.open(saved));
++  }
++  const model = JmapFilters.open("");
++  model.meta.rules.push(JmapFilters.moveFrom("a@example.org", "Two lines"));
++  model.meta.rules[0].actions[0].value = "A\nB";
++  Assert.throws(() => JmapFilters.generate(model, [], false), /invalid/, "not for a folder");
++});
++
++add_task(function test_include_from_before_managed() {
++  const own = 'include :personal :optional "vacation";';
++  const count = (text, name) => text.split(`:optional "${name}"`).length - 1;
++  const script = (layout, meta = { includeVacation: true }) =>
++    "/* @metadata:begin\n" +
++    JSON.stringify({ version: 1, rules: [], ...meta }) +
++    `\n@metadata:end */\n\nrequire ["envelope", "include"];\n\n# Vacation auto-reply\n${layout}\n`;
++  const save = (text, hasManaged) =>
++    JmapFilters.generate(JmapFilters.open(text), ["include"], true, hasManaged);
++  for (const layout of [own, `if not envelope :domain :is "from" ["example.org"] {\n    ${own}\n}`]) {
++    const saved = save(script(layout), true);
++    Assert.ok(saved.includes(layout.replace("vacation", "managed")), "the new script is run");
++    Assert.equal(count(saved, "managed"), 1);
++    Assert.equal(count(saved, "vacation"), 0);
++    Assert.equal(save(saved, true), saved, "stays as it is");
++    // Before Stalwart 1.2, the auto-reply is only in the old one.
++    Assert.equal(count(save(script(layout), false), "vacation"), 1);
++  }
++  Assert.equal(count(save(script(own, {}), true), "vacation"), 1, "not written by Bulwark");
++
++  // Both, as earlier versions of Thunderbird left it.
++  const managed = own.replace("vacation", "managed");
++  const some = `if not envelope :domain :is "from" ["example.org"] {\n    ${own}\n}`;
++  for (const layout of [own, some]) {
++    const kept = layout.replace("vacation", "managed");
++    for (const both of [
++      `${managed}\n\n# Vacation auto-reply\n${layout}`,
++      `${layout}\n\n# Vacation auto-reply\n${managed}`,
++    ]) {
++      const saved = save(script(both), true);
++      Assert.ok(saved.includes(kept), "still only for the same senders");
++      Assert.equal(count(saved, "managed"), 1);
++      Assert.equal(count(saved, "vacation"), 0);
++      Assert.equal(saved.split("# Vacation auto-reply").length, 2);
++      Assert.equal(save(saved, true), saved, "stays as it is");
++      Assert.equal(count(save(script(both), false), "vacation"), 1);
++      const windows = save(script(both).replaceAll("\n", "\r\n"), true);
++      Assert.equal(count(windows, "managed"), 1, "also with Windows line ends");
++      Assert.equal(count(windows, "vacation"), 0);
++      Assert.ok(!windows.includes("\r\r"));
++    }
++  }
++  const byHand = `if header :is "Subject" "x" {\n    ${own}\n}`;
++  Assert.ok(save(script(byHand), true).includes(byHand), "hand-written code is kept");
++});
++
++add_task(function test_scan_with_address_contains() {
++  const rule = JmapFilters.moveFrom("", "Shops");
++  rule.conditions = [{ field: "from", comparator: "address_contains", value: ["Shop"] }];
++  rule.actions = [{ type: "star" }];
++  const mail = (id, email, name) => ({ id, mailboxIds: { inbox: true }, from: [{ email, name }] });
++  const plan = JmapFilters.plan(
++    rule,
++    [mail("e1", "news@SHOP.example"), mail("e2", "a@example.org", "Shop")],
++    "inbox"
++  );
++  Assert.deepEqual(Object.keys(plan), ["e1"], "the name does not count");
 +});
 diff --git a/mailnews/protocols/jmap/test/unit/test_jmap_signin_rules.js b/mailnews/protocols/jmap/test/unit/test_jmap_signin_rules.js
 new file mode 100644
