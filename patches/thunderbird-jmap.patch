@@ -70192,10 +70192,10 @@ index 00000000..9772675d
 +    content/messenger/jmapfiles/jmapFilesTab.js         (content/jmapFilesTab.js)
 diff --git a/mail/components/jmapfiles/modules/JmapCloudFile.sys.mjs b/mail/components/jmapfiles/modules/JmapCloudFile.sys.mjs
 new file mode 100644
-index 00000000..9764f7ed
+index 00000000..1affb7a6
 --- /dev/null
 +++ b/mail/components/jmapfiles/modules/JmapCloudFile.sys.mjs
-@@ -0,0 +1,430 @@
+@@ -0,0 +1,432 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -70474,6 +70474,8 @@ index 00000000..9764f7ed
 +  }
 +
 +  async uploadFile(window, file, name = file.leafName, related) {
++    // As the server has it, see JmapFiles.sys.mjs.
++    name = name.normalize("NFC");
 +    if (related && this.reuseUploads && !this.isReusedUpload(related)) {
 +      // Same content as a previous upload: rename if needed, reuse the link.
 +      const previous = this._uploads.get(related.id);
@@ -73569,10 +73571,10 @@ index 00000000..33390438
 +}
 diff --git a/mail/components/jmapfiles/test/unit/test_jmapFiles.js b/mail/components/jmapfiles/test/unit/test_jmapFiles.js
 new file mode 100644
-index 00000000..9e863a14
+index 00000000..c2b2666a
 --- /dev/null
 +++ b/mail/components/jmapfiles/test/unit/test_jmapFiles.js
-@@ -0,0 +1,625 @@
+@@ -0,0 +1,640 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -74169,6 +74171,21 @@ index 00000000..9e863a14
 +  Assert.ok(names(clients[1]).includes("renamed.txt"));
 +  await cloud.deleteFile(window, upload.id);
 +  Assert.ok(!names(clients[1]).includes("renamed.txt"));
++
++  // A name from a Mac is the one the server has already.
++  const apart = "Gru\u0308n.txt";
++  const named = await cloud.uploadFile(window, file, apart);
++  Assert.equal(named.name, "Gr\u00fcn.txt");
++  clients[0].log = [];
++  await cloud.uploadFile(window, file, apart, named);
++  Assert.ok(
++    !clients[0].log.some(({ args }) => args.update?.[named.nodeId]),
++    "not renamed to its own name"
++  );
++  Assert.equal(clients[0].nodes.get(named.nodeId).name, "Gr\u00fcn.txt");
++  const renamed = await cloud.uploadFile(window, file, "other.txt", named);
++  Assert.equal(renamed.nodeId, named.nodeId, "the same file with another name");
++  Assert.equal(renamed.name, "other.txt");
 +
 +  // Another content with another name is not a renamed file.
 +  const first = await cloud.uploadFile(window, file);
@@ -106668,10 +106685,10 @@ index 00000000..124637b0
 +}
 diff --git a/mailnews/protocols/jmap/modules/JmapFilters.sys.mjs b/mailnews/protocols/jmap/modules/JmapFilters.sys.mjs
 new file mode 100644
-index 00000000..db8f6046
+index 00000000..b6fa1293
 --- /dev/null
 +++ b/mailnews/protocols/jmap/modules/JmapFilters.sys.mjs
-@@ -0,0 +1,543 @@
+@@ -0,0 +1,555 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -107097,18 +107114,30 @@ index 00000000..db8f6046
 +    for (const match of row.source.matchAll(/"([^"]+)"/g)) needs.delete(match[1]);
 +  }
 +  let include = stalwart && !includesManaged([before, ...gaps, after].join("\n"));
-+  if (include && hasManaged && meta.includeVacation === true) {
++  if (stalwart && hasManaged && meta.includeVacation === true) {
 +    // Bulwark's own include from before, also if it is only for some senders.
 +    const old = statements.find(
 +      r =>
 +        !r.server &&
-+        /^(?:if\b[^{}]*\{\s*)?include :personal :optional "vacation";\s*\}?$/.test(r.source)
++        /^(?:if (?:anyof\()?(?:not )?envelope :domain :is "from" [^{}]*\{\s*include :personal :optional "vacation";\s*\}|include :personal :optional "vacation";)$/.test(
++          r.source
++        )
 +    );
-+    if (old) {
-+      before =
-+        before.slice(0, old.start) +
-+        old.source.replace('"vacation";', '"managed";') +
-+        before.slice(old.end);
++    // Earlier versions put this one beside it. The old one can be only for some
++    // senders, so that is the one to keep.
++    const added = statements.find(
++      r => !r.server && r.source == 'include :personal :optional "managed";'
++    );
++    if (old && (include || added)) {
++      const edits = [[old, old.source.replace('"vacation";', '"managed";')]];
++      if (added) edits.push([added, ""]);
++      // From the end, so that the positions stay right.
++      edits.sort(([a], [b]) => b.start - a.start);
++      for (const [row, text] of edits) {
++        let head = before.slice(0, row.start);
++        if (!text) head = head.replace(/(?:\r?\n)?# Vacation auto-reply\r?\n$/, "");
++        before = head + text + before.slice(row.end);
++      }
 +      include = false;
 +    }
 +  }
@@ -137519,10 +137548,10 @@ index 00000000..41d6b9a2
 +});
 diff --git a/mailnews/protocols/jmap/test/unit/test_jmap_sieve_rules.js b/mailnews/protocols/jmap/test/unit/test_jmap_sieve_rules.js
 new file mode 100644
-index 00000000..81b1b6d1
+index 00000000..3ef068c5
 --- /dev/null
 +++ b/mailnews/protocols/jmap/test/unit/test_jmap_sieve_rules.js
-@@ -0,0 +1,289 @@
+@@ -0,0 +1,314 @@
 +/* Any copyright is dedicated to the Public Domain.
 + * http://creativecommons.org/publicdomain/zero/1.0/ */
 +
@@ -137798,6 +137827,31 @@ index 00000000..81b1b6d1
 +    Assert.equal(count(save(script(layout), false), "vacation"), 1);
 +  }
 +  Assert.equal(count(save(script(own, {}), true), "vacation"), 1, "not written by Bulwark");
++
++  // Both, as earlier versions of Thunderbird left it.
++  const managed = own.replace("vacation", "managed");
++  const some = `if not envelope :domain :is "from" ["example.org"] {\n    ${own}\n}`;
++  for (const layout of [own, some]) {
++    const kept = layout.replace("vacation", "managed");
++    for (const both of [
++      `${managed}\n\n# Vacation auto-reply\n${layout}`,
++      `${layout}\n\n# Vacation auto-reply\n${managed}`,
++    ]) {
++      const saved = save(script(both), true);
++      Assert.ok(saved.includes(kept), "still only for the same senders");
++      Assert.equal(count(saved, "managed"), 1);
++      Assert.equal(count(saved, "vacation"), 0);
++      Assert.equal(saved.split("# Vacation auto-reply").length, 2);
++      Assert.equal(save(saved, true), saved, "stays as it is");
++      Assert.equal(count(save(script(both), false), "vacation"), 1);
++      const windows = save(script(both).replaceAll("\n", "\r\n"), true);
++      Assert.equal(count(windows, "managed"), 1, "also with Windows line ends");
++      Assert.equal(count(windows, "vacation"), 0);
++      Assert.ok(!windows.includes("\r\r"));
++    }
++  }
++  const byHand = `if header :is "Subject" "x" {\n    ${own}\n}`;
++  Assert.ok(save(script(byHand), true).includes(byHand), "hand-written code is kept");
 +});
 +
 +add_task(function test_scan_with_address_contains() {

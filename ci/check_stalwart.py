@@ -10,6 +10,7 @@ live tests, which run the real client.
 """
 
 import base64
+import html
 import json
 import pathlib
 import re
@@ -180,6 +181,13 @@ def check_roles(c):
     calendar = c.call("Calendar/get", {"ids": None}, CALENDARS)["list"][0]["id"]
     home = f"{c.origin}/dav/cal/{urllib.parse.quote(c.email, safe='')}/default/"
     ours, theirs = str(uuid.uuid4()), str(uuid.uuid4())
+    owners = {
+        str(uuid.uuid4()): form for form in (
+            {"isOwner": True, "roles": {"owner": True}},
+            {"roles": {"owner": True}, "isOwner": True},
+            {"roles": {"owner": True}},
+        )
+    }
 
     def by_name(event):
         return {
@@ -237,8 +245,11 @@ def check_roles(c):
             "<d:prop><c:calendar-data/></d:prop><c:filter>"
             '<c:comp-filter name="VCALENDAR"/></c:filter></c:calendar-query>'
         )
-        reply = c.http(home, query.encode(), "application/xml", "REPORT").read().decode()
-        text = re.sub(r"\r?\n[ \t]", "", reply.replace("&#13;", ""))
+        def report():
+            reply = c.http(home, query.encode(), "application/xml", "REPORT").read().decode()
+            return re.sub(r"\r?\n[ \t]", "", reply.replace("&#13;", ""))
+
+        text = report()
         event = next(e for e in text.split("BEGIN:VEVENT")[1:] if ours in e)
         for role, ical in GUEST_ROLES.items():
             line = re.search(rf"ATTENDEE[^\n]*mailto:{role}@guest\.test", event)
@@ -275,8 +286,63 @@ def check_roles(c):
             assert boss.get("isOwner") or (boss.get("roles") or {}).get("owner"), boss
             assert not boss.get("role") and not others, f"the organizer has a role: {boss}"
             assert not boss.get("participationStatus"), f"the organizer attends: {boss}"
+
+        # The client tells by the order of the organizer's fields which format the
+        # server goes by, see goesByRoles in JmapJSCalendar.sys.mjs.
+        def check_order(event):
+            owner = by_name(event)[c.email.split("@")[0]]
+            names = list(owner)
+            by_roles = "roles" in names and (
+                "isOwner" not in names or names.index("roles") < names.index("isOwner")
+            )
+            assert by_roles != uses_role, f"the order does not tell the format: {owner}"
+
+        for uid, form in owners.items():
+            c.call(
+                "CalendarEvent/set",
+                {
+                    "create": {"e": {
+                        "@type": "Event", "uid": uid, "title": "owner", "duration": "PT1H",
+                        "calendarIds": {calendar: True}, "start": "2026-01-05T10:00:00",
+                        "timeZone": "Europe/Istanbul",
+                        "organizerCalendarAddress": f"mailto:{c.email}",
+                        "participants": {
+                            "p1": {
+                                "@type": "Participant", "calendarAddress": f"mailto:{c.email}",
+                                **form,
+                            },
+                            "p2": {
+                                **participants["optional"],
+                                "role": "optional", "roles": {"optional": True},
+                            },
+                        },
+                    }},
+                    "sendSchedulingMessages": False,
+                },
+                CALENDARS,
+            )
+            check_order(get(uid))
+
+            # Another program changes the guest. The server updates only the field it
+            # goes by, and the order still has to tell which one that is.
+            row = next(r for r in re.split(r"<(?:\w+:)?response>", report()) if uid in r)
+            href = re.search(r"<(?:\w+:)?href>([^<]+)<", row)[1]
+            ics = html.unescape(re.search(r"BEGIN:VCALENDAR.*END:VCALENDAR", row, re.S)[0])
+            ics, changed = re.subn(
+                r"ATTENDEE([^\n]*?);ROLE=OPT-PARTICIPANT", r"ATTENDEE\1;ROLE=REQ-PARTICIPANT", ics
+            )
+            assert changed == 1, f"CalDAV does not have the optional guest: {ics}"
+            ics = re.sub(r"\r?\n", "\r\n", ics) + "\r\n"
+            c.http(c.origin + href, ics.encode(), "text/calendar", "PUT").read()
+            event = get(uid)
+            guest = by_name(event)["optional"]
+            now = guest.get("role") if uses_role else guest.get("roles")
+            assert now == ("required" if uses_role else {"required": True}), (
+                f"the change of another program is not there: {guest}"
+            )
+            check_order(event)
     finally:
-        for uid in (ours, theirs):
+        for uid in (ours, theirs, *owners):
             found = c.call("CalendarEvent/query", {"filter": {"uid": uid}}, CALENDARS)["ids"]
             if not found:
                 continue
