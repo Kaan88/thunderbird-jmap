@@ -6298,10 +6298,10 @@ index 00000000..494baa62
 +}
 diff --git a/calendar/providers/jmap/test/test_jmapCalendar.js b/calendar/providers/jmap/test/test_jmapCalendar.js
 new file mode 100644
-index 00000000..a9849584
+index 00000000..b0ded6a8
 --- /dev/null
 +++ b/calendar/providers/jmap/test/test_jmapCalendar.js
-@@ -0,0 +1,4674 @@
+@@ -0,0 +1,4698 @@
 +/* Any copyright is dedicated to the Public Domain.
 + * http://creativecommons.org/publicdomain/zero/1.0/ */
 +
@@ -10759,10 +10759,10 @@ index 00000000..a9849584
 +add_task(async function test_guest_roles_stored_by_an_older_version() {
 +  const uids = ["roles-quiet", "roles-edited", "roles-waiting"];
 +  const ids = {};
-+  for (const uid of uids) {
++  for (const uid of [...uids, "roles-control"]) {
 +    ids[uid] = server.put({
 +      uid,
-+      title: uid,
++      title: "Meeting",
 +      start: "2026-11-09T10:00:00",
 +      timeZone: "Etc/UTC",
 +      duration: "PT1H",
@@ -10787,6 +10787,9 @@ index 00000000..a9849584
 +    (await calendar.getItem(uid)).getAttendees().map(a => `${a.id} ${a.role}`);
 +  const right = ["mailto:guest@example.com OPT-PARTICIPANT"];
 +  const wrong = ["mailto:me@example.com REQ-PARTICIPANT", "mailto:guest@example.com REQ-PARTICIPANT"];
++
++  // The same edit of an event whose guests were always read right.
++  await edit("roles-control", item => (item.title = "Edited before the update"));
 +
 +  const { mCachedCalendar } = calendar.wrappedJSObject;
 +  for (const uid of uids) {
@@ -10819,7 +10822,15 @@ index 00000000..a9849584
 +  }
 +  const updates = uid => server.sent.filter(args => args.update?.[ids[uid]]).map(a => a.update[ids[uid]]);
 +  Assert.deepEqual(updates("roles-quiet"), []);
-+  Assert.deepEqual(updates("roles-edited"), [{ title: "Edited before the update" }]);
++  // The changed date keeps the title it had. Nothing is said about guests.
++  const RID = "2026-11-16T10:00:00";
++  Assert.deepEqual(updates("roles-edited"), [
++    {
++      title: "Edited before the update",
++      recurrenceOverrides: { [RID]: { "participants/b/role": "informational", title: "Meeting" } },
++    },
++  ]);
++  Assert.deepEqual(updates("roles-edited"), updates("roles-control"), "as without old roles");
 +  Assert.deepEqual(updates("roles-waiting"), []);
 +  Assert.deepEqual(await guests("roles-quiet"), right);
 +  Assert.deepEqual(await guests("roles-edited"), right);
@@ -10833,9 +10844,22 @@ index 00000000..a9849584
 +  Assert.deepEqual(others, []);
 +  Assert.equal(update.title, "Edited before the update");
 +  Assert.ok(update.locations);
-+  Assert.ok(!("participants" in update) && !("recurrenceOverrides" in update), "guests are left alone");
++  Assert.ok(!("participants" in update), "guests are left alone");
++  const override = update.recurrenceOverrides[RID];
++  Assert.deepEqual(
++    Object.keys(override).filter(name => name.startsWith("participants")),
++    ["participants/b/role"],
++    "also those of the changed date"
++  );
++  Assert.equal(override["participants/b/role"], "informational");
 +  Assert.deepEqual(await guests("roles-waiting"), right);
-+  Assert.ok(!records().some(r => r.oldRoles), "all events were read again");
++  // Only an event with a change that is still unsent keeps its old item, such
++  // as the refused one of an earlier test.
++  const { offlineStorage } = provider();
++  for (const { uid } of records().filter(r => r.oldRoles)) {
++    Assert.ok(!(uid in ids), `${uid} was read again`);
++    Assert.ok(await offlineStorage.getItemOfflineFlag(await offlineStorage.getItem(uid)), uid);
++  }
 +});
 +
 +/**
