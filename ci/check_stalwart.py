@@ -12,6 +12,7 @@ live tests, which run the real client.
 import base64
 import json
 import pathlib
+import re
 import sys
 import traceback
 import urllib.parse
@@ -39,9 +40,10 @@ class Client:
         self.session = json.loads(self.http(config["sessionUrl"]).read())
         self.account = self.session["primaryAccounts"][MAIL]
 
-    def http(self, url, data=None, kind="application/json"):
+    def http(self, url, data=None, kind="application/json", method=None):
         request = urllib.request.Request(
-            url, data=data, headers={"Authorization": self.auth, "Content-Type": kind}
+            url, data=data, method=method,
+            headers={"Authorization": self.auth, "Content-Type": kind},
         )
         return urllib.request.urlopen(request, timeout=30)
 
@@ -167,6 +169,103 @@ def check_calendar(c):
         )
 
 
+GUEST_ROLES = {
+    "required": "REQ-PARTICIPANT", "optional": "OPT-PARTICIPANT",
+    "informational": "NON-PARTICIPANT", "chair": "CHAIR",
+}
+
+
+def check_roles(c):
+    """The roles of guests reach other calendar programs, and come from them"""
+    calendar = c.call("Calendar/get", {"ids": None}, CALENDARS)["list"][0]["id"]
+    home = f"{c.origin}/dav/cal/{urllib.parse.quote(c.email, safe='')}/default/"
+    ours, theirs = str(uuid.uuid4()), str(uuid.uuid4())
+
+    def by_name(event):
+        return {
+            p["calendarAddress"].removeprefix("mailto:").split("@")[0]: p
+            for p in event["participants"].values()
+        }
+
+    def get(uid):
+        ids = c.call("CalendarEvent/query", {"filter": {"uid": uid}}, CALENDARS)["ids"]
+        return c.call("CalendarEvent/get", {"ids": ids}, CALENDARS)["list"][0]
+
+    # What JmapJSCalendar.sys.mjs writes: Stalwart before 1.4.0 passes on only
+    # `roles`, and since 1.4.0 only `role`.
+    participants = {"p1": {
+        "@type": "Participant", "calendarAddress": f"mailto:{c.email}",
+        "isOwner": True, "roles": {"owner": True},
+    }}
+    for role in GUEST_ROLES:
+        participants[role] = {
+            "@type": "Participant", "calendarAddress": f"mailto:{role}@guest.test",
+            "role": role, "roles": {role: True}, "participationStatus": "needs-action",
+        }
+    created = []
+    try:
+        created.append(c.call(
+            "CalendarEvent/set",
+            {
+                "create": {"e": {
+                    "@type": "Event", "uid": ours, "title": "roles", "duration": "PT1H",
+                    "calendarIds": {calendar: True}, "start": "2027-01-04T10:00:00",
+                    "timeZone": "Europe/Istanbul", "participants": participants,
+                    "organizerCalendarAddress": f"mailto:{c.email}",
+                }},
+                "sendSchedulingMessages": False,
+            },
+            CALENDARS,
+        )["created"]["e"]["id"])
+        query = (
+            '<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">'
+            "<d:prop><c:calendar-data/></d:prop><c:filter>"
+            '<c:comp-filter name="VCALENDAR"/></c:filter></c:calendar-query>'
+        )
+        reply = c.http(home, query.encode(), "application/xml", "REPORT").read().decode()
+        text = re.sub(r"\r?\n[ \t]", "", reply.replace("&#13;", ""))
+        event = next(e for e in text.split("BEGIN:VEVENT")[1:] if ours in e)
+        for role, ical in GUEST_ROLES.items():
+            line = re.search(rf"ATTENDEE[^\n]*mailto:{role}@guest\.test", event)
+            assert line, f"CalDAV does not list the {role} guest"
+            # Without a role, a guest is a required one.
+            assert f"ROLE={ical}" in line[0] or role == "required", f"CalDAV has {line[0]}"
+
+        guests = "".join(
+            f"ATTENDEE;ROLE={ical};PARTSTAT=ACCEPTED:mailto:{role}@guest.test\r\n"
+            for role, ical in GUEST_ROLES.items()
+        )
+        ics = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//check//EN\r\nBEGIN:VEVENT\r\n"
+            f"UID:{theirs}\r\nDTSTAMP:20270101T000000Z\r\nDTSTART:20270106T100000Z\r\n"
+            "DTEND:20270106T110000Z\r\nSUMMARY:roles\r\nORGANIZER:mailto:boss@guest.test\r\n"
+            f"{guests}END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        c.http(f"{home}{theirs}.ics", ics.encode(), "text/calendar", "PUT").read()
+        event = get(theirs)
+        created.append(event["id"])
+        people = by_name(event)
+        for role in GUEST_ROLES:
+            p = people[role]
+            assert p.get("role") == role or p.get("roles") == {role: True}, (
+                f"unknown format of a role: {p}"
+            )
+        # The client must not take an organizer who does not attend for a guest.
+        boss = people.get("boss")
+        if boss:
+            others = [r for r in boss.get("roles") or {} if r != "owner"]
+            assert boss.get("isOwner") or (boss.get("roles") or {}).get("owner"), boss
+            assert not boss.get("role") and not others, f"the organizer has a role: {boss}"
+            assert not boss.get("participationStatus"), f"the organizer attends: {boss}"
+    finally:
+        if created:
+            c.call(
+                "CalendarEvent/set",
+                {"destroy": created, "sendSchedulingMessages": False},
+                CALENDARS,
+            )
+
+
 def check_contacts(c):
     """Editing keeps a contact's details, and books are independent"""
     using = (CONTACTS, CONTACTS + ":parse")
@@ -282,7 +381,7 @@ def main():
     client = Client(json.loads(pathlib.Path(sys.argv[1]).read_text()))
     failed = 0
     for check in (
-        check_session, check_mail, check_calendar, check_contacts,
+        check_session, check_mail, check_calendar, check_roles, check_contacts,
         check_files, check_settings, check_push, check_oauth,
     ):
         try:

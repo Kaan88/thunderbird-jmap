@@ -32,7 +32,8 @@ export const CALENDAR_TOOLS = [
         "Invitations with recurrence exceptions must be answered in Calendar.");
       const own = Object.entries(event.participants ?? {}).filter(([, p]) => {
         const address = p.calendarAddress ?? p.sendTo?.imip ?? (p.email && "mailto:" + p.email);
-        return !p.roles?.owner && emails.has(addr(address));
+        // Stalwart has isOwner since 1.4.0, and before that a role.
+        return !p.isOwner && !p.roles?.owner && emails.has(addr(address));
       });
       requireThat(own.length === 1, "No unique attendee matches this account's sending identities.");
       const [participantId, attendee] = own[0];

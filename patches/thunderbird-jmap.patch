@@ -4080,10 +4080,10 @@ index 00000000..5eee2722
 +}
 diff --git a/calendar/providers/jmap/JmapJSCalendar.sys.mjs b/calendar/providers/jmap/JmapJSCalendar.sys.mjs
 new file mode 100644
-index 00000000..1b22ba64
+index 00000000..ac2a5dc1
 --- /dev/null
 +++ b/calendar/providers/jmap/JmapJSCalendar.sys.mjs
-@@ -0,0 +1,1944 @@
+@@ -0,0 +1,1963 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -4202,6 +4202,12 @@ index 00000000..1b22ba64
 +  declined: "DECLINED",
 +  tentative: "TENTATIVE",
 +  delegated: "DELEGATED",
++};
++const ROLE_TO_ICAL = {
++  required: "REQ-PARTICIPANT",
++  optional: "OPT-PARTICIPANT",
++  informational: "NON-PARTICIPANT",
++  chair: "CHAIR",
 +};
 +const KIND_TO_ICAL = {
 +  individual: "INDIVIDUAL",
@@ -4992,12 +4998,37 @@ index 00000000..1b22ba64
 +}
 +
 +/**
++ * Newer drafts of JSCalendar, and Stalwart since 1.4.0, have `isOwner` and one
++ * `role`. Before, both were in the `roles` map.
++ */
++function isOwner(p) {
++  return !!(p.isOwner || p.roles?.owner);
++}
++
++/**
 + * Whether a participant is only the organizer, not also an attendee. Servers
-+ * list the organizer as a participant with just the "owner" role.
++ * list the organizer as a participant that is just the owner.
 + */
 +function isOrganizerOnly(p) {
-+  const roles = Object.keys(p.roles ?? {}).filter(role => p.roles[role]);
-+  return roles.length == 1 && roles[0] == "owner" && !p.participationStatus;
++  const others = Object.keys(p.roles ?? {}).filter(role => role != "owner" && p.roles[role]);
++  return isOwner(p) && !p.role && !others.length && !p.participationStatus;
++}
++
++function icalRole(p) {
++  if (p.role) {
++    return ROLE_TO_ICAL[p.role] ?? ROLE_TO_ICAL.required;
++  }
++  const roles = p.roles ?? {};
++  if (roles.chair) {
++    return ROLE_TO_ICAL.chair;
++  }
++  if (roles.optional) {
++    return ROLE_TO_ICAL.optional;
++  }
++  if (roles.informational && !roles.attendee && !roles.required) {
++    return ROLE_TO_ICAL.informational;
++  }
++  return ROLE_TO_ICAL.required;
 +}
 +
 +function participantToAttendee(p, isOrganizer) {
@@ -5014,16 +5045,7 @@ index 00000000..1b22ba64
 +  if (isOrganizer) {
 +    return attendee;
 +  }
-+  const roles = p.roles ?? {};
-+  if (roles.chair) {
-+    attendee.role = "CHAIR";
-+  } else if (roles.optional) {
-+    attendee.role = "OPT-PARTICIPANT";
-+  } else if (roles.informational && !roles.attendee && !roles.required) {
-+    attendee.role = "NON-PARTICIPANT";
-+  } else {
-+    attendee.role = "REQ-PARTICIPANT";
-+  }
++  attendee.role = icalRole(p);
 +  attendee.participationStatus = PARTSTAT_TO_ICAL[p.participationStatus ?? "needs-action"] ?? "NEEDS-ACTION";
 +  attendee.rsvp = p.expectReply ? "TRUE" : "FALSE";
 +  if (p.kind && KIND_TO_ICAL[p.kind]) {
@@ -5274,7 +5296,7 @@ index 00000000..1b22ba64
 +      p =>
 +        organizerAddress &&
 +        participantAddress(p)?.toLowerCase() == organizerAddress.toLowerCase()
-+    ) ?? participants.find(p => p.roles?.owner);
++    ) ?? participants.find(isOwner);
 +  if (organizerParticipant || organizerAddress) {
 +    const organizer = participantToAttendee(
 +      { calendarAddress: organizerAddress, ...organizerParticipant },
@@ -5420,7 +5442,11 @@ index 00000000..1b22ba64
 +// ---------------------------------------------------------------------------
 +// calIItemBase -> JSCalendar
 +
-+function attendeeToParticipant(attendee, extraRoles = {}) {
++/**
++ * The role is written both ways, see isOwner. Stalwart before 1.4.0 passes only
++ * `roles` on to CalDAV, and since 1.4.0 only `role`.
++ */
++function attendeeToParticipant(attendee, owner = false) {
 +  const p = { "@type": "Participant" };
 +  if (attendee.commonName) {
 +    p.name = attendee.commonName;
@@ -5428,21 +5454,14 @@ index 00000000..1b22ba64
 +  if (attendee.id) {
 +    p.calendarAddress = attendee.id.replace(/^mailto:/i, "mailto:");
 +  }
-+  const roles = { ...extraRoles };
++  const roles = {};
++  if (owner) {
++    p.isOwner = true;
++    roles.owner = true;
++  }
 +  if (!attendee.isOrganizer) {
-+    switch (attendee.role) {
-+      case "CHAIR":
-+        roles.chair = true;
-+        break;
-+      case "OPT-PARTICIPANT":
-+        roles.optional = true;
-+        break;
-+      case "NON-PARTICIPANT":
-+        roles.informational = true;
-+        break;
-+      default:
-+        roles.required = true;
-+    }
++    p.role = invert(ROLE_TO_ICAL)[attendee.role] ?? "required";
++    roles[p.role] = true;
 +    const status = invert(PARTSTAT_TO_ICAL)[attendee.participationStatus];
 +    if (status) {
 +      p.participationStatus = status;
@@ -5572,7 +5591,7 @@ index 00000000..1b22ba64
 +  const organizer = item.organizer;
 +  const organizerAddress = organizer?.id?.toLowerCase();
 +  if (organizer) {
-+    const participant = attendeeToParticipant(organizer, { owner: true });
++    const participant = attendeeToParticipant(organizer, true);
 +    participants[`p${++n}`] = participant;
 +    if (participant.calendarAddress) {
 +      js.organizerCalendarAddress = participant.calendarAddress;
@@ -5581,7 +5600,7 @@ index 00000000..1b22ba64
 +  for (const attendee of item.getAttendees()) {
 +    if (organizerAddress && attendee.id?.toLowerCase() == organizerAddress) {
 +      // Organizer also listed as attendee: merge the roles.
-+      const merged = attendeeToParticipant(attendee, { owner: true });
++      const merged = attendeeToParticipant(attendee, true);
 +      participants.p1 = merged;
 +      continue;
 +    }
@@ -13874,10 +13893,10 @@ index 00000000..9eb9ca24
 +});
 diff --git a/calendar/providers/jmap/test/test_jmapJSCalendar.js b/calendar/providers/jmap/test/test_jmapJSCalendar.js
 new file mode 100644
-index 00000000..732e89b3
+index 00000000..188b9444
 --- /dev/null
 +++ b/calendar/providers/jmap/test/test_jmapJSCalendar.js
-@@ -0,0 +1,1041 @@
+@@ -0,0 +1,1123 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -14128,6 +14147,88 @@ index 00000000..732e89b3
 +  for (const name of ["recurrenceRules", "excludedRecurrenceRules", "replyTo"]) {
 +    Assert.strictEqual(patch[name], null, `${name} is removed from the server`);
 +  }
++});
++
++const GUEST_ROLES = {
++  required: "REQ-PARTICIPANT",
++  optional: "OPT-PARTICIPANT",
++  informational: "NON-PARTICIPANT",
++  chair: "CHAIR",
++};
++
++/** A meeting with a guest of each role, as Stalwart before or since 1.4.0 has it. */
++function meetingWithRoles(isNew) {
++  const participants = {
++    boss: {
++      "@type": "Participant",
++      calendarAddress: "mailto:boss@example.com",
++      ...(isNew ? { isOwner: true } : { roles: { owner: true } }),
++    },
++  };
++  for (const role of Object.keys(GUEST_ROLES)) {
++    participants[role] = {
++      "@type": "Participant",
++      calendarAddress: `mailto:${role}@example.com`,
++      participationStatus: "needs-action",
++      ...(isNew ? { role } : { roles: { [role]: true } }),
++    };
++  }
++  return { ...EVENT, participants };
++}
++
++add_task(function test_guest_roles_in_both_formats() {
++  const shown = item => Object.fromEntries(item.getAttendees().map(a => [a.id, a.role]));
++  const expected = Object.fromEntries(
++    Object.entries(GUEST_ROLES).map(([role, ical]) => [`mailto:${role}@example.com`, ical])
++  );
++  for (const isNew of [false, true]) {
++    const server = meetingWithRoles(isNew);
++    const item = fromJSCalendar(server);
++    Assert.deepEqual(shown(item), expected, `roles are read, and the organizer is no guest`);
++    Assert.equal(item.organizer.id, "mailto:boss@example.com");
++
++    // Both formats are written, as each server passes on only its own.
++    const written = Object.values(toJSCalendar(item).participants);
++    const owner = written.find(p => p.isOwner);
++    Assert.deepEqual(owner.roles, { owner: true });
++    Assert.ok(!("role" in owner), "an organizer who does not attend has no role");
++    for (const role of Object.keys(GUEST_ROLES)) {
++      const guest = written.find(p => p.calendarAddress == `mailto:${role}@example.com`);
++      Assert.equal(guest.role, role);
++      Assert.deepEqual(guest.roles, { [role]: true });
++    }
++    Assert.deepEqual(shown(fromJSCalendar(toJSCalendar(item))), expected, "reads its own events");
++
++    const renamed = item.clone();
++    renamed.title = "Other";
++    Assert.deepEqual(toJSCalendarPatch(renamed, item, server), { title: "Other" });
++
++    const changed = item.clone();
++    const guest = changed.getAttendeeById("mailto:required@example.com").clone();
++    changed.removeAttendee(changed.getAttendeeById(guest.id));
++    guest.role = "OPT-PARTICIPANT";
++    changed.addAttendee(guest);
++    const { participants } = toJSCalendarPatch(changed, item, server);
++    Assert.equal(participants.required.role, "optional");
++    Assert.deepEqual(participants.required.roles, { optional: true });
++    for (const key of ["boss", "optional", "informational", "chair"]) {
++      Assert.deepEqual(participants[key], server.participants[key], `${key} stays as it was`);
++    }
++  }
++});
++
++add_task(function test_organizer_found_by_isOwner() {
++  const server = meetingWithRoles(true);
++  delete server.organizerCalendarAddress;
++  Assert.equal(fromJSCalendar(server).organizer.id, "mailto:boss@example.com");
++
++  server.participants.boss.role = "chair";
++  server.participants.boss.participationStatus = "accepted";
++  const item = fromJSCalendar(server);
++  Assert.equal(item.getAttendeeById("mailto:boss@example.com").role, "CHAIR");
++  const boss = Object.values(toJSCalendar(item).participants).find(p => p.isOwner);
++  Assert.equal(boss.role, "chair");
++  Assert.deepEqual(boss.roles, { owner: true, chair: true });
 +});
 +
 +add_task(function test_series_properties_not_in_overrides() {
@@ -125730,10 +125831,10 @@ index 00000000..5ece8586
 +});
 diff --git a/mailnews/protocols/jmap/test/live/test_live_contacts_calendar.js b/mailnews/protocols/jmap/test/live/test_live_contacts_calendar.js
 new file mode 100644
-index 00000000..07ceafaa
+index 00000000..cf15b3a6
 --- /dev/null
 +++ b/mailnews/protocols/jmap/test/live/test_live_contacts_calendar.js
-@@ -0,0 +1,372 @@
+@@ -0,0 +1,375 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -126008,7 +126109,7 @@ index 00000000..07ceafaa
 +    "RRULE:FREQ=WEEKLY;COUNT=5",
 +    "ORGANIZER:mailto:alice@test.localhost",
 +    "ATTENDEE;ROLE=CHAIR;PARTSTAT=ACCEPTED:mailto:alice@test.localhost",
-+    "ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:bob@test.localhost",
++    "ATTENDEE;ROLE=OPT-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:bob@test.localhost",
 +    "END:VEVENT",
 +  ].join("\r\n");
 +  const added = await calendar.addItem(event);
@@ -126063,6 +126164,8 @@ index 00000000..07ceafaa
 +      .sort();
 +  const everyone = ["mailto:alice@test.localhost", "mailto:bob@test.localhost"];
 +  Assert.deepEqual(attendeeIds(stored), everyone, "attendees survive a sync");
++  const roles = item => everyone.map(id => item.getAttendeeById(id).role);
++  Assert.deepEqual(roles(stored), ["CHAIR", "OPT-PARTICIPANT"], "roles survive a sync");
 +  Assert.equal(stored.organizer.id, "mailto:alice@test.localhost");
 +
 +  const edited = stored.clone();
@@ -126087,6 +126190,7 @@ index 00000000..07ceafaa
 +  Assert.equal(await sync(), Cr.NS_OK, "sync after editing succeeds");
 +  stored = await calendar.getItem(added.id);
 +  Assert.deepEqual(attendeeIds(stored), everyone, "attendees survive an edit");
++  Assert.deepEqual(roles(stored), ["CHAIR", "OPT-PARTICIPANT"], "roles survive an edit");
 +  Assert.equal(stored.alarmLastAck.icalString, "20261109T095000Z");
 +  Assert.equal(
 +    stored.recurrenceInfo.getOccurrenceFor(occurrence.recurrenceId).title,
