@@ -191,20 +191,35 @@ def check_roles(c):
         ids = c.call("CalendarEvent/query", {"filter": {"uid": uid}}, CALENDARS)["ids"]
         return c.call("CalendarEvent/get", {"ids": ids}, CALENDARS)["list"][0]
 
-    # What JmapJSCalendar.sys.mjs writes: Stalwart before 1.4.0 passes on only
-    # `roles`, and since 1.4.0 only `role`.
+    # Stalwart before 1.4.0 passes on only `roles`, and since 1.4.0 only `role`.
+    # The client asks which one it is, see ROLE_QUESTION in CalJmapCalendar.sys.mjs.
+    question = (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//check//EN\r\nBEGIN:VEVENT\r\nUID:roles\r\n"
+        "DTSTAMP:20260101T000000Z\r\nDTSTART:20260101T000000Z\r\nDTEND:20260101T010000Z\r\n"
+        "ORGANIZER:mailto:organizer@example.com\r\n"
+        "ATTENDEE;ROLE=OPT-PARTICIPANT:mailto:guest@example.com\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+    blob = c.upload(question.encode(), "text/calendar")
+    parsed = c.call(
+        "CalendarEvent/parse", {"blobIds": [blob]}, CALENDARS, CALENDARS + ":parse"
+    )["parsed"][blob]
+    parsed = parsed[0] if isinstance(parsed, list) else parsed
+    guest = by_name(parsed)["guest"]
+    uses_role = guest.get("role") == "optional"
+    assert uses_role != ("optional" in (guest.get("roles") or {})), f"unclear format: {guest}"
+
     participants = {"p1": {
         "@type": "Participant", "calendarAddress": f"mailto:{c.email}",
-        "isOwner": True, "roles": {"owner": True},
+        **({"isOwner": True} if uses_role else {"roles": {"owner": True}}),
     }}
     for role in GUEST_ROLES:
         participants[role] = {
             "@type": "Participant", "calendarAddress": f"mailto:{role}@guest.test",
-            "role": role, "roles": {role: True}, "participationStatus": "needs-action",
+            **({"role": role} if uses_role else {"roles": {role: True}}),
+            "participationStatus": "needs-action",
         }
-    created = []
     try:
-        created.append(c.call(
+        c.call(
             "CalendarEvent/set",
             {
                 "create": {"e": {
@@ -216,7 +231,7 @@ def check_roles(c):
                 "sendSchedulingMessages": False,
             },
             CALENDARS,
-        )["created"]["e"]["id"])
+        )
         query = (
             '<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">'
             "<d:prop><c:calendar-data/></d:prop><c:filter>"
@@ -229,7 +244,11 @@ def check_roles(c):
             line = re.search(rf"ATTENDEE[^\n]*mailto:{role}@guest\.test", event)
             assert line, f"CalDAV does not list the {role} guest"
             # Without a role, a guest is a required one.
-            assert f"ROLE={ical}" in line[0] or role == "required", f"CalDAV has {line[0]}"
+            bare = role == "required" and "ROLE=" not in line[0]
+            assert f"ROLE={ical}" in line[0] or bare, f"CalDAV has {line[0]}"
+        # After a lost reply, the client compares these with what it sent.
+        kept = get(ours)["participants"]
+        assert kept == participants, f"participants were changed: {kept}"
 
         guests = "".join(
             f"ATTENDEE;ROLE={ical};PARTSTAT=ACCEPTED:mailto:{role}@guest.test\r\n"
@@ -243,7 +262,6 @@ def check_roles(c):
         )
         c.http(f"{home}{theirs}.ics", ics.encode(), "text/calendar", "PUT").read()
         event = get(theirs)
-        created.append(event["id"])
         people = by_name(event)
         for role in GUEST_ROLES:
             p = people[role]
@@ -258,10 +276,13 @@ def check_roles(c):
             assert not boss.get("role") and not others, f"the organizer has a role: {boss}"
             assert not boss.get("participationStatus"), f"the organizer attends: {boss}"
     finally:
-        if created:
+        for uid in (ours, theirs):
+            found = c.call("CalendarEvent/query", {"filter": {"uid": uid}}, CALENDARS)["ids"]
+            if not found:
+                continue
             c.call(
                 "CalendarEvent/set",
-                {"destroy": created, "sendSchedulingMessages": False},
+                {"destroy": found, "sendSchedulingMessages": False},
                 CALENDARS,
             )
 
