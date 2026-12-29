@@ -4164,10 +4164,10 @@ index 00000000..669716ee
 +}
 diff --git a/calendar/providers/jmap/JmapJSCalendar.sys.mjs b/calendar/providers/jmap/JmapJSCalendar.sys.mjs
 new file mode 100644
-index 00000000..6492572f
+index 00000000..b04b57d4
 --- /dev/null
 +++ b/calendar/providers/jmap/JmapJSCalendar.sys.mjs
-@@ -0,0 +1,2037 @@
+@@ -0,0 +1,2059 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -5090,6 +5090,25 @@ index 00000000..6492572f
 +}
 +
 +/**
++ * Whether an event is from a server that goes by the `roles` map, as Stalwart
++ * before 1.4.0. It keeps `role` and `isOwner` as a client sent them, also when
++ * another program changes the role later. The organizer tells which it is: the
++ * server puts what it goes by before what it only keeps.
++ */
++function goesByRoles(js) {
++  const participants = Object.values(js.participants ?? {});
++  const address = (js.organizerCalendarAddress ?? js.replyTo?.imip)?.toLowerCase();
++  const organizer =
++    participants.find(p => address && participantAddress(p)?.toLowerCase() == address) ??
++    participants.find(p => p.roles?.owner);
++  if (!organizer?.roles?.owner) {
++    return false;
++  }
++  const names = Object.keys(organizer);
++  return !names.includes("isOwner") || names.indexOf("roles") < names.indexOf("isOwner");
++}
++
++/**
 + * Whether a participant is only the organizer, not also an attendee. Servers
 + * list the organizer as a participant that is just the owner.
 + */
@@ -5445,9 +5464,11 @@ index 00000000..6492572f
 + * @param {calICalendar} [calendar] - Calendar to assign to the item.
 + * @param {boolean} [onlyRolesMap] - Read guests as versions did that did not
 + *   know `role` and `isOwner`. Only to compare with an item one of them stored.
++ *   Events of a server that goes by `roles` are always read that way.
 + * @returns {calIEvent|calITodo}
 + */
 +export function fromJSCalendar(js, calendar = null, onlyRolesMap = false) {
++  onlyRolesMap ||= goesByRoles(js);
 +  const isTodo = js["@type"] == "Task";
 +  const item = isTodo ? new lazy.CalTodo() : new lazy.CalEvent();
 +  item.id = js.uid ?? cal.getUUID();
@@ -5546,6 +5567,7 @@ index 00000000..6492572f
 +  }
 +  const roles = {};
 +  if (owner) {
++    // Before `roles`, see goesByRoles.
 +    p.isOwner = true;
 +    roles.owner = true;
 +  }
@@ -14237,10 +14259,10 @@ index 00000000..9eb9ca24
 +});
 diff --git a/calendar/providers/jmap/test/test_jmapJSCalendar.js b/calendar/providers/jmap/test/test_jmapJSCalendar.js
 new file mode 100644
-index 00000000..8d034f78
+index 00000000..c33377d9
 --- /dev/null
 +++ b/calendar/providers/jmap/test/test_jmapJSCalendar.js
-@@ -0,0 +1,1164 @@
+@@ -0,0 +1,1197 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -14600,6 +14622,39 @@ index 00000000..8d034f78
 +    });
 +  }
 +  Assert.deepEqual(inRoleFormat({ participants: null }, server, true), { participants: null });
++});
++
++add_task(function test_role_that_another_program_changed() {
++  // Written in both formats, and then changed over CalDAV. Each server changes
++  // only its own format, and puts it first.
++  const guest = { "@type": "Participant", calendarAddress: "mailto:guest@example.com" };
++  const boss = { "@type": "Participant", calendarAddress: "mailto:boss@example.com" };
++  const older = {
++    boss: { ...boss, roles: { owner: true }, isOwner: true },
++    guest: { ...guest, roles: { required: true, attendee: true }, role: "optional" },
++  };
++  const newer = {
++    boss: { ...boss, isOwner: true, roles: { owner: true } },
++    guest: { ...guest, role: "required", roles: { optional: true, attendee: true } },
++  };
++  for (const participants of [older, newer]) {
++    for (const organizerCalendarAddress of ["mailto:Boss@example.com", undefined]) {
++      const server = { ...EVENT, organizerCalendarAddress, participants };
++      const item = fromJSCalendar(server);
++      Assert.equal(item.organizer.id.toLowerCase(), "mailto:boss@example.com");
++      const shown = i => i.getAttendees().map(a => [a.id, a.role]);
++      const expected = [["mailto:guest@example.com", "REQ-PARTICIPANT"]];
++      Assert.deepEqual(shown(item), expected);
++      const { recurrenceInfo } = item;
++      const [date] = recurrenceInfo.getExceptionIds();
++      Assert.deepEqual(shown(recurrenceInfo.getExceptionFor(date)), expected, "on a date as well");
++
++      const renamed = item.clone();
++      renamed.title = "Other";
++      Assert.deepEqual(toJSCalendarPatch(renamed, item, server), { title: "Other" });
++      Assert.deepEqual(shown(fromJSCalendar(toJSCalendar(item))), expected);
++    }
++  }
 +});
 +
 +add_task(function test_organizer_found_by_isOwner() {
@@ -70573,10 +70628,10 @@ index 00000000..9764f7ed
 +}
 diff --git a/mail/components/jmapfiles/modules/JmapFiles.sys.mjs b/mail/components/jmapfiles/modules/JmapFiles.sys.mjs
 new file mode 100644
-index 00000000..a429ef0a
+index 00000000..647dc213
 --- /dev/null
 +++ b/mail/components/jmapfiles/modules/JmapFiles.sys.mjs
-@@ -0,0 +1,1107 @@
+@@ -0,0 +1,1114 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -70688,6 +70743,14 @@ index 00000000..a429ef0a
 +    myRights: raw.myRights ?? null,
 +    role: raw.role ?? null,
 +  };
++}
++
++/**
++ * A name as it is sent. Names from a Mac can have an umlaut as two characters.
++ * Stalwart refuses that since 1.4.0.
++ */
++function composed(name) {
++  return name?.normalize("NFC");
 +}
 +
 +/** Convert a JMAP failure into a JmapFilesError with a clear message. */
@@ -71083,11 +71146,8 @@ index 00000000..a429ef0a
 +
 +  /** Find a child by name (case insensitive). */
 +  findChild(parentId, name) {
-+    const lower = name.toLowerCase();
-+    return (
-+      this.childrenSync(parentId).find(n => n.name.toLowerCase() == lower) ??
-+      null
-+    );
++    const key = text => composed(text).toLowerCase();
++    return this.childrenSync(parentId).find(n => key(n.name) == key(name)) ?? null;
 +  }
 +
 +  // -- Validation -------------------------------------------------------
@@ -71156,6 +71216,7 @@ index 00000000..a429ef0a
 +   */
 +  async mkdir(parentId, name, { onExists = "error" } = {}) {
 +    await this.ensureLoaded();
++    name = composed(name);
 +    this.validateName(name);
 +    this.#checkParent(parentId);
 +    const create = {
@@ -71252,7 +71313,7 @@ index 00000000..a429ef0a
 +      name ??= data.leafName;
 +      data = await File.createFromNsIFile(data);
 +    }
-+    name ??= data?.name;
++    name = composed(name ?? data?.name);
 +    mediaType ||= data?.type || "application/octet-stream";
 +    this.validateName(name);
 +    this.#checkParent(parentId);
@@ -71344,6 +71405,7 @@ index 00000000..a429ef0a
 +  }
 +
 +  async rename(id, newName, { onExists = "error" } = {}) {
++    newName = composed(newName);
 +    this.validateName(newName);
 +    const result = await this.#setOne(
 +      {
@@ -71448,7 +71510,7 @@ index 00000000..a429ef0a
 +        fmt("jmap-files-error-not-found", { name: id })
 +      );
 +    }
-+    name ??= node.name;
++    name = composed(name ?? node.name);
 +    if (node.isDirectory) {
 +      const dir = await this.mkdir(newParentId, name, { onExists });
 +      for (const child of this.childrenSync(id)) {
@@ -73507,10 +73569,10 @@ index 00000000..33390438
 +}
 diff --git a/mail/components/jmapfiles/test/unit/test_jmapFiles.js b/mail/components/jmapfiles/test/unit/test_jmapFiles.js
 new file mode 100644
-index 00000000..3538d690
+index 00000000..9e863a14
 --- /dev/null
 +++ b/mail/components/jmapfiles/test/unit/test_jmapFiles.js
-@@ -0,0 +1,604 @@
+@@ -0,0 +1,625 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -73728,6 +73790,27 @@ index 00000000..3538d690
 +    service.upload(one.id, bytes("abc"), { name: "q" }),
 +    e => e.code == "overQuota"
 +  );
++});
++
++add_task(async function test_names_are_sent_composed() {
++  const { client, service } = makeService();
++  const apart = "Gro\u0308\u00dfe";
++  const whole = "Gr\u00f6\u00dfe";
++  const dir = await service.mkdir(null, apart);
++  const file = await service.upload(dir.id, bytes("x"), { name: `${apart}.txt` });
++  Assert.equal(client.nodes.get(dir.id).name, whole);
++  Assert.equal(client.nodes.get(file.id).name, `${whole}.txt`);
++  await service.rename(file.id, `${apart} 2.txt`);
++  Assert.equal(client.nodes.get(file.id).name, `${whole} 2.txt`);
++  Assert.equal(service.getNode(file.id).name, `${whole} 2.txt`);
++
++  // Stored by an older server.
++  const old = client.add({ "@type": "File", name: `${apart}.old`, blobId: "x" });
++  await service.refresh();
++  Assert.equal(service.findChild(null, `${whole}.OLD`).id, old, "is the same name");
++  const copy = await service.copy(old, dir.id);
++  Assert.equal(client.nodes.get(copy.id).name, `${whole}.old`);
++  Assert.equal((await service.ensureDirectory([apart])).id, dir.id);
 +});
 +
 +add_task(async function test_top_level_forbidden() {
@@ -92784,10 +92867,10 @@ index 0b59c6fb..cd1dd982 100644
  compose-empty-subject-title = Subject Reminder
 diff --git a/mail/locales/en-US/messenger/preferences/am-jmap.ftl b/mail/locales/en-US/messenger/preferences/am-jmap.ftl
 new file mode 100644
-index 00000000..8681bdfe
+index 00000000..06c4e965
 --- /dev/null
 +++ b/mail/locales/en-US/messenger/preferences/am-jmap.ftl
-@@ -0,0 +1,315 @@
+@@ -0,0 +1,316 @@
 +# This Source Code Form is subject to the terms of the Mozilla Public
 +# License, v. 2.0. If a copy of the MPL was not distributed with this
 +# file, You can obtain one at http://mozilla.org/MPL/2.0/.
@@ -92914,6 +92997,7 @@ index 00000000..8681bdfe
 +jmap-rule-header-name = Header name
 +jmap-rule-address-is = Address is
 +jmap-rule-domain-is = Domain is
++jmap-rule-address-contains = Address contains
 +jmap-rule-contains = Contains
 +jmap-rule-not-contains = Does not contain
 +jmap-rule-is = Equals
@@ -99208,10 +99292,10 @@ index 00000000..e0c128da
 +};
 diff --git a/mailnews/base/prefs/content/am-jmap-rules.js b/mailnews/base/prefs/content/am-jmap-rules.js
 new file mode 100644
-index 00000000..0dd403bd
+index 00000000..c9ed4e87
 --- /dev/null
 +++ b/mailnews/base/prefs/content/am-jmap-rules.js
-@@ -0,0 +1,455 @@
+@@ -0,0 +1,462 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -99297,6 +99381,7 @@ index 00000000..0dd403bd
 +      mailKey,
 +      inbox: list.find(m => m.role == "inbox")?.id,
 +      stalwart: !!client.supportsAccount?.("urn:stalwart:jmap", accountId),
++      hasManaged: !!gView.scripts?.some(s => s.name == MANAGED_SCRIPT),
 +    });
 +    this.render(editor);
 +  },
@@ -99433,7 +99518,7 @@ index 00000000..0dd403bd
 +
 +  text(editor) {
 +    return editor.model
-+      ? JmapFilters.generate(editor.model, editor.ext, editor.stalwart)
++      ? JmapFilters.generate(editor.model, editor.ext, editor.stalwart, editor.hasManaged)
 +      : document.getElementById("jmapSieveEditor").value;
 +  },
 +
@@ -99516,7 +99601,13 @@ index 00000000..0dd403bd
 +              input.append(option);
 +            }
 +          } else if (["forward", "reject", "add_label"].includes(type.value)) {
-+            input = this.input(detail, "value", original.value);
++            if (type.value == "reject") {
++              // The message to the sender can have several lines.
++              input = this.field(detail, "value", this.node("textarea"));
++              input.value = original.value ?? "";
++            } else {
++              input = this.input(detail, "value", original.value);
++            }
 +            if (type.value == "forward")
 +              keep = this.input(detail, "keep-copy", original.keepCopy, "checkbox");
 +          }
@@ -106577,10 +106668,10 @@ index 00000000..124637b0
 +}
 diff --git a/mailnews/protocols/jmap/modules/JmapFilters.sys.mjs b/mailnews/protocols/jmap/modules/JmapFilters.sys.mjs
 new file mode 100644
-index 00000000..aa7bd70a
+index 00000000..db8f6046
 --- /dev/null
 +++ b/mailnews/protocols/jmap/modules/JmapFilters.sys.mjs
-@@ -0,0 +1,492 @@
+@@ -0,0 +1,543 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -106600,7 +106691,7 @@ index 00000000..aa7bd70a
 +  "matches",
 +  "regex",
 +];
-+const addressTests = [...textTests, "address_is", "domain_is"];
++const addressTests = [...textTests, "address_is", "domain_is", "address_contains"];
 +const fields = {
 +  from: addressTests,
 +  to: addressTests,
@@ -106626,21 +106717,37 @@ index 00000000..aa7bd70a
 +  "stop",
 +];
 +const flagActions = new Set(["mark_read", "star", "add_label"]);
-+const quote = value => {
-+  if (typeof value != "string" || /[\0\r\n]/.test(value)) {
++const quoteText = value => {
++  if (typeof value != "string" || value.includes("\0")) {
 +    throw new Error("invalid value");
 +  }
 +  return '"' + value.replace(/["\\]/g, "\\$&") + '"';
 +};
++const quote = value => {
++  if (/[\r\n]/.test(value)) {
++    throw new Error("invalid value");
++  }
++  return quoteText(value);
++};
++// Text that stands for itself in a :matches pattern.
++const literal = value => value.replace(/[*?\\]/g, "\\$&");
 +const list = value => (Array.isArray(value) ? value : [value]);
 +const values = a => (a.length == 1 ? quote(a[0]) : "[" + a.map(quote).join(", ") + "]");
 +const clean = name => name.replace(/\s+/g, " ").trim();
 +
-+function condition(c, needs) {
-+  const { field, comparator: op } = c;
++/**
++ * @param {object} c
++ * @param {Set<string>} needs - Gets the extensions it needs.
++ * @param {boolean} [old] - As it was written before Bulwark 1.26: wildcards in
++ *   the text of "starts with" and "ends with" were not escaped, and "address
++ *   contains" searched the whole header. Only to recognize such a rule.
++ */
++function condition(c, needs, old = false) {
++  const { field } = c;
++  const op = old && c.comparator == "address_contains" ? "contains" : c.comparator;
 +  if (
 +    !Object.hasOwn(fields, field) ||
-+    !fields[field].includes(op) ||
++    !fields[field].includes(c.comparator) ||
 +    !list(c.value).every(v => typeof v == "string")
 +  ) {
 +    throw new Error("invalid condition");
@@ -106663,14 +106770,14 @@ index 00000000..aa7bd70a
 +  if (op == "regex") needs.add("regex");
 +  if (field == "body") needs.add("body");
 +  if (field == "delivered_to") needs.add("envelope");
-+  const address = op == "address_is" || op == "domain_is";
++  const address = ["address_is", "domain_is", "address_contains"].includes(op);
 +  const match =
 +    op == "domain_is"
 +      ? ":domain :is"
-+      : address || op.endsWith("is")
-+        ? ":is"
-+        : op.includes("contains")
-+          ? ":contains"
++      : op.includes("contains")
++        ? ":contains"
++        : op.endsWith("is")
++          ? ":is"
 +          : op == "regex"
 +            ? ":regex"
 +            : ":matches";
@@ -106683,7 +106790,10 @@ index 00000000..aa7bd70a
 +          ? "address"
 +          : "header";
 +  const target = field == "body" ? "" : quote(field == "delivered_to" ? "to" : header) + " ";
-+  const args = items.map(v => (op == "starts_with" ? v + "*" : op == "ends_with" ? "*" + v : v));
++  const text = old ? v => v : literal;
++  const args = items.map(v =>
++    op == "starts_with" ? text(v) + "*" : op == "ends_with" ? "*" + text(v) : v
++  );
 +  return (op.startsWith("not_") ? "not " : "") + verb + " " + match + " " + target + values(args);
 +}
 +
@@ -106715,7 +106825,7 @@ index 00000000..aa7bd70a
 +      return "redirect " + (a.keepCopy ? ":copy " : "") + quote(a.value) + ";";
 +    case "reject":
 +      needs.add("reject");
-+      return "reject " + quote(a.value) + ";";
++      return "reject " + quoteText(a.value) + ";";
 +    case "keep":
 +      needs.add("fileinto");
 +      return 'fileinto "INBOX";';
@@ -106761,7 +106871,7 @@ index 00000000..aa7bd70a
 +  );
 +}
 +
-+function block(rule, extensions, needs = new Set()) {
++function block(rule, extensions, needs = new Set(), old = false) {
 +  if (
 +    !rule.id ||
 +    typeof rule.id != "string" ||
@@ -106774,7 +106884,7 @@ index 00000000..aa7bd70a
 +  ) {
 +    throw new Error("invalid rule");
 +  }
-+  const tests = rule.conditions.map(c => condition(c, needs));
++  const tests = rule.conditions.map(c => condition(c, needs, old));
 +  const guarded =
 +    rule.includeSpam !== true &&
 +    extensions.includes("spamtestplus") &&
@@ -106919,7 +107029,10 @@ index 00000000..aa7bd70a
 +    for (const rule of meta.rules) block(rule, []);
 +    for (const [i, statement] of marked.entries()) {
 +      const actual = normalize(body.slice(statement.marker, statement.end));
-+      if (!formats.some(ext => block(rules[i], ext) == actual)) return null;
++      const isKnown = [false, true].some(old =>
++        formats.some(ext => normalize(block(rules[i], ext, new Set(), old)) == actual)
++      );
++      if (!isKnown) return null;
 +    }
 +    // An "else" belongs to the rule before it. Another rule put between them
 +    // would take it over.
@@ -106945,7 +107058,20 @@ index 00000000..aa7bd70a
 +  return fixed.every((id, i) => enabled[i]?.id == id);
 +}
 +
-+function generate({ meta, before, after, gaps = [], fixed = [] }, extensions, stalwart) {
++/**
++ * @param {object} model - From `open`.
++ * @param {string[]} extensions - The sieveExtensions of the server.
++ * @param {boolean} stalwart
++ * @param {boolean} [hasManaged] - Whether the server has the "managed" script.
++ *   It took the place of "vacation" in Stalwart 1.2.
++ * @returns {string}
++ */
++function generate(
++  { meta, before, after, gaps = [], fixed = [] },
++  extensions,
++  stalwart,
++  hasManaged = false
++) {
 +  const enabled = meta.rules.filter(r => r.enabled);
 +  if (!keepsOrder({ meta, fixed })) {
 +    throw Object.assign(new Error("fixed order"), { fixedOrder: true });
@@ -106970,7 +107096,22 @@ index 00000000..aa7bd70a
 +    pos = row.end;
 +    for (const match of row.source.matchAll(/"([^"]+)"/g)) needs.delete(match[1]);
 +  }
-+  const include = stalwart && !includesManaged([before, ...gaps, after].join("\n"));
++  let include = stalwart && !includesManaged([before, ...gaps, after].join("\n"));
++  if (include && hasManaged && meta.includeVacation === true) {
++    // Bulwark's own include from before, also if it is only for some senders.
++    const old = statements.find(
++      r =>
++        !r.server &&
++        /^(?:if\b[^{}]*\{\s*)?include :personal :optional "vacation";\s*\}?$/.test(r.source)
++    );
++    if (old) {
++      before =
++        before.slice(0, old.start) +
++        old.source.replace('"vacation";', '"managed";') +
++        before.slice(old.end);
++      include = false;
++    }
++  }
 +  if (include) {
 +    if (!extensions.includes("include")) throw new Error("unsafe include");
 +    if (!statements.some(r => /^require\b[^;]*"include"/.test(r.source))) needs.add("include");
@@ -107034,7 +107175,7 @@ index 00000000..aa7bd70a
 +      c =>
 +        c.field == "all" ||
 +        (["from", "to", "cc"].includes(c.field) &&
-+          ["address_is", "domain_is"].includes(c.comparator)) ||
++          ["address_is", "domain_is", "address_contains"].includes(c.comparator)) ||
 +        (c.field == "subject" &&
 +          ["contains", "is", "not_is", "not_contains", "starts_with", "ends_with"].includes(
 +            c.comparator
@@ -107054,11 +107195,12 @@ index 00000000..aa7bd70a
 +      const ok = keys.some(k => (test ? s[test](k) : s == k));
 +      return c.comparator.startsWith("not_") ? !ok : ok;
 +    }
-+    return email[c.field]?.some(a =>
-+      keys.includes(
-+        (c.comparator == "domain_is" ? a.email.split("@").at(-1) : a.email).toLowerCase()
-+      )
-+    );
++    return email[c.field]?.some(a => {
++      const address = a.email.toLowerCase();
++      return c.comparator == "address_contains"
++        ? keys.some(k => address.includes(k))
++        : keys.includes(c.comparator == "domain_is" ? address.split("@").at(-1) : address);
++    });
 +  };
 +  const result = {};
 +  for (const email of emails) {
@@ -137377,10 +137519,10 @@ index 00000000..41d6b9a2
 +});
 diff --git a/mailnews/protocols/jmap/test/unit/test_jmap_sieve_rules.js b/mailnews/protocols/jmap/test/unit/test_jmap_sieve_rules.js
 new file mode 100644
-index 00000000..be710ced
+index 00000000..81b1b6d1
 --- /dev/null
 +++ b/mailnews/protocols/jmap/test/unit/test_jmap_sieve_rules.js
-@@ -0,0 +1,171 @@
+@@ -0,0 +1,289 @@
 +/* Any copyright is dedicated to the Public Domain.
 + * http://creativecommons.org/publicdomain/zero/1.0/ */
 +
@@ -137551,6 +137693,124 @@ index 00000000..be710ced
 +    );
 +    Assert.strictEqual(JmapFilters.open(invalid), null);
 +  }
++});
++
++/** A script with one rule, as Bulwark 1.26 writes it. */
++function scriptOf(test, action, condition, does = { type: "mark_read" }) {
++  const rule = {
++    id: "r",
++    name: "Rule",
++    enabled: true,
++    matchType: "all",
++    conditions: [condition],
++    actions: [does],
++    stopProcessing: false,
++  };
++  return (
++    "/* @metadata:begin\n" +
++    JSON.stringify({ version: 1, rules: [rule] }) +
++    '\n@metadata:end */\n\nrequire ["imap4flags", "reject"];\n\n' +
++    `# Rule: Rule\nif ${test} {\n    ${action}\n}\n`
++  );
++}
++
++add_task(function test_conditions_of_bulwark_1_26() {
++  const read = 'addflag "\\\\Seen";';
++  const value = "50* off? a\\b";
++  const cases = [
++    // [condition, as it is written, as it was written before]
++    [
++      { field: "from", comparator: "address_contains", value: ["one", "two*"] },
++      'address :contains "From" ["one", "two*"]',
++      'header :contains "From" ["one", "two*"]',
++    ],
++    [
++      { field: "subject", comparator: "starts_with", value },
++      'header :matches "Subject" "50\\\\* off\\\\? a\\\\\\\\b*"',
++      'header :matches "Subject" "50* off? a\\\\b*"',
++    ],
++    [
++      { field: "body", comparator: "ends_with", value },
++      'body :matches "*50\\\\* off\\\\? a\\\\\\\\b"',
++      'body :matches "*50* off? a\\\\b"',
++    ],
++    [
++      { field: "subject", comparator: "matches", value: "a*b?" },
++      'header :matches "Subject" "a*b?"',
++      'header :matches "Subject" "a*b?"',
++    ],
++  ];
++  for (const [condition, now, before] of cases) {
++    for (const test of [now, before]) {
++      const opened = JmapFilters.open(scriptOf(test, read, condition));
++      Assert.ok(opened, `${test} opens as a card`);
++      Assert.deepEqual(opened.meta.rules[0].conditions, [condition]);
++      const saved = JmapFilters.generate(opened, [], false);
++      Assert.ok(saved.includes(`if ${now} {`), `${test} is saved as ${now}`);
++      Assert.ok(JmapFilters.open(saved));
++    }
++  }
++  const [condition] = cases[0];
++  Assert.strictEqual(
++    JmapFilters.open(scriptOf('address :contains "From" "other"', read, condition)),
++    null,
++    "a changed rule is left alone"
++  );
++});
++
++add_task(function test_reject_with_several_lines() {
++  const condition = { field: "subject", comparator: "is", value: "x" };
++  for (const newline of ["\n", "\r\n"]) {
++    const value = `No, "thanks".${newline}# Rule: not one }${newline}Bye`;
++    const text = value.replaceAll('"', '\\"');
++    const script = scriptOf('header :is "Subject" "x"', `reject "${text}";`, condition, {
++      type: "reject",
++      value,
++    });
++    const opened = JmapFilters.open(script);
++    Assert.equal(opened.meta.rules[0].actions[0].value, value);
++    const saved = JmapFilters.generate(opened, ["reject"], false);
++    Assert.ok(saved.includes(`reject "${text}";`));
++    Assert.ok(JmapFilters.open(saved));
++  }
++  const model = JmapFilters.open("");
++  model.meta.rules.push(JmapFilters.moveFrom("a@example.org", "Two lines"));
++  model.meta.rules[0].actions[0].value = "A\nB";
++  Assert.throws(() => JmapFilters.generate(model, [], false), /invalid/, "not for a folder");
++});
++
++add_task(function test_include_from_before_managed() {
++  const own = 'include :personal :optional "vacation";';
++  const count = (text, name) => text.split(`:optional "${name}"`).length - 1;
++  const script = (layout, meta = { includeVacation: true }) =>
++    "/* @metadata:begin\n" +
++    JSON.stringify({ version: 1, rules: [], ...meta }) +
++    `\n@metadata:end */\n\nrequire ["envelope", "include"];\n\n# Vacation auto-reply\n${layout}\n`;
++  const save = (text, hasManaged) =>
++    JmapFilters.generate(JmapFilters.open(text), ["include"], true, hasManaged);
++  for (const layout of [own, `if not envelope :domain :is "from" ["example.org"] {\n    ${own}\n}`]) {
++    const saved = save(script(layout), true);
++    Assert.ok(saved.includes(layout.replace("vacation", "managed")), "the new script is run");
++    Assert.equal(count(saved, "managed"), 1);
++    Assert.equal(count(saved, "vacation"), 0);
++    Assert.equal(save(saved, true), saved, "stays as it is");
++    // Before Stalwart 1.2, the auto-reply is only in the old one.
++    Assert.equal(count(save(script(layout), false), "vacation"), 1);
++  }
++  Assert.equal(count(save(script(own, {}), true), "vacation"), 1, "not written by Bulwark");
++});
++
++add_task(function test_scan_with_address_contains() {
++  const rule = JmapFilters.moveFrom("", "Shops");
++  rule.conditions = [{ field: "from", comparator: "address_contains", value: ["Shop"] }];
++  rule.actions = [{ type: "star" }];
++  const mail = (id, email, name) => ({ id, mailboxIds: { inbox: true }, from: [{ email, name }] });
++  const plan = JmapFilters.plan(
++    rule,
++    [mail("e1", "news@SHOP.example"), mail("e2", "a@example.org", "Shop")],
++    "inbox"
++  );
++  Assert.deepEqual(Object.keys(plan), ["e1"], "the name does not count");
 +});
 diff --git a/mailnews/protocols/jmap/test/unit/test_jmap_signin_rules.js b/mailnews/protocols/jmap/test/unit/test_jmap_signin_rules.js
 new file mode 100644
