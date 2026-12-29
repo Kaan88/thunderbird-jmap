@@ -1045,10 +1045,10 @@ index 8dd64538..a3a63375 100644
 +jmap-calendar-sync-before-move = Sync “{ $title }” before moving it to another calendar.
 diff --git a/calendar/providers/jmap/CalJmapCalendar.sys.mjs b/calendar/providers/jmap/CalJmapCalendar.sys.mjs
 new file mode 100644
-index 00000000..052e7839
+index 00000000..0ad5d6e3
 --- /dev/null
 +++ b/calendar/providers/jmap/CalJmapCalendar.sys.mjs
-@@ -0,0 +1,2373 @@
+@@ -0,0 +1,2376 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -2554,14 +2554,14 @@ index 00000000..052e7839
 +   * @returns {Promise<?object>} Null if it can't.
 +   */
 +  async #parse(text, events) {
-+    const client = await lazy.JmapAccountRegistry.getClient(this.serverKey);
-+    if (
-+      !client.supports(lazy.JmapCapability.CalendarsParse) ||
-+      !Services.prefs.getBoolPref("calendar.jmap.useServerParse", true)
-+    ) {
-+      return null;
-+    }
 +    try {
++      const client = await lazy.JmapAccountRegistry.getClient(this.serverKey);
++      if (
++        !client.supports(lazy.JmapCapability.CalendarsParse) ||
++        !Services.prefs.getBoolPref("calendar.jmap.useServerParse", true)
++      ) {
++        return null;
++      }
 +      const { blobId } = await client.upload(text, "text/calendar", {
 +        accountId: events.accountId,
 +      });
@@ -2592,14 +2592,6 @@ index 00000000..052e7839
 +    return hasRole == hasRoles ? null : hasRole;
 +  }
 +
-+  async #inServerFormat(js, server, events) {
-+    if (!writesParticipants(js)) {
-+      return js;
-+    }
-+    const usesRole = await this.#usesRole(events);
-+    return usesRole == null ? js : inRoleFormat(js, server, usesRole);
-+  }
-+
 +  async #toJmapObject(item, events) {
 +    let js = await this.#parse(itemToICalendar(item), events);
 +    if (js) {
@@ -2624,7 +2616,11 @@ index 00000000..052e7839
 +      if (!zone && hasUnwritableTimezone(item)) {
 +        throw unknownTimezoneError(item);
 +      }
-+      js = await this.#inServerFormat(toJSCalendar(item, zone), null, events);
++      js = toJSCalendar(item, zone);
++      const usesRole = writesParticipants(js) ? await this.#usesRole(events) : null;
++      if (usesRole != null) {
++        js = inRoleFormat(js, null, usesRole);
++      }
 +    }
 +    delete js.id;
 +    js.calendarIds = { [this.calendarId]: true };
@@ -2926,6 +2922,7 @@ index 00000000..052e7839
 +    isUnnotified ||=
 +      record.notice == "unknown" ||
 +      (record.notice == "silent" && onlyChangesExcludedDates(parent, oldParent));
++    let usesRole;
 +    for (let attempt = 1; ; attempt++) {
 +      const patch = toJSCalendarPatch(parent, oldParent, latest.js);
 +      if (patchLosesTimezone(patch, parent, oldParent, latest.js)) {
@@ -2946,8 +2943,14 @@ index 00000000..052e7839
 +      const isPersonal = names.every(name =>
 +        ["alerts", "useDefaultAlerts", "sequence"].includes(name)
 +      );
++      if (usesRole === undefined && writesParticipants(patch)) {
++        // Once: asking takes time, in which the event can change again.
++        usesRole = await this.#usesRole(events);
++      }
 +      const args = {
-+        update: { [jmapId]: await this.#inServerFormat(patch, latest.js, events) },
++        update: {
++          [jmapId]: usesRole == null ? patch : inRoleFormat(patch, latest.js, usesRole),
++        },
 +        // Also when the last guest was removed: that one gets a cancellation.
 +        sendSchedulingMessages:
 +          !isUnnotified && !isPersonal && (hasParticipants(parent) || hasParticipants(oldParent)),
@@ -4161,7 +4164,7 @@ index 00000000..669716ee
 +}
 diff --git a/calendar/providers/jmap/JmapJSCalendar.sys.mjs b/calendar/providers/jmap/JmapJSCalendar.sys.mjs
 new file mode 100644
-index 00000000..a1ce27f0
+index 00000000..6492572f
 --- /dev/null
 +++ b/calendar/providers/jmap/JmapJSCalendar.sys.mjs
 @@ -0,0 +1,2037 @@
@@ -6081,7 +6084,7 @@ index 00000000..a1ce27f0
 +        if (role) {
 +          rest.role = role;
 +        }
-+        if (owner) {
++        if (owner || roles?.owner) {
 +          rest.isOwner = true;
 +        }
 +        if (others.length) {
@@ -14234,10 +14237,10 @@ index 00000000..9eb9ca24
 +});
 diff --git a/calendar/providers/jmap/test/test_jmapJSCalendar.js b/calendar/providers/jmap/test/test_jmapJSCalendar.js
 new file mode 100644
-index 00000000..e7f4676d
+index 00000000..8d034f78
 --- /dev/null
 +++ b/calendar/providers/jmap/test/test_jmapJSCalendar.js
-@@ -0,0 +1,1160 @@
+@@ -0,0 +1,1164 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -14564,6 +14567,8 @@ index 00000000..e7f4676d
 +    a: { name: "A", isOwner: true, role: "chair", roles: { owner: true, chair: true } },
 +    b: { name: "B", role: "optional", roles: { optional: true, attendee: true } },
 +    c: { name: "C", role: "optional", roles: { required: true } },
++    // An owner in the old format only, whose role was changed.
++    d: { name: "D", role: "optional", roles: { owner: true, optional: true } },
 +  };
 +  const js = {
 +    title: "T",
@@ -14576,11 +14581,13 @@ index 00000000..e7f4676d
 +    a: { name: "A", isOwner: true, role: "chair" },
 +    b: { name: "B", role: "optional", roles: { attendee: true } },
 +    c: { name: "C", role: "optional" },
++    d: { name: "D", isOwner: true, role: "optional" },
 +  };
 +  const older = {
 +    a: { name: "A", roles: { owner: true, chair: true } },
 +    b: { name: "B", roles: { optional: true, attendee: true } },
 +    c: { name: "C", roles: { required: true } },
++    d: { name: "D", roles: { owner: true, optional: true } },
 +  };
 +  for (const [usesRole, expected] of [
 +    [true, newer],
